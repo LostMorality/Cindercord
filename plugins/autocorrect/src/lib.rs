@@ -33,6 +33,7 @@ use sunbird::plugin::{
       defer,
       now,
       running_on,
+      sleep,
    },
    json::Value as Json,
    log::{
@@ -86,6 +87,8 @@ const KEY_TAG: u32 = 3;
 const POPUP_TAG: u32 = 4;
 const MENU_TAG: u32 = 5;
 const LISTS_TAG: u32 = 6;
+const SPELL_TAG: u32 = 7;
+const SHARE_TAG: u32 = 8;
 
 const LEARNED_KEY: &str = "learned";
 const REVERTS_KEY: &str = "reverts";
@@ -93,6 +96,17 @@ const ADDED_KEY: &str = "added";
 const FIXED_KEY: &str = "fixed";
 const WORDS_KEY: &str = "words";
 const BLOCKED_KEY: &str = "blocked";
+/// The words this plugin put into Discord's dictionary, so removing one never
+/// deletes a word the user added there themselves.
+const SYNCED_KEY: &str = "synced";
+/// Words go to Discord's spellcheck in small batches so a big list never
+/// freezes the app, and with a breather in milliseconds in between.
+const SHARED_AT_ONCE: usize = 16;
+const BETWEEN_SHARES: u32 = 50;
+/// The longest word Discord's spellcheck takes from a plugin, in bytes.
+const SHARED_LONGEST: usize = 200;
+/// Discord takes no words before it has drawn a message box.
+const SHARE_AGAIN: u32 = 5_000;
 /// The word lists of the old settings page as they were taken over last.
 const TAKEN_KEY: &str = "taken";
 /// How long the names of the people around are good for, in milliseconds.
@@ -115,6 +129,7 @@ const EDIT_MESSAGES: &str = "editMessages";
 const KEY_HINTS: &str = "keyHints";
 const POSITION: &str = "position";
 const LEARN: &str = "learnFromMessages";
+const SHARE: &str = "shareWithDiscord";
 /// Lists older versions kept as settings, and an import from Equicord still
 /// fills.
 const DICTIONARY: &str = "dictionary";
@@ -160,6 +175,7 @@ struct Options {
    key_hints:     bool,
    place:         &'static str,
    learn:         bool,
+   share:         bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -211,6 +227,9 @@ struct Draft {
    text:      String,
    selection: (usize, usize),
    editing:   bool,
+   /// The box it is in when that isn't the message box: its id, and whether it
+   /// still has the focus.
+   field:     Option<(String, bool)>,
 }
 
 /// The word around the caret, in bytes of the draft.
@@ -233,6 +252,13 @@ struct State {
    /// after a failure.
    words_due:    bool,
    blocked_due:  bool,
+   /// Whether this Discord's own spellcheck can be taught words.
+   shares:       bool,
+   /// The words it was taught, the ones it is still to hear of, and whether
+   /// some are on their way.
+   synced:       Vec<String>,
+   to_share:     Vec<String>,
+   sharing:      bool,
    /// The full word list, or its pairs, could not be downloaded.
    lists_failed: bool,
    loading:      bool,
@@ -258,6 +284,8 @@ struct State {
 
 thread_local! {
    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+   /// The id of the box being written in when that isn't the message box.
+   static FIELD: RefCell<Option<String>> = const { RefCell::new(None) };
    static LAUGH_PATTERN: Option<Pattern> = Pattern::parse(LAUGH, PatternFlags::empty()).ok();
    static CLEANERS: Option<(Vec<Pattern>, Pattern)> = cleaners();
 }
@@ -333,6 +361,7 @@ fn read_options() -> Options {
          _ => "word",
       },
       learn: switch(LEARN, true),
+      share: switch(SHARE, true),
    }
 }
 
@@ -384,7 +413,7 @@ fn define_old_lists() {
    }));
 }
 
-fn define_settings() {
+fn define_settings(shares: bool) {
    let field = |key: &str, title: &str, description: &str, kind: FieldKind| {
       Field {
          key: key.to_owned(),
@@ -411,7 +440,7 @@ fn define_settings() {
       value: value.to_owned(),
       label: label.to_owned(),
    };
-   settings::define_page(&[
+   let mut fields = vec![
       basic(
          MODE,
          "Mode",
@@ -472,8 +501,17 @@ fn define_settings() {
          "Learn which words you use from messages you send. This stays on your PC.",
          true,
       ),
-      field(PANEL, "Your dictionary", "Words here are never changed, and they show up as suggestions.", FieldKind::Notice(false)),
-   ]);
+   ];
+   if shares {
+      fields.push(switch_spec(
+         SHARE,
+         "Share With Discord",
+         "Share your dictionary with Discord's spellcheck, so added words lose their red underline too.",
+         true,
+      ));
+   }
+   fields.push(field(PANEL, "Your dictionary", "Words here are never changed, and they show up as suggestions.", FieldKind::Notice(false)));
+   settings::define_page(&fields);
 }
 
 fn saved_list(key: &str) -> Vec<String> {
@@ -529,6 +567,36 @@ fn load_words() -> (Vec<String>, Vec<String>) {
 
 fn with_state<T>(what: impl FnOnce(&mut State) -> T) -> Option<T> {
    STATE.with_borrow_mut(|state| state.as_mut().map(what))
+}
+
+/// Sends Discord's spellcheck the next words it is to hear of. What it says to
+/// them brings the ones after.
+async fn share_words() {
+   loop {
+      let batch = with_state(State::next_shared).unwrap_or_default();
+      if batch.is_empty() {
+         return;
+      }
+      if call_words(ComposerOp::SpellLearn, &batch) {
+         return;
+      }
+      with_state(|state| state.to_share.splice(0..0, batch).count());
+      sleep(SHARE_AGAIN).await;
+   }
+}
+
+fn call_words(op: ComposerOp, words: &[String]) -> bool {
+   let words = words.iter().map(|word| quote(word)).collect::<Vec<_>>().join(",");
+   call(Surface::Composer.name(), op.name(), &format!("{{\"words\":[{words}]}}")).is_ok()
+}
+
+/// Whether the host takes `word`, as one it refuses has the whole batch refused.
+fn can_share(word: &str) -> bool {
+   !word.is_empty() && word.len() <= SHARED_LONGEST && !word.contains(char::is_whitespace)
+}
+
+fn same_word(a: &str, b: &str) -> bool {
+   a.to_lowercase() == b.to_lowercase()
 }
 
 /// Reads the full lists and has them take the starter list's place.
@@ -788,16 +856,37 @@ fn parse_draft(payload: &str) -> Option<Draft> {
       text,
       selection: (point(0)?, point(1)?),
       editing: draft.get("editing").and_then(|editing| editing.boolean()).unwrap_or(false),
+      field: draft.get("field").and_then(|field| {
+         Some((
+            field.get("id")?.text()?,
+            field.get("focused").and_then(|focused| focused.boolean()).unwrap_or(false),
+         ))
+      }),
+   })
+}
+
+/// The `field` argument that has an operation act on the box being written in,
+/// nothing for the message box.
+fn field_arg() -> String {
+   FIELD.with_borrow(|field| {
+      field
+         .as_ref()
+         .map_or_else(String::new, |id| format!(",\"field\":{}", quote(id)))
    })
 }
 
 fn current_draft() -> Option<Draft> {
-   let answer = call(Surface::Composer.name(), ComposerOp::GetDraft.name(), "{}").ok()?;
+   let args = format!("{{{}}}", field_arg().trim_start_matches(','));
+   let answer = call(Surface::Composer.name(), ComposerOp::GetDraft.name(), &args).ok()?;
    parse_draft(&answer)
 }
 
 fn replace_range(start: usize, end: usize, text: &str) -> bool {
-   let args = format!("{{\"start\":{start},\"end\":{end},\"text\":{}}}", quote(text));
+   let args = format!(
+      "{{\"start\":{start},\"end\":{end},\"text\":{}{}}}",
+      quote(text),
+      field_arg()
+   );
    call(Surface::Composer.name(), ComposerOp::ReplaceRange.name(), &args).is_ok()
 }
 
@@ -805,16 +894,28 @@ fn replace_range(start: usize, end: usize, text: &str) -> bool {
 /// with `None` hides them.
 fn set_strip(chips: Option<&str>, place: &str, anchor: &str) {
    let args = format!(
-      "{{\"chips\":{},\"place\":\"{place}\",\"anchor\":{}}}",
+      "{{\"chips\":{},\"place\":\"{place}\",\"anchor\":{}{}}}",
       chips.unwrap_or("null"),
-      quote(anchor)
+      quote(anchor),
+      field_arg()
    );
    let _ = call(Surface::Composer.name(), ComposerOp::SetStrip.name(), &args);
 }
 
+/// Leaves the original's fading bar under `text`, which a fix just put at
+/// `start`.
+fn set_mark(start: usize, text: &str) {
+   // Only the message box's letters are known well enough to draw under.
+   if FIELD.with_borrow(Option::is_some) {
+      return;
+   }
+   let args = format!("{{\"start\":{start},\"text\":{}}}", quote(text));
+   let _ = call(Surface::Composer.name(), ComposerOp::SetMark.name(), &args);
+}
+
 fn set_menu(title: &str, items: &[String]) {
    let items = items.iter().map(|item| quote(item)).collect::<Vec<_>>().join(",");
-   let args = format!("{{\"title\":{},\"items\":[{items}]}}", quote(title));
+   let args = format!("{{\"title\":{},\"items\":[{items}]{}}}", quote(title), field_arg());
    let _ = call(Surface::Composer.name(), ComposerOp::SetPopup.name(), &args);
 }
 
@@ -967,7 +1068,8 @@ impl State {
       }
       let at = at_caret(draft)?;
       if at.all.trim().is_empty() && at.word.is_empty() && at.after.is_empty() {
-         self.kept.clear();
+         let own = kept_in();
+         self.kept.retain(|key| !key.starts_with(&own));
          self.last_fix = None;
          self.auto_space = None;
       }
@@ -1055,7 +1157,7 @@ impl State {
          kind:   SlotKind::Literal,
          insert: at.word.clone(),
       };
-      let fix_allowed = options.mode == Mode::Auto && !self.kept.contains(&key) && !looks_foreign(engine, &at.all);
+      let fix_allowed = options.mode == Mode::Auto && !self.kept.contains(&(kept_in() + &key)) && !looks_foreign(engine, &at.all);
 
       if let Some(fixed) = result.auto_correct.filter(|_| fix_allowed) {
          let lower = fixed.to_lowercase();
@@ -1137,10 +1239,44 @@ impl State {
                _ => Some("Ctrl Space"),
             }
             .map_or_else(|| "null".to_owned(), quote);
-            format!("{{\"text\":{},\"kind\":\"{kind}\",\"hint\":{hint}}}", quote(&label))
+            let tooltip = format!(
+               "{} \u{201c}{}\u{201d} ({}{})",
+               if slot.kind == SlotKind::Undo { "Undo, keep" } else { "Use" },
+               slot.insert,
+               if self.mac { "\u{2303}" } else { "Alt+" },
+               i + 1
+            );
+            format!(
+               "{{\"text\":{},\"kind\":\"{kind}\",\"hint\":{hint},\"tooltip\":{}}}",
+               quote(&label),
+               quote(&tooltip)
+            )
          })
          .collect();
       format!("[{}]", chips.join(","))
+   }
+
+   /// Goes over to the box `draft` is in, leaving what belongs to another.
+   /// `false` for a box that lost the focus, after its strip is gone.
+   fn enter(&mut self, draft: &Draft) -> bool {
+      let gone = draft.field.as_ref().is_some_and(|(_, focused)| !focused);
+      let id = draft.field.as_ref().map(|(id, _)| id.clone());
+      let before = FIELD.with_borrow(Clone::clone);
+      if gone && before != id {
+         return false;
+      }
+      if gone || before != id {
+         self.close_menu();
+         if self.strip_on {
+            self.strip_on = false;
+            set_strip(None, self.options.place, "");
+         }
+         self.last_fix = None;
+         self.auto_space = None;
+         self.dismissed = None;
+         FIELD.set(id.filter(|_| !gone));
+      }
+      !gone
    }
 
    /// Shows the strip for `draft`, or hides it.
@@ -1266,11 +1402,79 @@ impl State {
       self.blocked.retain(|word| !new.contains(&engine::normalize(word)));
       let saved = self.save_lists(true, self.blocked.len() != before);
       self.apply_words();
+      self.share(self.words.len() - added);
       (added, saved)
+   }
+
+   /// Has Discord's spellcheck hear of the words from `first` on.
+   fn share(&mut self, first: usize) {
+      if !self.shares || !self.options.share {
+         return;
+      }
+      self.to_share.extend_from_slice(&self.words[first..]);
+      if !self.sharing && !self.to_share.is_empty() {
+         self.sharing = true;
+         defer(SHARE_TAG, 0);
+      }
+   }
+
+   /// Takes the next words for Discord's spellcheck, without those gone from
+   /// the dictionary since. None ends the sharing.
+   fn next_shared(&mut self) -> Vec<String> {
+      let held: HashSet<&str> = self.words.iter().map(String::as_str).collect();
+      let mut batch = Vec::new();
+      while batch.len() < SHARED_AT_ONCE && self.options.share && !self.to_share.is_empty() {
+         let left = self.to_share.len().min(SHARED_AT_ONCE - batch.len());
+         batch.extend(
+            self
+               .to_share
+               .drain(..left)
+               .filter(|word| held.contains(word.as_str()) && can_share(word)),
+         );
+      }
+      if batch.is_empty() {
+         self.sharing = false;
+         self.to_share.clear();
+      }
+      batch
+   }
+
+   /// Notes the words Discord's spellcheck was taught.
+   fn shared(&mut self, words: Vec<String>) {
+      if join(&mut self.synced, words) > 0 {
+         save_list(SYNCED_KEY, &self.synced);
+      }
+      // Those removed while they were on their way.
+      let gone = self
+         .synced
+         .iter()
+         .filter(|word| !self.words.contains(word))
+         .cloned()
+         .collect::<Vec<_>>();
+      for word in gone {
+         self.unshare(&word);
+      }
+   }
+
+   /// Has Discord's spellcheck forget `word` if it only knows it from here.
+   fn unshare(&mut self, word: &str) {
+      let Some(at) = self.synced.iter().position(|held| held == word) else {
+         return;
+      };
+      let word = self.synced.remove(at);
+      save_list(SYNCED_KEY, &self.synced);
+      if self.shares
+         && self.options.share
+         && !self.words.iter().any(|held| same_word(held, &word))
+         && !call_words(ComposerOp::SpellUnlearn, &[word])
+      {
+         log_write(Level::Warn, "Discord's spellcheck keeps a removed word");
+      }
    }
 
    fn remove_word(&mut self, word: &str) {
       self.words.retain(|held| held != word);
+      self.unshare(word);
       self.save_lists(true, false);
       self.apply_words();
    }
@@ -1331,7 +1535,7 @@ impl State {
       if keep {
          self.add_word(learned_form(&fix.original));
       }
-      self.kept.insert(format!("{}:{}", fix.start, fix.original));
+      self.kept.insert(format!("{}{}:{}", kept_in(), fix.start, fix.original));
       true
    }
 
@@ -1352,7 +1556,7 @@ impl State {
                      self.add_word(learned_form(&view.word));
                   }
                }
-               self.kept.insert(view.key.clone());
+               self.kept.insert(kept_in() + &view.key);
             }
             let typo = kind == SlotKind::Fix || (kind == SlotKind::Suggestion && !self.engine.is_known(&view.word));
             let done = self.insert_slot(view, &slot.insert);
@@ -1398,6 +1602,7 @@ impl State {
          fixed:    fix.insert.clone(),
          sep:      sep.to_owned(),
       });
+      set_mark(view.start, &fix.insert);
       self.count_fix();
       true
    }
@@ -1441,7 +1646,7 @@ impl State {
       let only = |ctrl: bool, alt: bool| key.ctrl == ctrl && key.alt == alt && !key.meta && !key.shift;
       let accept = if (key.name == "space" || self.mac && key.name == "enter") && only(true, false) {
          Some(None)
-      } else if let Some(digit @ ('1' | '2' | '3')) = key.name.chars().next().filter(|_| key.name.len() == 1)
+      } else if let Some(digit @ '1'..='3') = key.name.chars().next().filter(|_| key.name.len() == 1)
          && only(self.mac, !self.mac)
       {
          Some(Some(digit as usize - '1' as usize))
@@ -1464,14 +1669,21 @@ impl State {
          return true;
       }
       if key.name == "escape" && !mods {
-         if let Some(view) = self.view(draft) {
-            self.dismissed = Some(view.key);
+         // Other boxes mostly sit in windows Escape would close, so the first one
+         // only hides what shows, be it suggestions or the way back from a fix.
+         let hides = draft.field.is_some() && self.strip_on;
+         let view = self.view(draft);
+         if view.is_some() || hides {
+            self.dismissed = view.map(|view| view.key);
             self.refresh(draft);
          }
-         return false;
+         return hides;
       }
       if key.name == "enter" && !key.shift {
-         self.kept.clear();
+         // Only the message box sends on Enter.
+         if draft.field.is_none() {
+            self.kept.retain(|key| !key.starts_with('/'));
+         }
          return false;
       }
       !mods && BOUNDARY.contains(&typed) && self.options.mode == Mode::Auto && self.auto_fix(draft, typed)
@@ -1570,12 +1782,20 @@ fn mode_rows(mode: Mode) -> String {
    )
 }
 
+/// Has the composer events tell of the other boxes people write in too.
+const EVERY_BOX: &str = r#"{"fields":"all"}"#;
+
+/// What the words kept as typed in the box being written in are filed under.
+fn kept_in() -> String {
+   FIELD.with_borrow(|field| format!("{}/", field.as_deref().unwrap_or_default()))
+}
+
 struct Autocorrect;
 
 #[sunbird_sdk::plugin(
    platform: "desktop",
    grants: [surfaces, messages, files, plugins, gateway, http, database],
-   description: "Phone style autocorrect for the chat box. Suggestions show above what you type, typos get fixed when you press space, and Backspace undoes a fix.",
+   description: "Phone style autocorrect for the chat box and every other box you write in, like your custom status and About Me. Suggestions show above what you type, typos get fixed when you press space, and Backspace undoes a fix.",
    version: "2.1.4",
    min_sunbird: "2026.12.25.1200",
    author: "Cindercord",
@@ -1584,11 +1804,10 @@ impl Plugin for Autocorrect {
    async fn init() -> Result<(), String> {
       let fixed = storage::get(FIXED_KEY).and_then(|saved| saved.trim().parse().ok()).unwrap_or(0);
       let (words, blocked) = load_words();
-      define_settings();
       let composer = Surface::Composer.name();
       let mut listeners = vec![
-         listen(DRAFT_TAG, composer, ComposerKind::DraftChanged.name(), "null"),
-         listen(KEY_TAG, composer, ComposerKind::Key.name(), "null"),
+         listen(DRAFT_TAG, composer, ComposerKind::DraftChanged.name(), EVERY_BOX),
+         listen(KEY_TAG, composer, ComposerKind::Key.name(), EVERY_BOX),
          listen(POPUP_TAG, composer, ComposerKind::Popup.name(), "null"),
       ]
       .into_iter()
@@ -1604,6 +1823,15 @@ impl Plugin for Autocorrect {
          }
       }
 
+      let shares = match listen(SPELL_TAG, composer, ComposerKind::SpellChanged.name(), "null") {
+         Ok(listener) => {
+            listeners.push(listener);
+            true
+         },
+         Err(_) => false,
+      };
+      define_settings(shares);
+
       let mut engine = Engine::new(is_laugh);
       load_learned(&mut engine);
       load_reverts(&mut engine);
@@ -1613,6 +1841,10 @@ impl Plugin for Autocorrect {
          blocked,
          words_due: false,
          blocked_due: false,
+         shares,
+         synced: saved_list(SYNCED_KEY),
+         to_share: Vec::new(),
+         sharing: false,
          lists_failed: false,
          loading: false,
          names_from: None,
@@ -1632,14 +1864,17 @@ impl Plugin for Autocorrect {
       };
       panel::open(&state);
       state.apply_words();
+      state.share(0);
       STATE.set(Some(state));
       defer(LISTS_TAG, 0);
       Ok(())
    }
 
    async fn deferred(tag: u32, _id: u64) {
-      if tag == LISTS_TAG {
-         load_lists().await;
+      match tag {
+         LISTS_TAG => load_lists().await,
+         SHARE_TAG => share_words().await,
+         _ => {},
       }
    }
 
@@ -1655,13 +1890,16 @@ impl Plugin for Autocorrect {
       });
    }
 
-   async fn setting_changed(_key: String, _value: Value) {
+   async fn setting_changed(key: String, _value: Value) {
       let draft = current_draft();
       STATE.with_borrow_mut(|state| {
          let Some(state) = state.as_mut() else {
             return;
          };
          state.options = read_options();
+         if key == SHARE {
+            state.share(0);
+         }
          if let Some(draft) = draft {
             state.refresh(&draft);
          }
@@ -1745,6 +1983,32 @@ impl Plugin for Autocorrect {
          }
          return;
       }
+      if tag == SPELL_TAG {
+         let Some(done) = Json::parse(&payload) else {
+            return;
+         };
+         let flag = |key: &str| done.get(key).and_then(|flag| flag.boolean());
+         if flag("forgot") == Some(true) {
+            return;
+         }
+         let words = done
+            .get("words")
+            .map(|words| words.items().iter().filter_map(Json::text).collect())
+            .unwrap_or_default();
+         let running = flag("running") == Some(true);
+         with_state(|state| {
+            state.shared(words);
+            if !running {
+               state.sharing = false;
+               state.to_share.clear();
+            }
+         });
+         if running {
+            sleep(BETWEEN_SHARES).await;
+            share_words().await;
+         }
+         return;
+      }
       if tag == POPUP_TAG {
          let Some(event) = Json::parse(&payload) else {
             return;
@@ -1780,10 +2044,17 @@ impl Plugin for Autocorrect {
       let Some(draft) = parse_draft(&payload) else {
          return;
       };
-      with_state(|state| {
-         state.refresh(&draft);
+      let writing = with_state(|state| {
+         let writing = state.enter(&draft);
+         if writing {
+            state.refresh(&draft);
+         }
          state.show_fixed();
+         writing
       });
+      if writing != Some(true) {
+         return;
+      }
       if !draft.text.is_empty()
          && refresh_names().await
          && let Some(draft) = current_draft()
@@ -1803,6 +2074,14 @@ impl Plugin for Autocorrect {
       if matches!(key.name.as_str(), "shift" | "control" | "alt" | "platform" | "function") {
          return None;
       }
+      let field = Json::parse(&payload)?.get("field").and_then(|field| field.get("id")?.text());
+      if field != FIELD.with_borrow(Clone::clone) {
+         // Its draft is on the way and tells of it first.
+         let args = format!("{{\"field\":{}}}", field.as_ref().map_or_else(|| "null".to_owned(), |id| quote(id)));
+         let answer = call(Surface::Composer.name(), ComposerOp::GetDraft.name(), &args).ok()?;
+         let draft = parse_draft(&answer)?;
+         with_state(|state| state.enter(&draft));
+      }
       let draft = current_draft()?;
       let handled = STATE.with_borrow_mut(|state| state.as_mut().is_some_and(|state| state.key(&key, &draft)));
       handled.then(|| "{\"handled\":true}".to_owned())
@@ -1810,7 +2089,7 @@ impl Plugin for Autocorrect {
 
    fn send(_tag: u32, text: String, _place: Place) -> Verdict {
       with_state(|state| {
-         state.kept.clear();
+         state.kept.retain(|key| !key.starts_with('/'));
          state.last_fix = None;
          state.auto_space = None;
          state.dismissed = None;

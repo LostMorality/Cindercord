@@ -58,6 +58,9 @@ pub enum Target {
    /// title.
    SettingsPane,
    Overlays,
+   /// The view with the account row, which draws the panels over it.
+   #[cfg_attr(not(x86_desktop), expect(dead_code, reason = "no window is known there"))]
+   UserPanel,
    #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
    Lens,
    #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]

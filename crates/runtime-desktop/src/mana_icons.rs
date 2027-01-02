@@ -26,6 +26,10 @@ use std::{
          Ordering,
       },
    },
+   time::{
+      Duration,
+      Instant,
+   },
 };
 
 use phoenix_hook::image::Image;
@@ -57,6 +61,14 @@ const SPARE: usize = 2048;
 const NO_ICON: u16 = u16::MAX;
 /// The longest picture address a row keeps.
 const URL_MAX: usize = 512;
+/// What an icon that is an emoji's picture starts with, the emoji after it.
+pub const EMOJI: &str = "emoji:";
+/// How wide an emoji's picture is drawn, for a row's icon on a large screen.
+const EMOJI_SIDE: u32 = 72;
+/// Emojis drawn at most, as each picture stays.
+const EMOJI_MAX: usize = 256;
+/// How long the rows' own drawing gets to ask for an emoji's picture.
+const EMOJI_WAIT: Duration = Duration::from_secs(1);
 /// What an entry draws whose row shows a picture or only a color.
 const BLANK: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"></svg>"#;
 
@@ -79,6 +91,22 @@ struct Look {
    label:  Option<u32>,
    /// The place [`crate::menu_sliders`] keeps the row's slider at.
    slider: Option<u8>,
+   /// A second SVG over the first and its color, `0xRRGGBB`, the row's without
+   /// one.
+   over:   Option<(&'static str, Option<u32>)>,
+   /// Whether the radio button at the row's end is on, when it has one.
+   radio:  Option<bool>,
+}
+
+impl Look {
+   const PLAIN: Self = Self {
+      base:   Base::Nothing,
+      tint:   None,
+      label:  None,
+      slider: None,
+      over:   None,
+      radio:  None,
+   };
 }
 
 impl Look {
@@ -86,6 +114,7 @@ impl Look {
    const fn on_row(self) -> bool {
       self.label.is_some()
          || self.slider.is_some()
+         || self.radio.is_some()
          || matches!(self.base, Base::Nothing | Base::Picture(_))
    }
 }
@@ -238,6 +267,9 @@ pub fn is_picture(icon: &str) -> bool {
    reason = "outer None: a Mana name; inner None: nothing to draw"
 )]
 pub fn own(icon: &str) -> Option<Option<u16>> {
+   if let Some(name) = icon.strip_prefix(EMOJI) {
+      return Some(emoji(name));
+   }
    if icon.contains("<svg") {
       Some(svg(icon))
    } else if is_picture(icon) {
@@ -249,12 +281,24 @@ pub fn own(icon: &str) -> Option<Option<u16>> {
 
 /// The number that draws `svg`, in its own color when it has one.
 fn svg(svg: &str) -> Option<u16> {
+   // Without a color of its own no layer can go over another.
+   if TABLE.get()?.color_tag.is_some()
+      && let Some(((lower, tint), (upper, color))) = crate::icons::stacked(svg)
+      && let Some(base) = crate::icons::register(&lower)
+      && let Some(over) = crate::icons::register(&upper)
+   {
+      return number(Look {
+         base: Base::Svg(base),
+         tint: tint.map(|color| color & 0xFF_FFFF),
+         over: Some((over, color.map(|color| color & 0xFF_FFFF))),
+         ..Look::PLAIN
+      });
+   }
    let path = crate::icons::register(svg)?;
    number(Look {
-      base:   Base::Svg(path),
-      tint:   crate::icons::fill(svg).map(|color| color & 0xFF_FFFF),
-      label:  None,
-      slider: None,
+      base: Base::Svg(path),
+      tint: crate::icons::fill(svg).map(|color| color & 0xFF_FFFF),
+      ..Look::PLAIN
    })
 }
 
@@ -265,11 +309,120 @@ fn picture(url: &str) -> Option<u16> {
       return None;
    }
    number(Look {
-      base:   Base::Picture(kept(url, full())?),
-      tint:   None,
-      label:  None,
-      slider: None,
+      base: Base::Picture(kept(url, full())?),
+      ..Look::PLAIN
    })
+}
+
+/// An emoji's picture: being drawn, one no font here has, or its PNG and the
+/// path the client draws it from.
+enum Emoji {
+   Drawing,
+   Missing,
+   Drawn { path: &'static str, png: Vec<u8> },
+}
+
+static EMOJIS: Mutex<Option<HashMap<String, Emoji>>> = Mutex::new(None);
+/// When a row first showed an emoji's picture, and whether the client then
+/// asked for it. One that never does shows no pictures of ours.
+static EMOJI_SHOWN: OnceLock<Instant> = OnceLock::new();
+static EMOJI_ASKED: AtomicBool = AtomicBool::new(false);
+
+/// The client asked for the picture at `path`, one of [`EMOJIS`] perhaps.
+pub fn picture_asked(path: &str) {
+   if !EMOJI_ASKED.load(Ordering::Relaxed)
+      && EMOJIS
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .as_ref()
+         .is_some_and(|emojis| {
+            emojis
+               .values()
+               .any(|emoji| matches!(emoji, Emoji::Drawn { path: known, .. } if *known == path))
+         })
+   {
+      EMOJI_ASKED.store(true, Ordering::Relaxed);
+   }
+}
+
+/// Whether the rows' drawing is known to have left our pictures out.
+fn emojis_fail() -> bool {
+   !EMOJI_ASKED.load(Ordering::Relaxed)
+      && EMOJI_SHOWN
+         .get()
+         .is_some_and(|shown| shown.elapsed() > EMOJI_WAIT)
+}
+
+/// `label` and `icon` as a row shows them: an emoji without a picture (yet)
+/// goes before the label instead.
+pub fn or_in_label(label: &str, icon: Option<&str>) -> (String, Option<String>) {
+   let Some(emoji) = icon.and_then(|icon| icon.strip_prefix(EMOJI)) else {
+      return (label.to_owned(), icon.map(str::to_owned));
+   };
+   if emoji_path(emoji).is_some() {
+      return (label.to_owned(), icon.map(str::to_owned));
+   }
+   (format!("{emoji} {label}").trim().to_owned(), None)
+}
+
+/// The path of `emoji`'s picture. The first ask draws it on another thread,
+/// as that reads the system's fonts.
+fn emoji_path(emoji: &str) -> Option<&'static str> {
+   ROW.get()?.0.picture?;
+   if emoji.is_empty() || emoji.len() > 64 || !crate::icons::ready() || emojis_fail() {
+      return None;
+   }
+   let mut held = EMOJIS.lock().unwrap_or_else(PoisonError::into_inner);
+   let emojis = held.get_or_insert_default();
+   match emojis.get(emoji) {
+      Some(Emoji::Drawn { path, png }) => {
+         if !crate::icons::shows_picture(path) {
+            crate::icons::show_picture(png.clone())?;
+         }
+         return Some(path);
+      },
+      Some(Emoji::Drawing | Emoji::Missing) => return None,
+      None if emojis.len() >= EMOJI_MAX => return None,
+      None => {},
+   }
+   emojis.insert(emoji.to_owned(), Emoji::Drawing);
+   drop(held);
+   let name = emoji.to_owned();
+   let spawned = std::thread::Builder::new()
+      .name("sunbird-emoji".to_owned())
+      .spawn(move || {
+         let drawn = phoenix_themes::decode::draw_emoji(&name, EMOJI_SIDE)
+            .inspect_err(|err| log::warn!("menu rows: no picture of an emoji: {err}"))
+            .ok()
+            .and_then(|drawn| {
+               Some(Emoji::Drawn {
+                  path: gpui::intern_str(&crate::icons::show_picture(drawn.png.clone())?),
+                  png:  drawn.png,
+               })
+            });
+         EMOJIS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert_default()
+            .insert(name, drawn.unwrap_or(Emoji::Missing));
+      });
+   if let Err(err) = spawned {
+      log::warn!("menu rows: no thread for an emoji: {err}");
+   }
+   None
+}
+
+/// The number whose row shows `emoji`'s picture.
+fn emoji(emoji: &str) -> Option<u16> {
+   let path = emoji_path(emoji)?;
+   let number = number(Look {
+      base: Base::Picture(path),
+      ..Look::PLAIN
+   });
+   if number.is_some() {
+      let _ = EMOJI_SHOWN.set(Instant::now());
+   }
+   number
 }
 
 /// `url` for as long as the client runs. Kept strings are never freed, so a
@@ -310,25 +463,28 @@ pub fn draws_rows() -> bool {
 /// The number for `icon` on the row whose slider is at `slider`.
 pub fn sliding(icon: Option<u16>, slider: u8) -> Option<u16> {
    ROW.get()?;
-   let look = icon.map_or(
-      Look {
-         base:   Base::Nothing,
-         tint:   None,
-         label:  None,
-         slider: None,
-      },
-      |icon| {
-         look_of(icon).unwrap_or(Look {
-            base:   Base::Mana(icon),
-            tint:   None,
-            label:  None,
-            slider: None,
-         })
-      },
-   );
    number(Look {
       slider: Some(slider),
-      ..look
+      ..drawn(icon)
+   })
+}
+
+/// The number for `icon` on a row that ends in a radio button.
+pub fn radio(icon: Option<u16>, on: bool) -> Option<u16> {
+   ROW.get()?;
+   number(Look {
+      radio: Some(on),
+      ..drawn(icon)
+   })
+}
+
+/// What `icon` draws, one of Discord's own or the plugins'.
+fn drawn(icon: Option<u16>) -> Look {
+   icon.map_or(Look::PLAIN, |icon| {
+      look_of(icon).unwrap_or(Look {
+         base: Base::Mana(icon),
+         ..Look::PLAIN
+      })
    })
 }
 
@@ -349,15 +505,13 @@ pub fn colored(icon: Option<u16>, color: u32) -> Option<u16> {
             base: Base::Mana(icon),
             tint: Some(color),
             label,
-            slider: None,
+            ..Look::PLAIN
          }
       },
       (None, None) => {
          Look {
-            base:   Base::Nothing,
-            tint:   None,
-            label:  Some(label?),
-            slider: None,
+            label: Some(label?),
+            ..Look::PLAIN
          }
       },
    };
@@ -399,7 +553,7 @@ fn number(look: Look) -> Option<u16> {
    };
    // SAFETY: `from` is one of Discord's own entries and `filled` a spare one
    // of the same buffer, which no number handed out names yet.
-   unsafe { fill(table, longer.entries, from, longer.filled, path, look.tint) };
+   unsafe { fill(table, longer.entries, from, longer.filled, path, look.tint, look.over) };
    if look.on_row() {
       ON_ROW
          .write()
@@ -480,7 +634,7 @@ fn plain_entry(table: &IconTable, entries: usize) -> Option<usize> {
 }
 
 /// Writes entry `to` as entry `from`, with one layer of `path` when there is
-/// one, and its main layers in `tint`.
+/// one, its main layers in `tint`, and `over` with its color on top.
 ///
 /// # Safety
 ///
@@ -493,6 +647,7 @@ unsafe fn fill(
    to: usize,
    path: Option<&'static str>,
    tint: Option<u32>,
+   over: Option<(&'static str, Option<u32>)>,
 ) {
    let words = |id: usize| std::ptr::with_exposed_provenance_mut::<u64>(entries + id * table.entry);
    // SAFETY: the caller's guarantee, and every layer the entry counts is
@@ -513,8 +668,16 @@ unsafe fn fill(
             .cast::<[f32; 4]>()
             .write([0.0, 0.0, VIEW, VIEW]);
       }
+      let mut top = own[..table.layer / 8].to_vec();
       if let (Some(tint), Some(tag)) = (tint, table.color_tag) {
          tint_layers(&mut own, table.layer / 8, tag, tint);
+      }
+      if let (Some((over, color)), Some(tag)) = (over, table.color_tag) {
+         put_text(&mut top, table.path / 8, over);
+         if let Some(color) = color {
+            top[0] = tinted(tag, color);
+         }
+         own.extend(top);
       }
       let count = own.len() * 8 / table.layer;
       let own = Box::leak(own.into_boxed_slice())
@@ -531,6 +694,11 @@ fn put_text(words: &mut [u64], at: usize, text: &'static str) {
    words[at + 1] = text.len() as u64;
 }
 
+/// A layer's first word with color `tint`.
+const fn tinted(tag: u32, tint: u32) -> u64 {
+   tag as u64 | ((tint << 8 | 0xFF) as u64) << 32
+}
+
 /// Gives the layers in the row's own color, tag 0, or without any all of them,
 /// `tint`.
 fn tint_layers(words: &mut [u64], layer: usize, tag: u32, tint: u32) {
@@ -538,7 +706,7 @@ fn tint_layers(words: &mut [u64], layer: usize, tag: u32, tint: u32) {
    let all = !words.chunks_exact(layer).any(main);
    for words in words.chunks_exact_mut(layer) {
       if all || main(words) {
-         words[0] = u64::from(tag) | u64::from(tint << 8 | 0xFF) << 32;
+         words[0] = tinted(tag, tint);
       }
    }
 }
@@ -556,10 +724,14 @@ unsafe extern "C" fn draw_row_detour(refs: *mut usize, a1: usize, a2: usize, a3:
       .flatten();
    // SAFETY: forwards every argument to the original.
    let node = unsafe { orig(refs, a1, a2, a3) };
-   look.and_then(|look| look.slider).map_or(node, |slider| {
-      // SAFETY: the row's node as Discord's own function just returned it.
-      unsafe { crate::menu_sliders::mark(node, slider) }
-   })
+   // SAFETY: the row's node as Discord's own function just returned it.
+   unsafe {
+      match look.map(|look| (look.slider, look.radio)) {
+         Some((Some(slider), _)) => crate::menu_sliders::mark(node, slider),
+         Some((None, Some(on))) => crate::menu_sliders::mark_radio(node, on),
+         _ => node,
+      }
+   }
 }
 
 /// A row's item as Discord made it, put back once the row is drawn.
@@ -568,6 +740,7 @@ struct Dressed {
    colors:  Option<[(*mut usize, usize); 2]>,
    picture: Option<(*mut [u64; 6], [u64; 6])>,
    slider:  Option<u8>,
+   radio:   Option<bool>,
    /// What the row's colors point at meanwhile.
    _color:  Box<u32>,
 }
@@ -624,6 +797,7 @@ impl Dressed {
             colors,
             picture,
             slider: look.slider,
+            radio: look.radio,
             _color: color,
          })
       }
@@ -721,6 +895,7 @@ mod tests {
             1,
             Some("sunbird/icons/a.svg"),
             Some(0xAA_BBCC),
+            None,
          );
       }
       assert_eq!(entries[0], [5, 6, layers, 1, 0, 0, 1, 1, view, 0]);
@@ -733,6 +908,44 @@ mod tests {
       // SAFETY: `fill` leaked one layer there.
       let own = unsafe { own.read() };
       assert_eq!((own[0], own[4]), (0xAABB_CCFF_0000_0003, 19));
+      // SAFETY: as above, the second entry anew.
+      unsafe {
+         fill(
+            &table,
+            at,
+            0,
+            1,
+            Some("sunbird/icons/a.svg"),
+            None,
+            Some(("sunbird/icons/ab.svg", Some(0xFF_FFFF))),
+         );
+      }
+      assert_eq!(entries[1][3], 2);
+      let own = std::ptr::with_exposed_provenance::<[u64; 12]>(
+         usize::try_from(entries[1][2]).expect("64-bit"),
+      );
+      // SAFETY: `fill` leaked two layers there.
+      let own = unsafe { own.read() };
+      assert_eq!((own[0], own[4]), (0, 19));
+      assert_eq!((own[6], own[10]), (0xFFFF_FFFF_0000_0003, 20));
+      // SAFETY: as above, with the row's color on top.
+      unsafe {
+         fill(
+            &table,
+            at,
+            0,
+            1,
+            Some("sunbird/icons/a.svg"),
+            Some(0xAA_BBCC),
+            Some(("sunbird/icons/ab.svg", None)),
+         );
+      }
+      let own = std::ptr::with_exposed_provenance::<[u64; 12]>(
+         usize::try_from(entries[1][2]).expect("64-bit"),
+      );
+      // SAFETY: `fill` leaked two layers there.
+      let own = unsafe { own.read() };
+      assert_eq!((own[0], own[6], own[10]), (0xAABB_CCFF_0000_0003, 0, 20));
    }
 
    #[test]
@@ -740,9 +953,8 @@ mod tests {
       let look = |base, label| {
          Look {
             base,
-            tint: None,
             label,
-            slider: None,
+            ..Look::PLAIN
          }
       };
       assert!(!look(Base::Mana(1), None).on_row());
@@ -754,5 +966,10 @@ mod tests {
          ..look(Base::Mana(1), None)
       };
       assert!(slider.on_row());
+      let radio = Look {
+         radio: Some(false),
+         ..look(Base::Mana(1), None)
+      };
+      assert!(radio.on_row());
    }
 }

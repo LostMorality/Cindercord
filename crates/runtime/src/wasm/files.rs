@@ -198,7 +198,7 @@ impl files::Host for Guest {
          return Err(format!("{} bytes is over the {MAX_PICTURE} byte limit", bytes.len()));
       }
       if !is_picture(&bytes) {
-         return Err("not a PNG, JPEG, GIF or WebP picture".to_owned());
+         return Err("not a PNG, JPEG, GIF, WebP, AVIF or BMP picture".to_owned());
       }
       crate::platform()
          .ok_or_else(|| "no client yet".to_owned())?
@@ -219,6 +219,35 @@ fn is_picture(bytes: &[u8]) -> bool {
       || bytes.starts_with(b"\xff\xd8\xff")
       || bytes.starts_with(b"GIF8")
       || (bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"))
+      || is_bitmap(bytes)
+      || is_avif(bytes)
+}
+
+/// A Windows bitmap: its own length, then a header of a known size whose
+/// pixels start inside it.
+fn is_bitmap(bytes: &[u8]) -> bool {
+   const HEADERS: [u32; 6] = [12, 40, 52, 56, 108, 124];
+   let word = |at: usize| {
+      let word = bytes.get(at..at + 4)?;
+      Some(u32::from_le_bytes(word.try_into().ok()?))
+   };
+   bytes.starts_with(b"BM")
+      && word(14).is_some_and(|header| HEADERS.contains(&header))
+      && word(10).is_some_and(|pixels| (26..bytes.len()).contains(&(pixels as usize)))
+}
+
+/// An ISO media file that names AVIF among its brands.
+fn is_avif(bytes: &[u8]) -> bool {
+   let Some(size) = bytes.get(..4).and_then(|size| <[u8; 4]>::try_from(size).ok()) else {
+      return false;
+   };
+   let end = (u32::from_be_bytes(size) as usize).min(bytes.len()).min(256);
+   if bytes.get(4..8) != Some(b"ftyp") || end < 16 {
+      return false;
+   }
+   let is = |brand: &[u8]| matches!(brand, b"avif" | b"avis");
+   // The minor version stands between the major brand and the others.
+   is(&bytes[8..12]) || bytes[16..end].as_chunks::<4>().0.iter().any(|brand| is(brand))
 }
 
 /// The file the user picks, or `None` when they picked nothing.
@@ -670,6 +699,28 @@ impl apps::Host for Guest {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn knows_bitmaps_and_avif() {
+      let bitmap = |header: u32, pixels: u32| {
+         let mut bytes = b"BM".to_vec();
+         bytes.extend([0; 8]);
+         bytes.extend(pixels.to_le_bytes());
+         bytes.extend(header.to_le_bytes());
+         bytes.resize(70, 0);
+         bytes
+      };
+      assert!(is_picture(&bitmap(40, 54)));
+      assert!(is_picture(&bitmap(124, 60)));
+      assert!(!is_picture(&bitmap(41, 54)));
+      assert!(!is_picture(&bitmap(40, 70)));
+      assert!(!is_picture(b"BM"));
+      assert!(is_picture(b"\0\0\0\x10ftypavif\0\0\0\0"));
+      assert!(is_picture(b"\0\0\0\x18ftypmif1\0\0\0\0mif1avif"));
+      assert!(!is_picture(b"\0\0\0\x14ftypmif1\0\0\0\0mif1avif"));
+      assert!(!is_picture(b"\0\0\0\x14ftypisom\0\0\0\0mp42"));
+      assert!(!is_picture(b"\0\0\0\x10ftyp"));
+   }
 
    #[test]
    fn names_lose_paths_and_bad_characters() {

@@ -10,6 +10,7 @@ use serde_json::{
 #[expect(dead_code, reason = "the plugin uses the rest")]
 #[path = "../../../../plugins/show-connections/src/layout.rs"]
 mod layout;
+#[expect(dead_code, reason = "the plugin uses the rest")]
 #[path = "../../../../plugins/show-connections/src/platforms.rs"]
 mod platforms;
 
@@ -20,6 +21,7 @@ use layout::{
 };
 use platforms::{
    Look,
+   logo,
    look,
    page,
 };
@@ -65,6 +67,12 @@ fn each_service_has_a_logo_or_its_name() {
    assert_eq!(look("ebay"), Some(Look::Name("eBay")));
    assert!(matches!(look("github"), Some(Look::Svg(_))));
    assert_eq!(look("something-new"), None);
+   assert_eq!(
+      logo("steam"),
+      Some(("img_account_sync_steam_white", "img_account_sync_steam_light"))
+   );
+   assert_eq!(logo("ebay").map(|(dark, light)| dark == light), Some(true));
+   assert!(logo("soundcloud").is_none() && matches!(look("soundcloud"), Some(Look::Svg(_))));
 }
 
 #[test]

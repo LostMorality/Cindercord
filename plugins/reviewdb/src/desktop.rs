@@ -511,6 +511,7 @@ fn badges(sender: &Sender, header: &Node) -> Result<(), String> {
          Some(link) if !link.is_empty() => pressable(Action::Link(link.clone()), &shown)?,
          _ => shown,
       };
+      let _ = shown.set_tooltip(Some(&badge.name));
       header.insert(&shown, None);
    }
    Ok(())
@@ -561,10 +562,11 @@ fn review_row(user: u64, review: &Review, known: &Known) -> Result<Node, String>
    }
    badges(sender, &header)?;
    if !system && !settings_flag("hideTimestamps") {
-      header.insert(
-         &words(&date(review.timestamp), 12, 500, "text-muted")?,
-         None,
-      );
+      let when = words(&date(review.timestamp), 12, 500, "text-muted")?;
+      if let Some(full) = long_date(review.timestamp) {
+         let _ = when.set_tooltip(Some(&full));
+      }
+      header.insert(&when, None);
    }
    content.insert(&header, None);
    let (text, images) = media(&review.comment);

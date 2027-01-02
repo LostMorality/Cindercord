@@ -284,6 +284,14 @@ pub enum Tweak {
    /// A newly opened GIF picker shows the favorites, one step back from the
    /// categories.
    GifPickerFavorites,
+   /// Xbox and Epic Games accounts on a profile open their page.
+   ConnectionLinks,
+   /// The user's own activity card has its buttons, as everyone else's has.
+   OwnActivityButtons,
+   /// The account panel shows the username, as with the pointer over it.
+   AlwaysShowUsername,
+   /// Names in the member list have no font, effect or gradient of their own.
+   PlainMemberNames,
    /// Build the expanded Shift toolbar on message hover. Windows x64 only.
    ExpandedMessageToolbar,
    /// Only include the foreground account in the Windows taskbar badge.
@@ -350,6 +358,9 @@ pub enum Tweak {
    AdvancedPermissions,
    /// A channel's permission page leaves out the simplified permissions card.
    HideSimplifiedPermissions,
+   /// That card folds away under a title of its own, folded at first when
+   /// `closed`.
+   CollapseSimplifiedPermissions { closed: bool },
    /// Role and permission edits skip the lockout prevention check ("Pretty sure
    /// you don't want to do this").
    NoPermissionLockout,
@@ -587,6 +598,10 @@ impl FromStr for Tweak {
          "ctrl-enter-send" => Self::CtrlEnterSend,
          "gif-paste" => Self::GifPaste,
          "gif-picker-favorites" => Self::GifPickerFavorites,
+         "connection-links" => Self::ConnectionLinks,
+         "own-activity-buttons" => Self::OwnActivityButtons,
+         "always-show-username" => Self::AlwaysShowUsername,
+         "plain-member-names" => Self::PlainMemberNames,
          "solid-surfaces" => Self::SolidSurfaces,
          "no-onboarding-delay" => Self::NoOnboardingDelay,
          "no-push-to-talk" => Self::NoPushToTalk,
@@ -607,6 +622,10 @@ impl FromStr for Tweak {
          "force-owner-crown" => Self::ForceOwnerCrown,
          "advanced-permissions" => Self::AdvancedPermissions,
          "hide-simplified-permissions" => Self::HideSimplifiedPermissions,
+         "collapse-simplified-permissions" => Self::CollapseSimplifiedPermissions { closed: false },
+         "collapse-simplified-permissions:closed" => {
+            Self::CollapseSimplifiedPermissions { closed: true }
+         },
          "no-permission-lockout" => Self::NoPermissionLockout,
          "no-onboarding-requirements" => Self::NoOnboardingRequirements,
          "sort-friend-requests" => Self::SortFriendRequests,
@@ -817,6 +836,8 @@ pub struct PieceDetail {
    pub cards:   Option<Vec<String>>,
    /// Addresses of pictures drawn round before its icons, in channel rows.
    pub images:  Vec<String>,
+   /// How many percent as opaque its text is, all without one.
+   pub opacity: Option<u8>,
 }
 
 /// What `decorations` `detail` adds to one drawing.
@@ -851,6 +872,42 @@ pub struct Detail {
    /// A box around the drawing: theme colors' names or `#rrggbb`.
    pub background:      Option<String>,
    pub border:          Option<String>,
+   /// The earlier versions of a `message-edits` drawing as runs of markdown,
+   /// for clients that draw markdown there. The pieces hold them as text.
+   pub versions:        Vec<Vec<Run>>,
+   /// The message's own text as runs, drawn in place of it.
+   pub current:         Vec<Run>,
+   /// Ids of attachments, and their places among the message's from 0, of
+   /// which a `message-media` drawing is about alone. Empty is all pictures.
+   pub only:            Vec<u64>,
+   /// Draws a `message-content-markup` box as wide as its content.
+   pub chip:            Option<Chip>,
+   /// How opaque a message's row is, in percent, and under the pointer.
+   pub opacity:         Option<[u8; 2]>,
+}
+
+/// The sizes of a small box under a message, in pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Deserialize)]
+#[serde(default)]
+pub struct Chip {
+   /// Of its text and icons.
+   pub text:    u8,
+   pub icon:    u8,
+   /// Between an icon and the text.
+   pub gap:     u8,
+   /// Above and below, then beside.
+   pub padding: [u8; 2],
+   /// Between it and the message.
+   pub above:   u8,
+}
+
+/// A run of markdown in a version of a message.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, serde::Deserialize)]
+#[serde(default)]
+pub struct Run {
+   pub text:  String,
+   /// A theme color's name or `#rrggbb`, which also washes over its emojis.
+   pub color: Option<String>,
 }
 
 impl Detail {
@@ -862,6 +919,9 @@ impl Detail {
          || self.mention_name.is_some()
          || self.name_color.is_some()
          || self.hide_tag
+         || self.opacity.is_some()
+         || !self.versions.is_empty()
+         || !self.current.is_empty()
    }
 }
 
@@ -1093,6 +1153,8 @@ pub struct FloatingPanelLook {
    /// Its body alone in the middle of the window over a dimmed backdrop, which
    /// a press closes.
    pub overlay:       bool,
+   /// How dark that backdrop is, in percent.
+   pub dim:           u8,
 }
 
 /// How tall a floating panel's body may grow before it scrolls.
@@ -1153,6 +1215,265 @@ pub struct PageNode {
    pub key:      u32,
    pub kind:     PageKind,
    pub children: Vec<Self>,
+   pub extras:   NodeExtras,
+}
+
+/// What a plugin set on a node past its kind, each with a function of its own.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[expect(clippy::struct_excessive_bools, reason = "each is a switch of its own")]
+pub struct NodeExtras {
+   /// Shown over the node while the pointer is on it.
+   pub tooltip:         Option<String>,
+   /// Underlines a label while the pointer is on it.
+   pub hover_underline: bool,
+   /// The theme variable or `#rrggbb` an icon is drawn in.
+   pub icon_color:      Option<String>,
+   /// A box's shadows, the first on top.
+   pub shadows:         Vec<BoxShadow>,
+   /// Enter in an input reports [`PageEvent::Submitted`].
+   pub submits:         bool,
+   /// Escape in an input reports [`PageEvent::Escaped`].
+   pub escapes:         bool,
+   /// A link pasted over text picked in an input makes a masked link of it.
+   pub masks_links:     bool,
+   /// A slider only stops on its marks. Settings pages set it.
+   pub sticks:          bool,
+   /// Lies over the box it is in.
+   pub layer:           Option<Layer>,
+   /// Shown while the pointer is over the node it is in.
+   pub hover_shown:     bool,
+   pub motion:          Option<Motion>,
+   /// How a slider is drawn in place of Discord's.
+   pub bar:             Option<SliderBar>,
+   /// The corners of an image.
+   pub image_radius:    Option<f32>,
+   /// How near its end a scrolling box reports [`PageEvent::Pressed`].
+   pub scroll_end:      Option<f32>,
+   /// The theme variable or `#rrggbb` the text and icons in a box, or a label
+   /// or an icon, are drawn in while the pointer is on it.
+   pub hover_color:     Option<String>,
+   /// The color of the line under a label or all text in a box.
+   pub underline:       Option<String>,
+   /// How a box opens and closes.
+   pub reveal:          Option<Reveal>,
+}
+
+impl NodeExtras {
+   pub const NONE: Self = Self {
+      tooltip:         None,
+      hover_underline: false,
+      icon_color:      None,
+      shadows:         Vec::new(),
+      submits:         false,
+      escapes:         false,
+      masks_links:     false,
+      sticks:          false,
+      layer:           None,
+      hover_shown:     false,
+      motion:          None,
+      bar:             None,
+      image_radius:    None,
+      scroll_end:      None,
+      hover_color:     None,
+      underline:       None,
+      reveal:          None,
+   };
+}
+
+/// Where a node lies over the box it is in, in pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Layer {
+   /// From the top, right, bottom and left edges.
+   pub inset:  [Option<f32>; 4],
+   /// Over the whole page, reporting a press outside it as
+   /// [`PageEvent::Escaped`].
+   pub floats: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MotionKind {
+   Scale,
+   Rotate,
+   ShiftX,
+   ShiftY,
+}
+
+/// A node's looped motion, as CSS's `@keyframes` describe one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Motion {
+   pub kind:     MotionKind,
+   /// How far into the loop, from 0 to 1, and what it is at there.
+   pub frames:   Vec<(f32, f32)>,
+   pub ms:       u32,
+   pub delay_ms: u32,
+   /// The point it turns around, as shares of its size.
+   pub around:   (f32, f32),
+}
+
+impl Motion {
+   /// Whether the frames are in order over the whole loop and every number is
+   /// one a drawing can take.
+   #[must_use]
+   pub fn is_valid(&self) -> bool {
+      const MOST_FRAMES: usize = 64;
+      const FARTHEST: f32 = 1000.0;
+      let ends = (self.frames.first(), self.frames.last());
+      (2..=MOST_FRAMES).contains(&self.frames.len())
+         && self.ms > 0
+         && matches!(ends, (Some((0.0, _)), Some((1.0, _))))
+         && self.frames.is_sorted_by(|one, two| one.0 <= two.0)
+         && self
+            .frames
+            .iter()
+            .all(|(_, value)| value.is_finite() && value.abs() <= FARTHEST)
+         && (self.kind != MotionKind::Scale || self.frames.iter().all(|(_, value)| *value >= 0.0))
+         && (0.0..=1.0).contains(&self.around.0)
+         && (0.0..=1.0).contains(&self.around.1)
+   }
+
+   /// What it is at `now` milliseconds after any fixed moment, eased as CSS's
+   /// `ease-in-out` between two frames.
+   #[must_use]
+   pub fn at(&self, now: u64) -> f32 {
+      let ms = u64::from(self.ms.max(1));
+      let into = (now + ms - u64::from(self.delay_ms) % ms) % ms;
+      #[expect(clippy::cast_precision_loss, reason = "a loop is far shorter than f32 counts to")]
+      let share = into as f32 / ms as f32;
+      let after = self.frames.partition_point(|(at, _)| *at <= share);
+      let Some(&(to_at, to)) = self.frames.get(after) else {
+         return self.frames.last().map_or(0.0, |(_, value)| *value);
+      };
+      let Some(&(from_at, from)) = after.checked_sub(1).and_then(|at| self.frames.get(at)) else {
+         return to;
+      };
+      let span = to_at - from_at;
+      if span <= 0.0 {
+         return to;
+      }
+      (to - from).mul_add(ease_in_out((share - from_at) / span), from)
+   }
+}
+
+/// CSS's `ease-in-out`, `cubic-bezier(0.42, 0, 0.58, 1)`, `x` of the way in.
+fn ease_in_out(x: f32) -> f32 {
+   let curve = |t: f32, one: f32, two: f32| {
+      let left = 1.0 - t;
+      t.mul_add(t * t, 3.0 * left * t * left.mul_add(one, t * two))
+   };
+   let (mut low, mut high) = (0.0, 1.0);
+   for _ in 0..16 {
+      let t = f32::midpoint(low, high);
+      if curve(t, 0.42, 0.58) < x {
+         low = t;
+      } else {
+         high = t;
+      }
+   }
+   curve(f32::midpoint(low, high), 0.0, 1.0)
+}
+
+/// How a slider is drawn as a thin bar. Colors are as in a [`BoxStyle`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct SliderBar {
+   pub height:      f32,
+   pub fill:        String,
+   pub hover_fill:  String,
+   pub track:       String,
+   pub thumb:       f32,
+   pub thumb_color: String,
+}
+
+/// A box that opens and closes in place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reveal {
+   pub open:   bool,
+   /// About how high it is open, in pixels.
+   pub height: u32,
+   pub ms:     u32,
+}
+
+/// Where in a box of Discord's a plugin's nodes go.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BoxSide {
+   /// Before what it holds.
+   Start,
+   /// After that.
+   #[default]
+   End,
+   /// In its place.
+   Replace,
+   /// Out of the box, right after it.
+   After,
+   /// Over the row the box is in, the last of what holds that but for
+   /// [`BoxPlace::below`].
+   Above,
+}
+
+impl BoxSide {
+   /// Whether the nodes go out of the box, not in it.
+   #[must_use]
+   pub const fn is_outside(self) -> bool {
+      matches!(self, Self::After | Self::Above)
+   }
+}
+
+/// The box of Discord's a page's nodes are drawn in, from the JSON
+/// `mount-in-box` takes.
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BoxPlace {
+   /// Its name, or with a `*` at the end how it starts.
+   pub on:         String,
+   /// The same of a box it is in.
+   pub under:      Option<String>,
+   /// Numbers of which one has to be in or beside those names.
+   pub ids:        Option<Vec<String>>,
+   /// Those of which none may be.
+   pub without:    Vec<String>,
+   pub side:       BoxSide,
+   /// How many boxes come after the row, for [`BoxSide::Above`].
+   pub below:      u8,
+   /// Has the box wrap, with the nodes on a line of their own.
+   pub wrap:       bool,
+   /// Above the nodes, and to their left.
+   pub margin:     [f32; 2],
+   /// How high the box gets before it scrolls.
+   pub max_height: Option<f32>,
+}
+
+impl BoxPlace {
+   /// A pattern for whole families of names takes at least this much of them.
+   const SHORTEST: usize = 4;
+
+   /// What `json` says, or `None` when no box can be looked for by it.
+   #[must_use]
+   pub fn parse(json: &str) -> Option<Self> {
+      let place = serde_json::from_str::<Self>(json).ok()?;
+      let narrow = |pattern: &str| {
+         let start = pattern.strip_suffix('*').unwrap_or(pattern);
+         start.len() >= Self::SHORTEST && !start.contains('*')
+      };
+      let ids = place.ids.iter().flatten().chain(&place.without);
+      let valid = narrow(&place.on)
+         && place.under.as_deref().is_none_or(narrow)
+         && ids.into_iter().all(|id| id.parse::<u64>().is_ok())
+         && place.margin.iter().all(|px| (-512.0..=512.0).contains(px))
+         && place.max_height.is_none_or(|px| (1.0..=4096.0).contains(&px));
+      valid.then_some(place)
+   }
+}
+
+/// One of a box's shadows, as CSS's `box-shadow` takes one, in pixels.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoxShadow {
+   pub x:      f32,
+   pub y:      f32,
+   pub blur:   f32,
+   pub spread: f32,
+   /// As in a [`BoxStyle`].
+   pub color:  String,
+   pub inset:  bool,
 }
 
 /// One entry of a select.
@@ -1238,6 +1559,17 @@ pub struct LabelStyle {
    pub clip:    bool,
    /// The font family it is drawn in, Discord's own without one.
    pub font:    Option<String>,
+   pub lines:   Option<LabelLines>,
+}
+
+/// How many lines a label may take.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LabelLines {
+   pub most:   u32,
+   /// How tall one is, by the label's size.
+   pub height: f32,
+   /// How wide one is, in pixels.
+   pub width:  u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1442,6 +1774,8 @@ pub enum PageKind {
       color: Option<String>,
       note:  Option<String>,
    },
+   /// Markdown at the size of a message's own text, run by run.
+   VersionText { runs: Vec<Run> },
    /// The first child with its siblings floating over it on hover.
    HoverRow,
    /// The first child in a column `width` wide with the others beside it, each
@@ -1517,6 +1851,26 @@ pub enum PageControl {
    Label,
    ServerIcon,
    Tabs,
+   /// [`NodeExtras::tooltip`].
+   Tooltip,
+   /// [`NodeExtras::hover_underline`].
+   HoverUnderline,
+   /// [`NodeExtras::submits`] and [`NodeExtras::escapes`].
+   InputKeys,
+   /// [`NodeExtras::masks_links`].
+   LinkPaste,
+   /// [`NodeExtras::layer`].
+   Layer,
+   /// A [`Layer`] that floats.
+   Floating,
+   /// [`NodeExtras::hover_shown`].
+   HoverShown,
+   /// [`NodeExtras::motion`].
+   Motion,
+   /// [`NodeExtras::bar`].
+   SliderBar,
+   /// [`NodeExtras::scroll_end`].
+   ScrollEnd,
 }
 
 /// What the user did on a wasm plugin's page.
@@ -1539,6 +1893,10 @@ pub enum PageEvent {
       scale: [u32; 3],
    },
    Dismissed,
+   /// Enter in an input that [`NodeExtras::submits`], with its text.
+   Submitted(u32, String),
+   /// Escape in an input that [`NodeExtras::escapes`].
+   Escaped(u32),
 }
 
 /// A row in a menu or a picker.
@@ -1730,7 +2088,17 @@ impl Surface {
       match (self, what) {
          (Self::Presence, "request-members" | "members-chunk") => Some(Permission::Gateway),
          (Self::Presence, "set-voice-state") => Some(Permission::GatewaySend),
-         (Self::Presence, "exit-idle" | "idle-return") => None,
+         // Saved to the account, like its status.
+         (Self::Window, "set-theme") => Some(Permission::DiscordWrite),
+         // What the user attached, off this computer.
+         (Self::Composer, "sending-files" | "read-file") => Some(Permission::Files),
+         // Of the store only what each plugin chose to give out, and its own
+         // entries.
+         (Self::Presence, "exit-idle" | "idle-return")
+         | (
+            Self::PluginStore,
+            "share" | "shared" | "shared-changed" | "set-toolbox" | "toolbox-press",
+         ) => None,
          _ => self.needs(),
       }
    }
@@ -2439,6 +2807,18 @@ pub trait Platform: Sync {
       Err(UiRefusal::NotOnThisPlatform)
    }
 
+   /// Draws `page`'s nodes over the account row, as high as their root says.
+   /// Desktop only, and `close_page` and `update_page` take it as any page.
+   fn mount_user_panel(&self, _id: u64, _page: &PageSpec) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Draws `page`'s nodes in a box of Discord's own. Desktop only, and
+   /// `close_page` and `update_page` take it as any page.
+   fn mount_in_box(&self, _id: u64, _place: &BoxPlace, _page: &PageSpec) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
    /// Opens wasm page `id`. What the user does there reaches
    /// [`crate::wasm_page_event`].
    fn open_page(&self, _id: u64, _page: &PageSpec) -> Result<(), UiRefusal> {
@@ -2913,7 +3293,53 @@ pub trait Platform: Sync {
 
 #[cfg(test)]
 mod tests {
-   use super::ShortcutSpec;
+   use super::{
+      Detail,
+      Motion,
+      MotionKind,
+      ShortcutSpec,
+   };
+
+   #[test]
+   fn a_messages_versions_draw_without_a_piece() {
+      let draws = |json| serde_json::from_str::<Detail>(json).unwrap().draws();
+      assert!(draws(r#"{"current":[{"text":"now"}]}"#));
+      assert!(draws(r#"{"versions":[[{"text":"before"}]]}"#));
+      assert!(!draws("{}"));
+   }
+
+   fn pulse() -> Motion {
+      Motion {
+         kind:     MotionKind::Scale,
+         frames:   vec![(0.0, 1.0), (0.3, 1.25), (0.6, 1.0), (1.0, 1.0)],
+         ms:       1200,
+         delay_ms: 150,
+         around:   (0.5, 0.5),
+      }
+   }
+
+   #[test]
+   fn a_motion_eases_between_its_frames() {
+      let pulse = pulse();
+      assert!(pulse.is_valid());
+      let is = |ms, value: f32| (pulse.at(ms) - value).abs() < 0.005;
+      assert!(is(150, 1.0), "the loop starts after its delay");
+      assert!(is(150 + 360, 1.25));
+      assert!(is(150 + 180, 1.125), "halfway in time is halfway there");
+      assert!(pulse.at(150 + 60) < 1.0 + 0.25 / 6.0, "it starts slowly");
+      assert!(is(150 + 1000, 1.0));
+      assert!(is(150 + 1200 + 360, 1.25), "it starts over");
+   }
+
+   #[test]
+   fn a_motion_without_a_whole_loop_is_refused() {
+      let with = |frames: Vec<(f32, f32)>| Motion { frames, ..pulse() }.is_valid();
+      assert!(!with(vec![(0.0, 1.0)]));
+      assert!(!with(vec![(0.0, 1.0), (0.9, 1.0)]));
+      assert!(!with(vec![(0.0, 1.0), (0.7, 1.0), (0.3, 1.0), (1.0, 1.0)]));
+      assert!(!with(vec![(0.0, 1.0), (1.0, f32::NAN)]));
+      assert!(!with(vec![(0.0, -1.0), (1.0, 1.0)]));
+   }
 
    #[test]
    fn a_shortcut_reads_back_what_its_label_says() {

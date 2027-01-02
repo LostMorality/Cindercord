@@ -72,7 +72,17 @@ impl PageControl {
          | Self::Box
          | Self::Label
          | Self::ServerIcon
-         | Self::Tabs => Err(UiRefusal::NotOnThisPlatform),
+         | Self::Tabs
+         | Self::Tooltip
+         | Self::HoverUnderline
+         | Self::InputKeys
+         | Self::LinkPaste
+         | Self::Layer
+         | Self::Floating
+         | Self::HoverShown
+         | Self::Motion
+         | Self::SliderBar
+         | Self::ScrollEnd => Err(UiRefusal::NotOnThisPlatform),
       }
    }
 }
@@ -132,6 +142,10 @@ impl TryFrom<Tweak> for MobileTweak {
          | Tweak::CtrlEnterSend
          | Tweak::GifPaste
          | Tweak::GifPickerFavorites
+         | Tweak::ConnectionLinks
+         | Tweak::OwnActivityButtons
+         | Tweak::AlwaysShowUsername
+         | Tweak::PlainMemberNames
          | Tweak::ExpandedMessageToolbar
          | Tweak::ActiveAccountBadge
          | Tweak::FolderColumn
@@ -158,6 +172,7 @@ impl TryFrom<Tweak> for MobileTweak {
          | Tweak::ForceOwnerCrown
          | Tweak::AdvancedPermissions
          | Tweak::HideSimplifiedPermissions
+         | Tweak::CollapseSimplifiedPermissions { .. }
          | Tweak::NoPermissionLockout
          | Tweak::NoOnboardingRequirements
          | Tweak::SortFriendRequests

@@ -1,6 +1,8 @@
 //! Port of Equicord's ServerInfo by V, Nuckyz and Z1xus.
 //! https://github.com/Equicord/Equicord/tree/main/src/plugins/serverInfo
 
+mod presence;
+
 use std::{
    cell::{
       Cell as StdCell,
@@ -13,10 +15,17 @@ use std::{
 };
 
 use exports::sunbird::plugin::ui_handler::Event;
+use presence::Status;
 use sunbird::plugin::{
    discord::{
       RequestError,
       get,
+   },
+   gateway::{
+      Filter,
+      Payload,
+      Subscription,
+      subscribe,
    },
    host::{
       current_user,
@@ -56,6 +65,7 @@ use sunbird::plugin::{
       Image,
       Justify,
       Label,
+      Layer,
       MenuAction,
       MenuSide,
       MenuTarget,
@@ -276,14 +286,26 @@ struct Page {
    /// Whether Discord was asked for the people a tab misses, and the requests.
    asked:      [bool; TAB_NAMES.len()],
    nonces:     Vec<String>,
+   /// Those it was asked how they are.
+   checked:    HashSet<u64>,
    shown:      usize,
    server:     Server,
    details:    Details,
    owner:      Option<Owner>,
    lists:      Option<Lists>,
+   /// What of the people drawn changes with their presence.
+   rows:       RefCell<HashMap<u64, Row>>,
+}
+
+struct Row {
+   picture: Node,
+   dot:     Option<Node>,
+   text:    Node,
+   line:    Option<Node>,
 }
 
 thread_local! {
+   static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
    static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
    static LISTENERS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
    static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
@@ -716,7 +738,8 @@ async fn load_owner(guild: u64, owner: u64) -> Owner {
       return Owner { id: owner, avatar };
    }
    let mut people = cached_users(&[owner]).await.unwrap_or_default();
-   if !people.contains_key(&owner) {
+   let cached = people.contains_key(&owner);
+   if !cached {
       // Discord refuses `/users/{id}`.
       let profile = fetch_json(&format!("/users/{owner}/profile?with_mutual_guilds=false")).await;
       let user = profile.ok().and_then(|profile| profile.get("user"));
@@ -805,6 +828,50 @@ async fn load_lists(guild: u64) -> Lists {
    }
 }
 
+/// Asks Discord for the members `ids` of `guild`, with how they are if
+/// `presences`, and gives the requests' nonces.
+fn request_members(guild: u64, ids: &[u64], presences: bool) -> Vec<String> {
+   let mut nonces = Vec::new();
+   for some in ids.chunks(PEOPLE_ASKED) {
+      let ids = some
+         .iter()
+         .map(|id| format!("\"{id}\""))
+         .collect::<Vec<_>>()
+         .join(",");
+      match call(
+         Surface::Presence.name(),
+         PresenceOp::RequestMembers.name(),
+         &format!(r#"{{"guild":"{guild}","user_ids":[{ids}],"presences":{presences}}}"#),
+      ) {
+         Ok(answer) => {
+            nonces.extend(
+               Value::parse(&answer)
+                  .and_then(|answer| answer.get("nonce"))
+                  .and_then(|nonce| nonce.text()),
+            );
+         },
+         Err(err) => write(Level::Info, &format!("asking for members: {}", err.name())),
+      }
+   }
+   nonces
+}
+
+/// Asks Discord how the people drawn are, each once, where the plugin came on
+/// too late to be told. The answer is one of [`presence::EVENTS`].
+fn ask_presences(page: &mut Page) {
+   if presence::complete() {
+      return;
+   }
+   let new = page
+      .rows
+      .borrow()
+      .keys()
+      .copied()
+      .filter(|user| page.checked.insert(*user))
+      .collect::<Vec<_>>();
+   request_members(page.guild, &new, true);
+}
+
 /// Asks Discord, once a tab, which of the people the open one misses are
 /// members the client doesn't know yet.
 fn ask_missing(page: &mut Page) {
@@ -815,27 +882,9 @@ fn ask_missing(page: &mut Page) {
    if missing.is_empty() || std::mem::replace(&mut page.asked[page.tab], true) {
       return;
    }
-   for some in missing.chunks(PEOPLE_ASKED) {
-      let ids = some
-         .iter()
-         .map(|id| format!("\"{id}\""))
-         .collect::<Vec<_>>()
-         .join(",");
-      match call(
-         Surface::Presence.name(),
-         PresenceOp::RequestMembers.name(),
-         &format!("{{\"guild\":\"{}\",\"user_ids\":[{ids}]}}", page.guild),
-      ) {
-         Ok(answer) => {
-            page.nonces.extend(
-               Value::parse(&answer)
-                  .and_then(|answer| answer.get("nonce"))
-                  .and_then(|nonce| nonce.text()),
-            );
-         },
-         Err(err) => write(Level::Info, &format!("asking for members: {}", err.name())),
-      }
-   }
+   page
+      .nonces
+      .extend(request_members(page.guild, missing, false));
 }
 
 /// Adds the members a request of [`ask_missing`] found.
@@ -1177,7 +1226,132 @@ fn mutual_icons(mutual: &Mutual, lists: &Lists) -> Result<Node, UiError> {
    Ok(icons)
 }
 
-fn person_row(tag: u32, person: &Person, icons: Option<&Node>) -> Result<Node, UiError> {
+/// Discord's dot for `status` in the middle of the 20 pixels an icon has, its
+/// color and how high it is: a phone is higher.
+fn status_art(status: Status) -> (&'static str, &'static str, u32) {
+   macro_rules! dot {
+      ($cut:literal) => {
+         concat!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="-5 -5 20 20"><mask id="cut"><rect width="10" height="10" fill="#fff"/>"##,
+            $cut,
+            r##"</mask><circle cx="5" cy="5" r="5" fill="#fff" mask="url(#cut)"/></svg>"##
+         )
+      };
+   }
+   match status {
+      Status::Online => (dot!(""), "icon-status-online", 10),
+      Status::Mobile => {
+         (
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="-5 -3 20 20"><mask id="cut"><rect width="10" height="15" fill="#fff"/><rect x="1.25" y="2.5" width="7.5" height="7.5" fill="#000"/><circle cx="5" cy="12.5" r="1.25" fill="#000"/></mask><rect width="10" height="15" rx="1.875" fill="#fff" mask="url(#cut)"/></svg>"##,
+            "icon-status-online",
+            15,
+         )
+      },
+      Status::Idle => {
+         (
+            dot!(r##"<circle cx="2.5" cy="2.5" r="3.75" fill="#000"/>"##),
+            "icon-status-idle",
+            10,
+         )
+      },
+      Status::Busy => {
+         (
+            dot!(r##"<rect x="1.25" y="3.75" width="7.5" height="2.5" rx="1.25" fill="#000"/>"##),
+            "icon-status-dnd",
+            10,
+         )
+      },
+      Status::Offline => {
+         (
+            dot!(r##"<circle cx="5" cy="5" r="2.5" fill="#000"/>"##),
+            "icon-status-offline",
+            10,
+         )
+      },
+   }
+}
+
+/// The dot in the lower right of an avatar, on a ring in the dialog's color.
+fn status_dot(status: Status) -> Result<Node, UiError> {
+   const RING: u32 = 3;
+   let (art, color, height) = status_art(status);
+   let ring = boxed(&BoxStyle {
+      justify: Justify::Center,
+      width: Some(10 + 2 * RING),
+      height: Some(height + 2 * RING),
+      radius: if height > 10 { 5 } else { 8 },
+      background: Some("background-surface-high".to_owned()),
+      ..style(true, 0, Align::Center)
+   })?;
+   let dot = node(&Component::Icon(Icon::Svg(art.to_owned())))?;
+   dot.set_icon_color(Some(color))?;
+   dot.set_layer(Some(Layer {
+      top:    Some(if height > 10 { 0 } else { -2 }),
+      right:  None,
+      bottom: None,
+      left:   Some(-2),
+      floats: false,
+   }))?;
+   ring.insert(&dot, None);
+   ring.set_layer(Some(Layer {
+      top:    None,
+      right:  Some(-3),
+      bottom: Some(-3),
+      left:   None,
+      floats: false,
+   }))?;
+   Ok(ring)
+}
+
+impl Row {
+   /// Draws how `user` is now and what they do.
+   fn show(&mut self, user: u64) {
+      let now = presence::of(user);
+      if let Some(old) = self.dot.take() {
+         self.picture.remove(&old);
+      }
+      // A host that lays nothing over a picture goes without.
+      self.dot = status_dot(now.status).ok();
+      if let Some(dot) = &self.dot {
+         self.picture.insert(dot, None);
+      }
+      if let Some(old) = self.line.take() {
+         self.text.remove(&old);
+      }
+      if now.emoji.is_none() && now.line.is_empty() {
+         return;
+      }
+      let line = || {
+         let line = boxed(&style(true, 4, Align::Center))?;
+         if let Some(url) = now.emoji {
+            let emoji = node(&Component::Image(Image {
+               url,
+               width: 14,
+               height: 14,
+            }))?;
+            line.insert(&emoji, None);
+         }
+         if !now.line.is_empty() {
+            let words = Node::create_label(TAG_STATIC, &Label {
+               clip: true,
+               ..look(&now.line, 12, 400, "text-muted")
+            })?;
+            line.insert(&words, None);
+         }
+         Ok::<_, UiError>(line)
+      };
+      self.line = line().ok();
+      if let Some(line) = &self.line {
+         self.text.insert(line, None);
+      }
+   }
+}
+
+fn person_row(
+   tag: u32,
+   person: &Person,
+   icons: Option<&Node>,
+) -> Result<(Node, Row), UiError> {
    let row = Node::create_box(tag, &BoxStyle {
       fill: true,
       justify: Justify::Between,
@@ -1194,19 +1368,30 @@ fn person_row(tag: u32, person: &Person, icons: Option<&Node>) -> Result<Node, U
       ..style(true, 8, Align::Center)
    })?;
    let who = boxed(&style(true, 12, Align::Center))?;
-   who.insert(
+   let picture = boxed(&style(true, 0, Align::Center))?;
+   picture.insert(
       &Node::create_avatar(TAG_STATIC, &avatar_url(person, 64), 32)?,
       None,
    );
+   who.insert(&picture, None);
    let names = boxed(&style(true, 6, Align::Center))?;
    names.insert(&label(person.display(), 16, 600, "text-strong")?, None);
    names.insert(&label(&person.username, 14, 400, "text-muted")?, None);
-   who.insert(&names, None);
+   let text = boxed(&style(false, 0, Align::Start))?;
+   text.insert(&names, None);
+   who.insert(&text, None);
    row.insert(&who, None);
    if let Some(icons) = icons {
       row.insert(icons, None);
    }
-   Ok(row)
+   let mut parts = Row {
+      picture,
+      dot: None,
+      text,
+      line: None,
+   };
+   parts.show(person.id);
+   Ok((row, parts))
 }
 
 fn build_list(page: &Page, lists: &Lists) -> Result<Node, UiError> {
@@ -1221,7 +1406,9 @@ fn build_list(page: &Page, lists: &Lists) -> Result<Node, UiError> {
          None => None,
       };
       if let Some(person) = lists.person(page.tab, index) {
-         list.insert(&person_row(tag, person, icons.as_ref())?, None);
+         let (row, parts) = person_row(tag, person, icons.as_ref())?;
+         list.insert(&row, None);
+         page.rows.borrow_mut().insert(person.id, parts);
       }
    }
    if total > page.shown {
@@ -1289,6 +1476,7 @@ fn build_body(page: &Page) -> Result<Node, UiError> {
 }
 
 fn draw(page: &mut Page) {
+   page.rows.borrow_mut().clear();
    match build_body(page) {
       Ok(body) => {
          if let Some(old) = page.body.take() {
@@ -1304,6 +1492,7 @@ fn draw(page: &mut Page) {
          )
       },
    }
+   ask_presences(page);
 }
 
 /// Shows `server` in the header, which was drawn before its name was known.
@@ -1387,11 +1576,13 @@ async fn open(guild: u64) -> Result<(), String> {
       visited: [false; TAB_NAMES.len()],
       asked: [false; TAB_NAMES.len()],
       nonces: Vec::new(),
+      checked: HashSet::new(),
       shown: LIST_STEP,
       server,
       details: known.clone(),
       owner: None,
       lists: None,
+      rows: RefCell::default(),
    };
    draw(&mut page);
    PAGE.set(Some(page));
@@ -1548,6 +1739,17 @@ impl Plugin for ServerInfo {
             ACTION.set(Some(fixed_row()?));
          },
       }
+      let all = Filter {
+         channel: None,
+         guild:   None,
+         author:  None,
+      };
+      HOOKS.set(
+         presence::EVENTS
+            .iter()
+            .filter_map(|event| subscribe(0, event, all).ok())
+            .collect(),
+      );
       match listen(
          TAG_MEMBERS,
          Surface::Presence.name(),
@@ -1563,6 +1765,21 @@ impl Plugin for ServerInfo {
          },
       }
       Ok(())
+   }
+
+   async fn gateway_event(_tag: u32, payload: &Payload) {
+      let changed = presence::read(&payload.json());
+      PAGE.with_borrow(|page| {
+         let Some(page) = page else {
+            return;
+         };
+         let mut rows = page.rows.borrow_mut();
+         for user in changed {
+            if let Some(row) = rows.get_mut(&user) {
+               row.show(user);
+            }
+         }
+      });
    }
 
    fn surface_filter(_tag: u32, _area: String, _kind: String, payload: String) -> Option<String> {

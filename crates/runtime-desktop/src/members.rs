@@ -633,6 +633,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
             },
             Err(err) => log::warn!("desktop members: {err}, names stay as they are"),
          }
+         plain_names::install(ix, &builders);
       }
    }
    if !gpui::supports_accessories() {
@@ -1169,6 +1170,122 @@ unsafe extern "C" fn add_name_detour<const SITE: usize>(
    }
 }
 
+/// Member names without their fonts, effects and gradients, for the
+/// `plain-member-names` tweak.
+#[cfg(x86_desktop)]
+pub mod plain_names {
+   use std::sync::{
+      OnceLock,
+      atomic::{
+         AtomicUsize,
+         Ordering,
+      },
+   };
+
+   use phoenix_sigs::locate::names::{
+      self,
+      MemberStyle,
+      NO_EFFECT,
+      NO_FONT,
+      NO_GRADIENT,
+   };
+
+   /// Room for the style's fields, which end with the font's.
+   const WORDS: usize = 64;
+
+   /// A style with nothing to it.
+   static PLAIN: OnceLock<[u64; WORDS]> = OnceLock::new();
+   /// Plugins that want names plain.
+   static HOLDERS: AtomicUsize = AtomicUsize::new(0);
+
+   pub(super) fn install(ix: &crate::located::LazyIndex<'_>, builders: &[usize]) {
+      let found = crate::located::get("names::member_style", || {
+         let mut styles = builders.iter().map(|&func| names::member_style(ix, func));
+         let first = styles.next().ok_or("no member name builder")??;
+         for style in styles {
+            if style? != first {
+               return Err("member name builders take different styles".to_owned());
+            }
+         }
+         Ok(first)
+      });
+      match found.and_then(|style| plain(style).ok_or_else(|| format!("{style:?} is too long"))) {
+         Ok(style) => {
+            let _ = PLAIN.set(style);
+         },
+         Err(err) => log::warn!("desktop members: {err}, names keep their styles"),
+      }
+   }
+
+   fn plain(style: MemberStyle) -> Option<[u64; WORDS]> {
+      let mut words = [0; WORDS];
+      words[0] = NO_GRADIENT;
+      for (at, byte) in [(style.effect, NO_EFFECT), (style.font, NO_FONT)] {
+         let word = words.get_mut(at / 8)?;
+         *word |= u64::from(byte) << (at % 8 * 8);
+      }
+      Some(words)
+   }
+
+   /// The style a name builder takes in place of `style`.
+   pub(super) fn of(style: usize) -> usize {
+      if HOLDERS.load(Ordering::Relaxed) == 0 {
+         return style;
+      }
+      PLAIN.get().map_or(style, |plain| plain.as_ptr().addr())
+   }
+
+   pub fn acquire() -> bool {
+      if PLAIN.get().is_none() {
+         return false;
+      }
+      if HOLDERS.fetch_add(1, Ordering::Relaxed) == 0 {
+         crate::redraw::rebuild_members();
+      }
+      true
+   }
+
+   pub fn release() {
+      if HOLDERS.fetch_sub(1, Ordering::Relaxed) == 1 {
+         crate::redraw::rebuild_members();
+      }
+   }
+
+   #[cfg(test)]
+   mod tests {
+      use super::*;
+
+      #[test]
+      fn a_plain_style_says_so_where_the_builder_asks() {
+         let words = plain(MemberStyle {
+            effect: 0x70,
+            font:   0x183,
+         })
+         .unwrap();
+         let bytes = words.map(u64::to_le_bytes).concat();
+         assert_eq!(bytes[..8], [0xFF; 8]);
+         assert_eq!((bytes[0x70], bytes[0x183]), (2, 0xFF));
+         assert_eq!(bytes.iter().filter(|&&byte| byte != 0).count(), 10);
+         assert_eq!(
+            plain(MemberStyle {
+               effect: 0x70,
+               font:   0x200,
+            }),
+            None
+         );
+      }
+   }
+}
+
+#[cfg(not(x86_desktop))]
+pub mod plain_names {
+   pub const fn acquire() -> bool {
+      false
+   }
+
+   pub const fn release() {}
+}
+
 /// What plugins draw in place of a member's name and its color, as the name
 /// builder takes them.
 #[cfg(x86_desktop)]
@@ -1216,9 +1333,11 @@ unsafe extern "C" fn builder_detour<const COPY: usize>(
    BUILT_FOR.set(user_id);
    let (name, color) = std::panic::catch_unwind(|| renamed(user_id)).unwrap_or_default();
    let a1 = name.as_ref().map_or(a1, |name| (&raw const *name).addr());
+   let a2 = plain_names::of(a2);
    let a3 = color.as_ref().map_or(a3, |color| (&raw const *color).addr());
-   // SAFETY: forwards the builder's own arguments, the name and color swapped
-   // for ones of the same layout that outlive the call, which only reads them.
+   // SAFETY: forwards the builder's own arguments, the name, style and color
+   // swapped for ones of the same layout that outlive the call, which only
+   // reads them.
    let node = unsafe { orig(user_id, a1, a2, a3, a4, a5, a6, a7) };
    if let Some(name) = name {
       name.release();

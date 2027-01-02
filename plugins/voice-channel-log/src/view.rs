@@ -218,7 +218,10 @@ fn sign(what: &What) -> Result<Node, UiError> {
          return Ok(node);
       }
    }
-   Node::create(PLAIN, &Component::Icon(Icon::Svg(icons::of(what))))
+   let (icon, color) = icons::of(what);
+   let node = Node::create(PLAIN, &Component::Icon(Icon::Svg(icon)))?;
+   let _ = node.set_icon_color(Some(color));
+   Ok(node)
 }
 
 pub struct View {
@@ -396,19 +399,20 @@ impl View {
       row.insert(&times, None);
       row.insert(&sign(&entry.what)?, None);
       let profile = Press::Profile.on(at);
-      if let Ok(avatar) = Node::create_avatar(PLAIN, &self.avatar(log, entry.user), 32) {
-         row.insert(&pressable(profile, &avatar, true)?, None);
-      }
-      let content = plain(BoxStyle { gap: 2, ..COLUMN })?;
       let name = log
          .people
          .get(&entry.user)
          .and_then(|person| person.name.as_deref())
          .unwrap_or("Unknown");
-      content.insert(
-         &pressable(profile, &label(name, 14, 600, "text-strong")?, false)?,
-         None,
-      );
+      if let Ok(avatar) = Node::create_avatar(PLAIN, &self.avatar(log, entry.user), 32) {
+         let avatar = pressable(profile, &avatar, true)?;
+         let _ = avatar.set_tooltip(Some(name));
+         row.insert(&avatar, None);
+      }
+      let content = plain(BoxStyle { gap: 2, ..COLUMN })?;
+      let shown = label(name, 14, 600, "text-strong")?;
+      let _ = shown.set_hover_underline(true);
+      content.insert(&pressable(profile, &shown, false)?, None);
       content.insert(&Self::line(at, entry)?, None);
       row.insert(&content, None);
       Ok(row)

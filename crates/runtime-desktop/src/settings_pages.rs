@@ -58,6 +58,8 @@ const MAX_TITLE: usize = 21;
 const MAX_ID: usize = 64;
 
 const PAGE_OPENED: &str = "page-opened";
+const OWN_OPENED: &str = "own-opened";
+const OWN_CLOSED: &str = "own-closed";
 
 /// A plugin's settings page row.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,10 +115,12 @@ static NODES: Mutex<Vec<Nodes>> = Mutex::new(Vec::new());
 /// What a settings field looks like past what its kind says.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
+#[expect(clippy::struct_excessive_bools, reason = "independent facts about one field")]
 pub struct FieldLook {
    /// A text box over a dropdown's options.
    pub search:      bool,
-   /// What such a dropdown shows while nothing is picked.
+   /// What such a dropdown shows while nothing is picked, and a text box while
+   /// it is empty.
    pub placeholder: Option<String>,
    /// A notice in yellow.
    pub warning:     bool,
@@ -125,9 +129,14 @@ pub struct FieldLook {
    pub off_while:   Option<OffWhile>,
    /// The setting only counts from the next start on.
    pub restart:     bool,
+   /// A slider with marks only stops on those.
+   pub stick:       bool,
+   /// Not on the page, for a setting the plugin has its own nodes for.
+   pub hidden:      bool,
 }
 
-/// Greys a field out while setting `key` is on `is`.
+/// Greys a field out while setting `key` is on `is`, or on one of the values
+/// in it when it is a list.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct OffWhile {
    key: String,
@@ -152,16 +161,19 @@ impl FieldLook {
             .iter()
             .find(|setting| setting.key == off.key)
             .is_some_and(|setting| {
-               match &setting.control {
-                  Control::Switch(on) => off.is.as_bool() == Some(*on),
+               let is = |is: &serde_json::Value| match &setting.control {
+                  Control::Switch(on) => is.as_bool() == Some(*on),
                   Control::Text(text) | Control::Color(text) | Control::Select { chosen: text, .. } => {
-                     off.is.as_str() == Some(text)
+                     is.as_str() == Some(text)
                   },
                   Control::Number(value) | Control::Slider { value, .. } => {
-                     off.is.as_f64() == Some(*value)
+                     is.as_f64() == Some(*value)
                   },
                   _ => false,
-               }
+               };
+               off.is
+                  .as_array()
+                  .map_or_else(|| is(&off.is), |any| any.iter().any(is))
             })
       })
    }
@@ -315,6 +327,10 @@ struct Open {
    /// The calling plugin's own settings instead of either.
    #[serde(default)]
    own:  bool,
+   /// One of Discord's own pages by its web settings route, like
+   /// `voice_and_video`.
+   #[serde(default)]
+   discord: Option<String>,
 }
 
 /// Runs `call`, answering JSON.
@@ -343,23 +359,102 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
       },
       "open" => {
          let args: Open = if call.args.trim() == "null" { Open::default() } else { parse(call.args)? };
-         if args.own {
+         if let Some(route) = &args.discord {
+            open_discord(route)?;
+         } else if args.own {
             if !crate::gpui::supports_accessories() {
                return Err(SurfaceError::NotFoundInThisBuild);
             }
-            crate::plugin_store::open_own(call.plugin);
+            crate::plugin_store::open_own(call.plugin)?;
          } else {
             open(call.plugin, args.page.as_deref(), args.tab.as_deref())?;
             if args.page.is_none() {
                // Settings may be closed. A call holds the plugin's engine, and
                // this waits for them to draw.
-               std::thread::spawn(crate::settings::show_cindercord);
+               open_later(|| {
+                  crate::settings::show_cindercord();
+               })?;
             }
          }
+      },
+      "discord-pages" => {
+         return serde_json::to_string(&crate::settings::discord_routes())
+            .map_err(|_| SurfaceError::Invalid);
       },
       other => return Err(unhooked(Surface::SettingsPages, other)),
    }
    Ok("null".to_owned())
+}
+
+/// Opens User Settings on the page of Discord's web settings route `route`.
+fn open_discord(route: &str) -> Result<(), SurfaceError> {
+   if !crate::settings::is_discord_route(route) {
+      return Err(SurfaceError::Invalid);
+   }
+   let page = crate::settings::discord_page(route).ok_or(SurfaceError::NotFoundInThisBuild)?;
+   // A call holds the plugin's engine, and this waits for the main window.
+   open_later(move || {
+      if !crate::settings::open_page(page) {
+         log::warn!("settings pages: Discord's settings did not open");
+      }
+   })
+}
+
+type Opening = Box<dyn FnOnce() + Send>;
+
+/// What plugins asked to open and nothing opened yet.
+struct Opener {
+   running: bool,
+   next:    Option<Opening>,
+}
+
+impl Opener {
+   /// The next to open, or `None` once there is none, which ends the thread.
+   fn take(&mut self) -> Option<Opening> {
+      let next = self.next.take();
+      self.running = next.is_some();
+      next
+   }
+}
+
+static OPENER: Mutex<Opener> = Mutex::new(Opener {
+   running: false,
+   next:    None,
+});
+
+/// Runs `open`, which waits for a window, off this thread. One runs at a time,
+/// and only the last of those asked for meanwhile, whose page would cover the
+/// others'.
+pub fn open_later(open: impl FnOnce() + Send + 'static) -> Result<(), SurfaceError> {
+   let mut opener = OPENER.lock().unwrap_or_else(PoisonError::into_inner);
+   opener.next = Some(Box::new(open));
+   if opener.running {
+      return Ok(());
+   }
+   let spawned = std::thread::Builder::new()
+      .name("sunbird-settings-open".to_owned())
+      .spawn(|| {
+         let next = || OPENER.lock().unwrap_or_else(PoisonError::into_inner).take();
+         while let Some(open) = next() {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(open)).is_err() {
+               log::error!("settings pages: opening one panicked");
+            }
+         }
+      });
+   if let Err(err) = spawned {
+      log::warn!("settings pages: no thread to open one: {err}");
+      opener.next = None;
+      return Err(SurfaceError::Failed);
+   }
+   opener.running = true;
+   drop(opener);
+   Ok(())
+}
+
+/// Tells `plugin` that its own settings page opened, or closed.
+pub fn tell_own(plugin: &str, opened: bool) {
+   let kind = if opened { OWN_OPENED } else { OWN_CLOSED };
+   surfaces::tell(Surface::SettingsPages, kind, plugin, "{}".to_owned());
 }
 
 /// Starts `listener`'s events, refusing kinds this build does not hook.
@@ -367,6 +462,7 @@ pub fn listened(listener: &SurfaceListener) -> Result<(), SurfaceError> {
    match listener.kind.as_str() {
       PAGE_OPENED if crate::settings::has_sidebar_pages() => Ok(()),
       PAGE_OPENED => Err(SurfaceError::NotFoundInThisBuild),
+      OWN_OPENED | OWN_CLOSED => Ok(()),
       header::PRESSED if header::ready() => Ok(()),
       other => Err(unhooked(Surface::SettingsPages, other)),
    }
@@ -756,6 +852,27 @@ mod tests {
    }
 
    #[test]
+   fn pages_open_one_at_a_time_and_only_the_last_that_waited() {
+      use std::sync::mpsc;
+      let (opened, order) = mpsc::channel();
+      let (go, wait) = mpsc::channel::<()>();
+      let first = opened.clone();
+      open_later(move || {
+         first.send(1).unwrap();
+         wait.recv().unwrap();
+      })
+      .unwrap();
+      assert_eq!(order.recv(), Ok(1));
+      for number in 2..5 {
+         let opened = opened.clone();
+         open_later(move || opened.send(number).unwrap()).unwrap();
+      }
+      drop(opened);
+      go.send(()).unwrap();
+      assert_eq!(order.iter().collect::<Vec<_>>(), [4]);
+   }
+
+   #[test]
    fn a_last_page_stays_below_the_others() {
       let last = Page {
          last: true,
@@ -841,7 +958,7 @@ mod tests {
       assert!(!look.off(&[setting("always", Control::Switch(false))]));
       assert!(!look.off(&[setting("other", Control::Switch(true))]));
       assert_eq!(look.colors(), [0x1E_1514, 0xAD_94BB]);
-      assert!(look.restart && !look.search && !look.warning);
+      assert!(look.restart && !look.search && !look.warning && !look.hidden);
       assert!(!FieldLook::default().off(&[setting("always", Control::Switch(true))]));
 
       let by_text = FieldLook {
@@ -853,5 +970,15 @@ mod tests {
       };
       assert!(by_text.off(&[setting("mode", Control::Text("none".to_owned()))]));
       assert!(!by_text.off(&[setting("mode", Control::Text("some".to_owned()))]));
+
+      let by_any = FieldLook {
+         off_while: Some(OffWhile {
+            key: "mode".to_owned(),
+            is:  serde_json::json!(["hide", "show"]),
+         }),
+         ..FieldLook::default()
+      };
+      assert!(by_any.off(&[setting("mode", Control::Text("show".to_owned()))]));
+      assert!(!by_any.off(&[setting("mode", Control::Text("collapse".to_owned()))]));
    }
 }

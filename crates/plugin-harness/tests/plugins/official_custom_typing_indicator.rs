@@ -45,3 +45,45 @@ scenario!(
       assert!(shows(app, FLAG));
    }
 );
+
+scenario!(
+   the_picker_names_its_emoji_and_the_preview_moves,
+   offers = Surface::SettingsPages,
+   |app| {
+      app.gateway_event(
+         "READY",
+         &json!({ "user": {
+            "id": app.me().to_string(),
+            "username": "me",
+            "typing_indicator_style": {
+               "emojis": [
+                  { "unicode_emoji": FLAG },
+                  { "unicode_emoji": FLAG },
+                  { "unicode_emoji": FLAG },
+               ],
+               "animation": 2,
+               "typing_suggestion": 0,
+            },
+         } }),
+      );
+      let page = app.settings_card(Some("editor")).expect("the editor is there");
+      let extras = page.extras();
+      assert!(
+         extras
+            .iter()
+            .any(|extras| extras.tooltip.as_deref() == Some(":grinning:"))
+      );
+      let moves = extras
+         .iter()
+         .filter_map(|extras| extras.motion.as_ref())
+         .collect::<Vec<_>>();
+      assert_eq!(moves.iter().map(|moves| moves.delay_ms).collect::<Vec<_>>(), [0, 150, 300]);
+      assert!(
+         moves
+            .iter()
+            .all(|moves| moves.kind == phoenix_runtime::MotionKind::Rotate)
+      );
+      app.own_page(true);
+      assert!(!shows(app, "Reduced Motion"));
+   }
+);

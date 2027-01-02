@@ -94,10 +94,15 @@ mod paint;
 mod path;
 mod picture;
 mod region;
+#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+mod veil;
 #[cfg(all(windows, x86_desktop))] pub mod sharp;
 #[cfg(all(windows, target_arch = "x86_64"))] mod win64;
 
-pub use layout::at_zoom;
+pub use layout::{
+   at_zoom,
+   unhover,
+};
 
 use std::{
    cell::RefCell,
@@ -165,6 +170,7 @@ use phoenix_themes::{
 use self::look::Look;
 #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
 pub use self::paint::voice_message;
+pub use self::paint::shadow_rings;
 use crate::{
    gpui_font::Handed,
    mana_theme::color_to_hsla,
@@ -193,6 +199,17 @@ impl Found {
       (window != 0).then(|| unsafe {
          path::Stack::of(window as *const u8, &self.layout.id_stack, &self.names)
       })?
+   }
+
+   /// The name of the `ElementId` at `id`, if it has one.
+   ///
+   /// # Safety
+   /// `id` is a live `ElementId`.
+   #[cfg(x86_desktop)]
+   unsafe fn id_name(&self, id: *const u8) -> Option<Vec<u8>> {
+      // SAFETY: forwarded from the caller.
+      let one = unsafe { path::Stack::of_one(id, &self.layout.id_stack, &self.names) };
+      one.name(0).map(<[u8]>::to_vec)
    }
 }
 
@@ -584,8 +601,19 @@ pub fn header_clicks() -> bool {
    crate::double_click::wasm_clicks() && supported()
 }
 
+/// Whether text fields beside the message box want the layout hook.
+#[cfg(x86_desktop)]
+fn reads_fields() -> bool {
+   crate::composer::fields::wanted()
+}
+
+#[cfg(not(x86_desktop))]
+const fn reads_fields() -> bool {
+   false
+}
+
 fn measure_icons() -> bool {
-   (crate::double_click::wasm_clicks() || crate::context_menu::toolbar_secondary()) && supported()
+   (crate::double_click::finds_headers() || crate::context_menu::toolbar_secondary()) && supported()
 }
 
 fn measure_composer() -> bool {
@@ -608,8 +636,13 @@ fn hooks(sheet: Option<&Sheet>) -> [(&'static Hook, bool); 7] {
             || crate::edits::clicking()
             || crate::reactors::wanted()
             || crate::pins::wanted()
+            || crate::box_trees::wanted()
+            || reads_fields()
             || crate::bodies::wanted()
             || crate::toolbar::native()
+            || folds_permissions()
+            || crate::profile::reads_banner()
+            || dates_friends()
             || lens
             || row,
       ),
@@ -622,8 +655,18 @@ fn hooks(sheet: Option<&Sheet>) -> [(&'static Hook, bool); 7] {
             || sheet.is_some_and(|sheet| paints_px(sheet) || (row && lays_out(sheet))),
       ),
       (&layout::SVG, ending(Target::Svg)),
-      (glyph, ending(Target::Text) || gradient::wanted() || recording),
-      (picture, ending(Target::Image) || graying() || lens || recording),
+      (
+         glyph,
+         ending(Target::Text) || gradient::wanted() || crate::message_bounds::wanted() || recording,
+      ),
+      (
+         picture,
+         ending(Target::Image)
+            || graying()
+            || lens
+            || crate::message_bounds::wanted()
+            || recording,
+      ),
       (
          svg,
          ending(Target::Icon)
@@ -646,6 +689,39 @@ fn hooks(sheet: Option<&Sheet>) -> [(&'static Hook, bool); 7] {
             || recording,
       ),
    ]
+}
+
+/// Whether the simplified permissions card folds, which reads the window its
+/// page is laid out in.
+#[cfg_attr(
+   not(x86_desktop),
+   allow(clippy::missing_const_for_fn, reason = "asks a hook on x86")
+)]
+fn folds_permissions() -> bool {
+   #[cfg(x86_desktop)]
+   {
+      crate::simplified_permissions::folding()
+   }
+   #[cfg(not(x86_desktop))]
+   {
+      false
+   }
+}
+
+/// Whether friends' rows get since when each is one, as they are laid out.
+#[cfg_attr(
+   not(x86_desktop),
+   allow(clippy::missing_const_for_fn, reason = "asks a hook on x86")
+)]
+fn dates_friends() -> bool {
+   #[cfg(x86_desktop)]
+   {
+      crate::friend_requests::dating()
+   }
+   #[cfg(not(x86_desktop))]
+   {
+      false
+   }
 }
 
 /// Puts in the hooks `sheet` needs and takes out the others. On the UI thread
@@ -840,7 +916,7 @@ struct Flushed {
    /// Whether the hooks went in for the debug shell.
    recording:  bool,
    /// Extra paints needed outside a theme.
-   paints:     [bool; 11],
+   paints:     [bool; 12],
    /// Whether they went in for the body's padding.
    padding:    bool,
 }
@@ -898,8 +974,13 @@ impl Flushed {
          || crate::edits::clicking()
          || crate::reactors::wanted()
          || crate::pins::wanted()
+         || crate::box_trees::wanted()
+         || reads_fields()
          || crate::bodies::wanted()
-         || crate::toolbar::native();
+         || crate::toolbar::native()
+         || folds_permissions()
+         || crate::profile::reads_banner()
+         || dates_friends();
       let recorded = RECORDING.load(Ordering::Acquire);
       let paints = [
          graying(),
@@ -913,6 +994,7 @@ impl Flushed {
          measure_composer(),
          crate::pins::by_link(),
          voicing(),
+         crate::message_bounds::wanted(),
       ];
       let paints_changed = std::mem::replace(&mut self.paints, paints) != paints;
       let padding = padding();
@@ -930,6 +1012,7 @@ impl Flushed {
       let generation = self.generation;
       let repaint = fonts || self.showing.is_some() || showing.is_some();
       self.showing = showing.clone().map(|elements| (elements, mode));
+      note_held(showing.as_ref().map(|elements| elements.get(mode)));
       IN_EFFECT.set(showing.map(|elements| {
          Rc::new(InEffect {
             elements,
@@ -1056,6 +1139,18 @@ impl Call {
       f32::from_bits(u32::try_from(bits & u64::from(u32::MAX)).unwrap_or(0))
    }
 
+   /// Changes float argument `index` as [`Self::float`] reads it.
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   fn set_float(&mut self, index: usize, ints: usize, value: f32) {
+      let at = if cfg!(all(windows, target_arch = "x86_64")) { index + ints } else { index };
+      let bits = u64::from(value.to_bits());
+      if let Some(float) = self.d.get_mut(at) {
+         *float = f64::from_bits(bits);
+      } else if let Some(word) = self.x.get_mut(at) {
+         *word = value.to_bits() as usize;
+      }
+   }
+
    /// Integer argument `index`, which comes after `floats` float ones: Win64
    /// places it after them too.
    fn int(&self, index: usize, floats: usize) -> usize {
@@ -1142,6 +1237,29 @@ impl Hook {
       drop(inline);
       Ok(was != wanted)
    }
+}
+
+/// Whether rules in effect are for boxes that are no `Div`s of their own.
+#[cfg(x86_desktop)]
+static HELD: AtomicBool = AtomicBool::new(false);
+
+/// Notes whether `sheet`, about to be in effect, has such rules.
+#[cfg(x86_desktop)]
+fn note_held(sheet: Option<&Sheet>) {
+   let held = |name: &[u8]| std::str::from_utf8(name).is_ok_and(crate::bodies::is_held);
+   HELD.store(
+      sheet.is_some_and(|sheet| sheet.index.any_name(held)),
+      Ordering::Release,
+   );
+}
+
+#[cfg(not(x86_desktop))]
+const fn note_held(_: Option<&Sheet>) {}
+
+/// Whether a rule in effect is for the box `name`.
+#[cfg(x86_desktop)]
+pub fn goes_by(name: &str) -> bool {
+   sheet(|sheet| sheet.index.has_name(name.as_bytes())).is_some()
 }
 
 /// The rules of the mode in effect.

@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 
 pub mod composer_input;
+pub mod custom_status;
 
 use phoenix_hook::{
    arm64::Insn,

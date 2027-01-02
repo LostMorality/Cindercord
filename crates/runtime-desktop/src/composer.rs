@@ -55,6 +55,11 @@ pub mod draft {
       0
    }
 
+   /// Reads nothing off x86-64.
+   pub const fn reads_focus() -> bool {
+      false
+   }
+
    /// Refocuses nothing off x86-64.
    ///
    /// # Safety
@@ -63,6 +68,17 @@ pub mod draft {
       false
    }
 }
+#[cfg(x86_desktop)]
+pub mod fields;
+/// Other fields are read on x86-64 only, so nothing sets ours apart.
+#[cfg(not(x86_desktop))]
+pub mod fields {
+   pub fn ours<T>(build: impl FnOnce() -> T) -> T {
+      build()
+   }
+}
+#[cfg(x86_desktop)]
+pub mod mark;
 pub mod popup;
 pub mod room;
 pub mod surface;
@@ -1147,6 +1163,11 @@ pub mod buttons {
          }
          // SAFETY: the native div returned by Div::id is exclusively ours here.
          unsafe { super::room::named(field, out) };
+         #[cfg(x86_desktop)]
+         if field {
+            // SAFETY: as above, `room` has put the div back.
+            unsafe { super::mark::named(out) };
+         }
       }
       #[cfg(any(x86_desktop, target_os = "macos"))]
       if in_box && id == b"autocomplete-listbox" {
@@ -1823,8 +1844,12 @@ pub mod buttons {
          // SAFETY: the locator verified that this render draws the pane's editor.
          super::room::DRAWING.replace(unsafe { super::input::make_room(a0, a4) })
       });
+      #[cfg(x86_desktop)]
+      let previous_channel = super::mark::CHANNEL.replace(a1 as u64);
       // SAFETY: forwards every argument to the render.
       let mut out = unsafe { orig(a0, a1, a2, a3, a4) };
+      #[cfg(x86_desktop)]
+      super::mark::CHANNEL.set(previous_channel);
       #[cfg(any(x86_desktop, arm64_desktop))]
       if let Some(previous) = drawing {
          super::room::DRAWING.set(previous);

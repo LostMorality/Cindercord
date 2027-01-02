@@ -8,17 +8,27 @@ use sunbird::plugin::{
       Level,
       write,
    },
+   surfaces::call,
    tweaks::{
       Held,
       take,
    },
 };
-use sunbird_sdk::Tweak;
+use sunbird_sdk::{
+   SettingsPagesOp,
+   Surface,
+   Tweak,
+};
+
+/// The switch only counts while the card folds.
+const FIELDS: &str = r#"{"fields":{"collapsedByDefault":{"off_while":{"key":"simplifiedCard","is":["hide","show"]}}}}"#;
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Choice)]
 enum Card {
    #[choice(value = "hide", label = "Hide it")]
    Hide,
+   #[choice(value = "collapse", label = "Make it collapsible")]
+   Collapse,
    #[choice(value = "show", label = "Leave it visible")]
    Show,
 }
@@ -32,6 +42,13 @@ struct Options {
       default = Card::Hide
    )]
    simplified_card: Card,
+   #[setting(
+      key = "collapsedByDefault",
+      title = "Collapsed By Default",
+      description = "Start the simplified permissions collapsed.",
+      default = false
+   )]
+   collapsed:       bool,
 }
 
 #[derive(Default)]
@@ -51,13 +68,21 @@ fn hold(tweak: Tweak, what: &str) -> Option<Held> {
       .ok()
 }
 
-fn sync_card(card: Card) {
-   let held = match card {
+fn sync_card(options: &Options) {
+   let held = match options.simplified_card {
       Card::Hide => {
          hold(
             Tweak::HideSimplifiedPermissions,
             "The simplified permissions card still shows here",
          )
+      },
+      Card::Collapse => {
+         let tweak = if options.collapsed {
+            Tweak::CollapseSimplifiedPermissionsClosed
+         } else {
+            Tweak::CollapseSimplifiedPermissions
+         };
+         hold(tweak, "The simplified permissions card does not fold here")
       },
       Card::Show => None,
    };
@@ -69,7 +94,7 @@ struct AdvancedPermissions;
 #[sunbird_sdk::plugin(
    platform: "desktop",
    settings: Options,
-   grants: [],
+   grants: [surfaces],
    description: "Show advanced permissions card by default.",
    version: "0.1.3",
    author: "bastih18",
@@ -81,11 +106,21 @@ impl Plugin for AdvancedPermissions {
          "Channel permissions still open on the simplified view here",
       );
       HELD.with_borrow_mut(|holds| holds.advanced = advanced);
-      sync_card(Options::load().simplified_card);
+      sync_card(&Options::load());
+      if let Err(err) = call(
+         Surface::SettingsPages.name(),
+         SettingsPagesOp::StyleFields.name(),
+         FIELDS,
+      ) {
+         write(
+            Level::Info,
+            &format!("the settings stay ungreyed: {}", err.name()),
+         );
+      }
       Ok(())
    }
 
    async fn setting_changed(_key: OptionsKey, options: Options) {
-      sync_card(options.simplified_card);
+      sync_card(&options);
    }
 }

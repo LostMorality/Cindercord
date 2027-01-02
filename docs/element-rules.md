@@ -158,6 +158,7 @@ Such a rule brings its background color, borders and corners. The rest of it is 
 | `overflow: scroll` | no | |
 | `text-shadow: 0 0 8px #fff`, `filter: drop-shadow(0 0 3px red)` | yes | on `::before` and `::after`, around their text or picture; its lengths are `dpx` |
 | `background-position: 77% 42%`, `filter: brightness(0.5) blur(8px)` | yes | on `::before` and `::after`, where their picture lies in its box, in keywords or shares as after the `url()` of a `background` too, and what it is drawn through: `brightness()`, `saturate()` and `blur()`; a picture on the web is drawn as it is |
+| `filter: blur(5px) brightness(30%)` | yes | `blur()` and `brightness()` on `::text` and `::image` too, eased over 200ms, on Windows and Linux only; off while what is around them paints with a whole percent of opacity, so `#x { opacity: 0.998 }` with `#x:hover { opacity: 1 }` shows it under the pointer |
 | `letter-spacing: 0.5px`, `letter-spacing: normal`, `text-transform: uppercase` | yes | on a container, for the text in it, on `::text`, and on `::before` and `::after` |
 | `join: before`, `join: text` | yes | on `::after`, goes inside the `::before`, after its text; on either, goes beside the element's own text and fills the room its other children leave |
 | `join: after` | no | |

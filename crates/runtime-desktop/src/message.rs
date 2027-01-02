@@ -86,5 +86,7 @@ pub unsafe fn json(message: *const u8, id: u64) -> Option<String> {
    }
    // ponytail: a boxed error leaks, a message that fails to serialize is
    // rare.
-   json.filter(|json| json.starts_with(&format!("{{\"id\":\"{id}\"")))
+   json
+      .filter(|json| json.starts_with(&format!("{{\"id\":\"{id}\"")))
+      .map(|json| crate::bodies::flagged(json, id))
 }

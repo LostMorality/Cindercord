@@ -18,12 +18,14 @@ use std::{
 
 use phoenix_runtime::{
    Chosen,
+   PageKind,
    gateway,
 };
 use plugin_harness::{
    Api,
    App,
    Method,
+   Page,
    scenario,
 };
 use serde_json::{
@@ -53,6 +55,12 @@ fn playing(playing: bool) -> Value {
 }
 
 fn connects(app: &App, player: &Value) {
+   app.plain_panels();
+   links(app, player);
+}
+
+/// [`connects`] on a client whose user panel takes nodes.
+fn links(app: &App, player: &Value) {
    let discord = |path: &str, body: Value| {
       app.reply_with(
          Api::Other {
@@ -277,6 +285,7 @@ fn tell(stream: &mut TcpStream, message: &Value) {
 }
 
 scenario!(shows_and_steers_tidal, |app| {
+   app.plain_panels();
    let server = TcpListener::bind("127.0.0.1:0").expect("a free port");
    let port = server.local_addr().expect("the listener has a port").port();
    app.setting("websocketURL")
@@ -333,6 +342,7 @@ scenario!(shows_and_steers_tidal, |app| {
 });
 
 scenario!(another_address_starts_a_player_of_its_own, |app| {
+   app.plain_panels();
    let listen = || {
       let server = TcpListener::bind("127.0.0.1:0").expect("a free port");
       let port = server.local_addr().expect("the listener has a port").port();
@@ -477,3 +487,156 @@ scenario!(
       assert!(app.banners().is_empty());
    }
 );
+
+/// What the plugin draws over the user's name while it shows.
+fn drawn(app: &App) -> Option<Page<'_>> {
+   app.settings_card(Some("user-panel"))
+      .filter(|card| !card.draws(|kind| matches!(kind, PageKind::Box(style) if style.opacity == 0.0)))
+}
+
+/// Whether `card` leaves `px` of room.
+fn high(card: &Page<'_>, px: u32) -> bool {
+   card.draws(|kind| matches!(kind, PageKind::Box(style) if style.height == Some(px)))
+}
+
+fn says(app: &App, text: &str) -> bool {
+   drawn(app).is_some_and(|card| card.texts().contains(&text))
+}
+
+fn lyrics(app: &App) {
+   app.web(
+      LYRICA,
+      200,
+      &json!({"status": "success", "data": {"timed_lyrics": [
+         {"text": "before", "start_time": 1000, "end_time": 2000},
+         {"text": "sung", "start_time": 60_500, "end_time": 170_000},
+         {"text": "after", "start_time": 180_000, "end_time": 181_000},
+         {"text": "last", "start_time": 182_000, "end_time": 183_000}
+      ]}}),
+   );
+}
+
+scenario!(draws_the_player_and_seeks, |app| {
+   let mut player = playing(false);
+   player["shuffle_state"] = json!(true);
+   links(app, &player);
+   app.setting("showSpotifyControls").switch(true);
+   app.wait_until("the player", |app| says(app, "A Song"));
+   assert!(app.panel().is_none(), "both players show");
+   let card = drawn(app).expect("the player shows");
+   for text in ["First", "Second", "Album", "01:01", "03:07"] {
+      assert!(card.texts().contains(&text), "no {text} in {:?}", card.texts());
+   }
+   assert!(high(&card, 155), "the player is another height");
+   assert!(!card.extras().iter().any(|extras| extras.hover_shown
+      && extras.layer.is_none()));
+   let bar = card
+      .extras()
+      .into_iter()
+      .find_map(|extras| extras.bar.clone())
+      .expect("the seek bar is thin");
+   assert_eq!((bar.height, bar.thumb), (3.0, 16.0));
+   // Shuffle and repeat are on.
+   assert_eq!(
+      card
+         .backgrounds()
+         .into_iter()
+         .filter(|color| *color == "#1db9541a")
+         .count(),
+      2
+   );
+   // The volume in the cover's menu comes before the bar.
+   card.slide(1, 90_400.0);
+   app.wait_until("the new time", |app| says(app, "01:30"));
+   let sought = |app: &App| {
+      app.raw_requests()
+         .into_iter()
+         .filter(|request| request.url.starts_with(&format!("{PLAYER}/seek")))
+         .map(|request| request.url)
+         .collect::<Vec<_>>()
+   };
+   app.wait_until("the seek", |app| !sought(app).is_empty());
+   assert_eq!(sought(app), [format!(
+      "{PLAYER}/seek?position_ms=90400&device_id=dev"
+   )]);
+   player["device"]["volume_percent"] = json!(25);
+   app.web(PLAYER, 200, &player);
+   let menus = card.menus();
+   card.slide(0, 25.0);
+   app.wait_until("the volume", |app| {
+      app.raw_requests().iter().any(|request| {
+         request.url == format!("{PLAYER}/volume?volume_percent=25&device_id=dev")
+      })
+   });
+   let volume = |app: &App| {
+      drawn(app).is_some_and(|card| {
+         card.draws(|kind| matches!(kind, PageKind::Slider { value, max, .. } if (*value, *max) == (25.0, 100.0)))
+      })
+   };
+   app.wait_until("the volume in the menu", volume);
+   let now = drawn(app).expect("the player shows").menus();
+   assert_eq!(now, menus, "the volume closes its menu");
+});
+
+scenario!(
+   the_buttons_wait_for_the_pointer,
+   storage = None,
+   settings = &[("hoverControls", Chosen::Switch(true))],
+   |app| {
+      links(app, &playing(true));
+      app.setting("showSpotifyControls").switch(true);
+      app.wait_until("the player", |app| says(app, "A Song"));
+      let card = drawn(app).expect("the player shows");
+      assert!(high(&card, 123), "the player is another height");
+      assert!(card.extras().iter().any(|extras| extras.hover_shown
+         && extras.layer.is_none()));
+   }
+);
+
+scenario!(draws_the_lyrics_and_their_dialog, |app| {
+   links(app, &playing(false));
+   lyrics(app);
+   app.setting("showSpotifyLyrics").switch(true);
+   app.wait_until("the lyrics", |app| says(app, "sung"));
+   let card = drawn(app).expect("the lyrics show");
+   let words = card
+      .texts()
+      .into_iter()
+      .filter(|text| ["before", "sung", "after", "last"].contains(text))
+      .collect::<Vec<_>>();
+   assert_eq!(words, ["before", "sung", "after"]);
+   let copy = card
+      .buttons()
+      .iter()
+      .position(|label| *label == "Copy current lyric")
+      .expect("the menu copies the lyric");
+   card.press(copy);
+   assert_eq!(app.toasts(), ["Lyric copied!"]);
+   card.press_box(0);
+   app.elapse(Duration::from_millis(100));
+   let dialog = app.page();
+   for text in ["before", "sung", "after", "last", "0:01", "3:00"] {
+      assert!(
+         dialog.texts().contains(&text),
+         "no {text} in {:?}",
+         dialog.texts()
+      );
+   }
+   let menus = card.menus();
+   // The cover, then the time of each line.
+   dialog.press_box(3);
+   app.wait_until("the next line", |app| says(app, "last"));
+   let now = drawn(app).expect("the lyrics show").menus();
+   assert_eq!(now, menus, "a new line closes the menu");
+});
+
+scenario!(a_song_without_lyrics_has_a_note, |app| {
+   links(app, &playing(true));
+   app.web(LYRICA, 200, &json!({"status": "error"}));
+   app.setting("showSpotifyLyrics").switch(true);
+   app.wait_until("the note", |app| {
+      drawn(app).is_some_and(|card| card.tooltips().contains(&"No synced lyrics found"))
+   });
+   app.setting("showMusicNoteOnNoLyrics").switch(false);
+   app.wait_until("nothing", |app| drawn(app).is_none());
+});

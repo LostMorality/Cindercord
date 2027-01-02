@@ -29,17 +29,17 @@ use sunbird::plugin::{
       write,
    },
    storage,
-   types::Icon,
-   ui::{
-      Action,
-      Choice,
-      MenuAction,
-      MenuTarget,
-      add_status_action,
-      discord_texts,
+   surfaces::{
+      Listener,
+      listen,
    },
+   ui::discord_texts,
 };
-use sunbird_sdk::Event;
+use sunbird_sdk::{
+   Event,
+   MenusKind,
+   Surface,
+};
 use timeouts::{
    Extra,
    OWN,
@@ -89,7 +89,12 @@ impl Status {
       }
    }
 
-   /// What Discord draws before it in its own menu.
+   fn named(name: &str) -> Option<Self> {
+      Self::ALL.into_iter().find(|status| status.name() == name)
+   }
+
+   /// What Discord draws before it in its own menu, for a menu without its
+   /// row.
    const fn mark(self) -> &'static str {
       match self {
          Self::Idle => {
@@ -163,22 +168,72 @@ struct Options {
 }
 
 thread_local! {
-   static ACTIONS: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
+   static MENU: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
+   /// Discord's names for the statuses, in the order of [`Status::ALL`].
+   static NAMES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
    static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
    static TIMEOUTS: RefCell<Vec<Timeout>> = const { RefCell::new(Vec::new()) };
    /// Counts what the wait for a status to end follows, so an older wait stops.
    static WAITS: Cell<u64> = const { Cell::new(0) };
 }
 
-fn choice(label: String, icon: Option<Icon>) -> Choice {
-   Choice {
-      label,
-      icon,
-      danger: false,
-   }
+/// How long a row lasts that never ends.
+const FOREVER: &str = "forever";
+
+/// A row of the status menu. `replace` names Discord's own row of a status,
+/// whose submenu then lists `children` instead.
+#[derive(sunbird_sdk::ToJson)]
+struct Row {
+   id:       String,
+   label:    String,
+   icon:     String,
+   replace:  String,
+   children: Vec<Child>,
 }
 
-fn add_rows(options: &Options) -> Result<(), String> {
+#[derive(sunbird_sdk::ToJson)]
+struct Child {
+   /// Its place, for no two to be the same, and how long it lasts, for a menu
+   /// still open once the settings changed.
+   id:    String,
+   label: String,
+}
+
+/// The durations each of Discord's statuses that can end lists.
+fn rows() -> String {
+   let children = |timeouts: &Vec<Timeout>| {
+      timeouts
+         .iter()
+         .enumerate()
+         .map(|(at, timeout)| {
+            Child {
+               id:    timeout.duration.map_or_else(
+                  || format!("{at} {FOREVER}"),
+                  |duration| format!("{at} {duration}"),
+               ),
+               label: timeout.label.clone(),
+            }
+         })
+         .collect()
+   };
+   let names = NAMES.with_borrow(Clone::clone);
+   Status::ALL
+      .into_iter()
+      .zip(names)
+      .map(|(status, label)| {
+         Row {
+            id: status.name().to_owned(),
+            label,
+            icon: status.mark().to_owned(),
+            replace: status.name().to_owned(),
+            children: TIMEOUTS.with_borrow(children),
+         }
+      })
+      .collect::<Vec<_>>()
+      .to_json()
+}
+
+fn build_rows(options: &Options) {
    let asked = Status::ALL
       .iter()
       .map(|status| status.text())
@@ -207,23 +262,24 @@ fn add_rows(options: &Options) -> Result<(), String> {
       },
       options.show_forever_on_top,
    );
-   ACTIONS.take();
-   let mut actions = Vec::new();
-   for (status, name) in Status::ALL.into_iter().zip(names) {
-      let action = add_status_action(status.into(), &MenuAction {
-         row:         choice(name, Some(Icon::Svg(status.mark().to_owned()))),
-         priority:    0,
-         conditional: false,
-         children:    timeouts
-            .iter()
-            .map(|timeout| choice(timeout.label.clone(), None))
-            .collect(),
-      })
-      .map_err(|err| format!("no rows in the status menu: {}", err.name()))?;
-      actions.push(action);
-   }
-   ACTIONS.set(actions);
+   NAMES.set(names);
    TIMEOUTS.set(timeouts);
+}
+
+fn add_rows() -> Result<(), String> {
+   let mut menu = Vec::new();
+   for kind in [MenusKind::Rows, MenusKind::Pressed] {
+      menu.push(
+         listen(
+            0,
+            Surface::Menus.name(),
+            kind.name(),
+            r#"{"target":"status"}"#,
+         )
+         .map_err(|err| format!("no rows in the status menu: {}", err.name()))?,
+      );
+   }
+   MENU.set(menu);
    Ok(())
 }
 
@@ -333,12 +389,37 @@ async fn check() {
    }
 }
 
+/// Sets `status` for the time of row `child`, for good without one.
+async fn pick(status: Status, child: Option<&str>) {
+   let Some(user) = current_user() else {
+      return;
+   };
+   let lasts = child.map(|child| child.split_once(' ').map_or(child, |(_, lasts)| lasts));
+   let duration = match lasts {
+      None | Some(FOREVER) => None,
+      Some(lasts) => {
+         let Ok(duration) = lasts.parse::<f64>() else {
+            return;
+         };
+         Some(duration)
+      },
+   };
+   let status = status.name();
+   if let Err(err) = status::set(status).await {
+      write(Level::Error, &format!("setting the status: {err}"));
+      return;
+   }
+   let end = duration.map(|duration| (status, (now() as f64 + duration).max(0.0) as u64));
+   keep(user, end);
+   wait();
+}
+
 struct CustomStatusTimeouts;
 
 #[sunbird_sdk::plugin(
    platform: "desktop",
    settings: Options,
-   grants: [gateway, discord_write],
+   grants: [gateway, discord_write, surfaces],
    description: "Adds configurable timeout presets to the status (presence) menu.",
    version: "1.0.1",
    author: "Kiri, thororen",
@@ -347,7 +428,8 @@ struct CustomStatusTimeouts;
 )]
 impl Plugin for CustomStatusTimeouts {
    async fn init() -> Result<(), String> {
-      add_rows(&Options::load())?;
+      build_rows(&Options::load());
+      add_rows()?;
       let all = Filter {
          channel: None,
          guild:   None,
@@ -370,9 +452,22 @@ impl Plugin for CustomStatusTimeouts {
    }
 
    async fn setting_changed(_key: OptionsKey, options: Options) {
-      if let Err(err) = add_rows(&options) {
-         write(Level::Warn, &err);
-      }
+      build_rows(&options);
+   }
+
+   fn surface_filter(_tag: Status, _area: String, _kind: String, _payload: String) -> Option<String> {
+      Some(rows())
+   }
+
+   async fn surface_event(_tag: Status, _area: String, _kind: String, payload: String) {
+      let Some(press) = Value::parse(&payload) else {
+         return;
+      };
+      let text = |key: &str| press.get(key).and_then(|value| value.text());
+      let Some(status) = text("id").and_then(|id| Status::named(&id)) else {
+         return;
+      };
+      pick(status, text("child").as_deref()).await;
    }
 
    async fn gateway_event(_tag: Status, payload: &Payload) {
@@ -393,29 +488,6 @@ impl Plugin for CustomStatusTimeouts {
 
    async fn account_switched(_user: u64) {
       status::forget();
-      wait();
-   }
-
-   async fn menu_action(tag: Status, child: Option<u32>, _target: MenuTarget, me: u64) {
-      let user = current_user().unwrap_or(me);
-      let duration = match child {
-         None => None,
-         Some(child) => {
-            let picked = TIMEOUTS
-               .with_borrow(|timeouts| timeouts.get(child as usize).map(|picked| picked.duration));
-            let Some(duration) = picked else {
-               return;
-            };
-            duration
-         },
-      };
-      let status = tag.name();
-      if let Err(err) = status::set(status).await {
-         write(Level::Error, &format!("setting the status: {err}"));
-         return;
-      }
-      let end = duration.map(|duration| (status, (now() as f64 + duration).max(0.0) as u64));
-      keep(user, end);
       wait();
    }
 }

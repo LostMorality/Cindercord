@@ -555,6 +555,8 @@ fn restore(id: u64, mut row: Entry, options: &Options) -> bool {
          }
          row.content = std::mem::take(&mut entry.content);
          row.attachments = std::mem::take(&mut entry.attachments);
+         row.gone.append(&mut entry.gone);
+         row.gone = still_gone(&row.gone, &row.attachments);
          row.message = entry.message.take();
       }
       row.changes.append(&mut entry.changes);

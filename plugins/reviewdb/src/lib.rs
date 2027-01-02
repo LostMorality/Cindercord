@@ -301,8 +301,11 @@ enum Action {
    Unblock(String),
 }
 
+/// Whose block list it is, when it was read, and who is on it.
+type Blocks = (Option<u64>, u64, HashSet<String>);
+
 thread_local! {
-   static BLOCKS: RefCell<Option<(Option<u64>, u64, HashSet<String>)>> = const { RefCell::new(None) };
+   static BLOCKS: RefCell<Option<Blocks>> = const { RefCell::new(None) };
    static ACCOUNT: RefCell<Account> = RefCell::default();
    /// The reviews whose vote is on its way.
    static VOTING: RefCell<HashSet<u64>> = RefCell::default();
@@ -922,8 +925,53 @@ async fn fetch_page(path: &str) -> (ReviewsPage, bool) {
 
 /// The day of `timestamp` here, like `12/25/2025`.
 fn date(timestamp: u64) -> String {
-   if timestamp == 0 {
+   let Some((_, [year, month, day], _)) = moment(timestamp) else {
       return String::new();
+   };
+   format!("{month}/{day}/{year}")
+}
+
+/// When a review was left in full, like Saturday, December 27, 2026 at 4:58 PM.
+fn long_date(timestamp: u64) -> Option<String> {
+   const WEEK: [&str; 7] = [
+      "Thursday",
+      "Friday",
+      "Saturday",
+      "Sunday",
+      "Monday",
+      "Tuesday",
+      "Wednesday",
+   ];
+   const MONTHS: [&str; 12] = [
+      "January",
+      "February",
+      "March",
+      "April",
+      "May",
+      "June",
+      "July",
+      "August",
+      "September",
+      "October",
+      "November",
+      "December",
+   ];
+   let (days, [year, month, day], minutes) = moment(timestamp)?;
+   let (hour, minute) = (minutes / 60, minutes % 60);
+   Some(format!(
+      "{}, {} {day}, {year} at {}:{minute:02} {}",
+      WEEK[days.rem_euclid(7) as usize],
+      MONTHS[(month - 1) as usize],
+      (hour + 11) % 12 + 1,
+      if hour < 12 { "AM" } else { "PM" }
+   ))
+}
+
+/// The user's day since 1970 at `timestamp`, that day's year, month and day,
+/// and the minute of it.
+fn moment(timestamp: u64) -> Option<(i64, [i64; 3], i64)> {
+   if timestamp == 0 {
+      return None;
    }
    let ms = if timestamp > 100_000_000_000 {
       timestamp
@@ -944,7 +992,7 @@ fn date(timestamp: u64) -> String {
    if month <= 2 {
       year += 1;
    }
-   format!("{month}/{day}/{year}")
+   Some((days, [year, month, day], here.rem_euclid(86_400_000) / 60_000))
 }
 
 /// Image links in a review, shown as pictures, and the text without a lone
@@ -1921,13 +1969,6 @@ async fn open_reviews(id: u64, title: &str) {
    refresh_profile(id);
 }
 
-/// One button of the `profile` surface.
-#[derive(sunbird_sdk::ToJson)]
-struct ProfileButton {
-   id:    String,
-   label: String,
-}
-
 fn has_opted_out(user: u64) -> bool {
    PROFILES.with_borrow(|profiles| {
       profiles
@@ -1937,36 +1978,65 @@ fn has_opted_out(user: u64) -> bool {
    })
 }
 
-/// The `buttons` answer for the profile in `payload`: a User Reviews button
-/// with the count, standing in for the original's reviews card.
+/// `sender`'s own picture, or Discord's for them.
+fn face(sender: &Sender) -> String {
+   sender
+      .profile_photo
+      .clone()
+      .filter(|url| url.starts_with("https://"))
+      .unwrap_or_else(|| {
+         format!(
+            "https://cdn.discordapp.com/embed/avatars/{}.png",
+            (sender.discord_id.parse::<u64>().unwrap_or_default() >> 22) % 6
+         )
+      })
+}
+
+/// The `buttons` answer for the profile in `payload`: the original's card with
+/// up to four of who left a review, the last under how many more did.
 fn profile_buttons(payload: &str) -> Option<String> {
+   const FACES: usize = 4;
    let user = sunbird::plugin::json::Value::parse(payload)?
       .get("user")?
       .text()?
       .parse::<u64>()
       .ok()?;
    let known = PROFILES.with_borrow(|profiles| {
-      profiles
-         .get(&user)
-         .and_then(|known| known.page.as_ref())
-         .map(|page| page.review_count.unwrap_or(page.reviews.len() as u32))
+      let page = profiles.get(&user)?.page.as_ref()?;
+      let count = page.review_count.unwrap_or(page.reviews.len() as u32);
+      let faces = page
+         .reviews
+         .iter()
+         .filter(|review| review.id != 0)
+         .take(FACES)
+         .map(|review| face(&review.sender))
+         .collect::<Vec<_>>();
+      Some((count, faces))
    });
-   let label = match known {
-      _ if has_opted_out(user) => "User Reviews · User opted out".to_owned(),
-      Some(0) => "User Reviews · No reviews yet".to_owned(),
-      Some(count) => format!("User Reviews ({count})"),
-      None => {
-         defer(COUNT_TAG, user);
-         "User Reviews".to_owned()
-      },
-   };
-   Some(
-      vec![ProfileButton {
-         id: BUTTON.to_owned(),
-         label,
-      }]
-      .to_json(),
-   )
+   if known.is_none() {
+      defer(COUNT_TAG, user);
+   }
+   let (count, faces) = known.unwrap_or_default();
+   let mut look = String::new();
+   if has_opted_out(user) {
+      look.push_str(r#","disabled":true"#);
+   }
+   if count == 0 {
+      let note = if has_opted_out(user) {
+         "User opted out"
+      } else {
+         "No reviews yet"
+      };
+      look.push_str(&format!(r#","note":"{note}""#));
+   } else {
+      look.push_str(&format!(r#","images":{}"#, faces.to_json()));
+      if count as usize > FACES && faces.len() == FACES {
+         look.push_str(&format!(r#","more":"+{}""#, count - 3));
+      }
+   }
+   Some(format!(
+      r#"[{{"id":"{BUTTON}","label":"User Reviews","place":"card"{look}}}]"#
+   ))
 }
 
 /// Redraws `user`'s profile buttons where the profile surface is in use.
@@ -2287,6 +2357,10 @@ impl Plugin for ReviewDb {
          (what.as_deref(), id.as_deref()),
          (Some("button"), Some(BUTTON)) | (Some("overflow"), Some(OVERFLOW_ROW))
       ) {
+         return;
+      }
+      let mouse = payload.get("mouse").and_then(|mouse| mouse.text());
+      if mouse.is_some_and(|mouse| mouse != "left") {
          return;
       }
       let user = payload

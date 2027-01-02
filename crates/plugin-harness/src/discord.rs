@@ -98,6 +98,8 @@ pub struct Expressions {
 #[derive(Default)]
 pub struct Discord {
    servers:                 Vec<(u64, Server)>,
+   /// The drafts Discord keeps, by the channel and kind of each.
+   pub drafts:              BTreeMap<String, Vec<u8>>,
    channels:                Vec<(u64, Channel)>,
    users:                   Vec<u64>,
    /// The display names of the users who set one.
@@ -473,6 +475,9 @@ impl Discord {
       })?];
       for (key, json) in &self.cached {
          rows.push(Row(Table::Messages, key.clone(), json.clone()));
+      }
+      for (key, json) in &self.drafts {
+         rows.push(Row(Table::Drafts, key.clone(), json.clone()));
       }
       for user in &self.users {
          rows.push(Row::new(Table::Users, cache::key(*user), &cache::User {

@@ -17,6 +17,7 @@ use crate::{
    Hook,
    Options,
    STATE,
+   ToJson as _,
    clear_history,
    clear_saved,
    desktop,
@@ -1190,6 +1191,17 @@ fn portable(row: &Row) -> Option<String> {
    message.set("guildId", &id_or_null(row.entry.guild));
    if row.entry.channel.is_some() {
       message.set("channel_id", &id_or_null(row.entry.channel));
+   }
+   if !row.entry.gone.is_empty()
+      && let Some(attachments) = message.get("attachments").map(|list| list.items())
+   {
+      for attachment in &attachments {
+         let id = attachment.get("id").and_then(|id| id.unsigned());
+         if id.is_some_and(|id| row.entry.gone.contains(&id)) {
+            attachment.set("deleted", "true");
+         }
+      }
+      message.set("attachments", &attachments.to_json());
    }
    if let Some(at) = row.entry.deleted_at {
       message.set("deleted", "true");

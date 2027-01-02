@@ -2336,7 +2336,7 @@ float4 ps_main(Pixel pixel) : SV_Target {
          };
          assert!(main != 0 && over != 0);
          // The overlay's renderer holds the main window's handle first.
-         let mut state = vec![0usize; (0x2E0 + RENDERER_SCAN) / 8];
+         let mut state = vec![0usize; 0x400];
          state[0x60] = main.cast_unsigned();
          let renderer = state.as_ptr().expose_provenance() + 0x2E0;
          assert_eq!(window_of(renderer), Some(main.cast_unsigned()));
@@ -2587,78 +2587,6 @@ float4 ps_main(Pixel pixel) : SV_Target {
          )
       }
 
-      /// A blue picture screened over the top left quarter, at half strength.
-      fn blue_screen() -> Overlay {
-         let css = ":root { --background-image: url(https://a.b/c.png) } body::before { content: ''; \
-                    position: fixed; left: 0; top: 0; width: 50%; height: 50%; mix-blend-mode: \
-                    screen; background: url(https://a.b/d.png) 0 0 / 100% 100%; opacity: .5 }";
-         let palette =
-            phoenix_themes::ThemeSpec::parse_css(css).resolve(phoenix_themes::ThemeMode::Dark);
-         let layer = palette.wallpaper.expect("wallpaper").layers.remove(0);
-         let blue = Picture {
-            width:  1,
-            height: 1,
-            frames: vec![Frame {
-               rgba:     vec![0, 0, 255, 255],
-               delay_ms: 0,
-            }],
-         };
-         Overlay {
-            picture: blue,
-            layer,
-         }
-      }
-
-      /// Binds what a draw into `target` needs, and what is bound then.
-      fn bind_draw(target: &Target) -> Bound {
-         let context = target.context.get();
-         let (view, area, cut) = (
-            target.rtv.get(),
-            Viewport {
-               x:         1.0,
-               y:         2.0,
-               width:     3.0,
-               height:    4.0,
-               min_depth: 0.0,
-               max_depth: 1.0,
-            },
-            Rect {
-               left:   5,
-               top:    6,
-               right:  7,
-               bottom: 8,
-            },
-         );
-         // SAFETY: the test's own context, and pointers that live for each
-         // call.
-         unsafe {
-            com!(
-               context,
-               OM_SET_RENDER_TARGETS,
-               (u32, *const Ptr, Ptr),
-               1,
-               &raw const view,
-               null_mut()
-            );
-            com!(
-               context,
-               RS_SET_VIEWPORTS,
-               (u32, *const Viewport),
-               1,
-               &raw const area
-            );
-            com!(
-               context,
-               RS_SET_SCISSOR_RECTS,
-               (u32, *const Rect),
-               1,
-               &raw const cut
-            );
-            com!(context, IA_SET_PRIMITIVE_TOPOLOGY, (u32), 1);
-            Bound::read(context)
-         }
-      }
-
       #[test]
       fn hooked_clears_paint_the_picture() {
          install().expect("hooks");
@@ -2717,13 +2645,75 @@ float4 ps_main(Pixel pixel) : SV_Target {
          assert!((126..=129).contains(&left[2]) && (126..=129).contains(&left[3]), "{left:?}");
 
          // A layer lightens what is under its box: blue over red is magenta.
+         let css = ":root { --background-image: url(https://a.b/c.png) } body::before { content: ''; \
+                    position: fixed; left: 0; top: 0; width: 50%; height: 50%; mix-blend-mode: \
+                    screen; background: url(https://a.b/d.png) 0 0 / 100% 100%; opacity: .5 }";
+         let palette =
+            phoenix_themes::ThemeSpec::parse_css(css).resolve(phoenix_themes::ThemeMode::Dark);
+         let layer = palette.wallpaper.expect("wallpaper").layers.remove(0);
+         let blue = Picture {
+            width:  1,
+            height: 1,
+            frames: vec![Frame {
+               rgba:     vec![0, 0, 255, 255],
+               delay_ms: 0,
+            }],
+         };
+         let over = Overlay {
+            picture: blue,
+            layer,
+         };
          let _ =
             wallpaper::show_for_test(halves(4, 2), WallpaperSize::Cover, [0.5, 0.5], 1.0, vec![
-               blue_screen(),
+               over,
             ]);
          TEST_DRAW.set(Some(4));
          let context = target.context.get();
-         let before = bind_draw(&target);
+         let (view, area, cut) = (
+            target.rtv.get(),
+            Viewport {
+               x:         1.0,
+               y:         2.0,
+               width:     3.0,
+               height:    4.0,
+               min_depth: 0.0,
+               max_depth: 1.0,
+            },
+            Rect {
+               left:   5,
+               top:    6,
+               right:  7,
+               bottom: 8,
+            },
+         );
+         // SAFETY: the test's own context, and pointers that live for each
+         // call.
+         let before = unsafe {
+            com!(
+               context,
+               OM_SET_RENDER_TARGETS,
+               (u32, *const Ptr, Ptr),
+               1,
+               &raw const view,
+               null_mut()
+            );
+            com!(
+               context,
+               RS_SET_VIEWPORTS,
+               (u32, *const Viewport),
+               1,
+               &raw const area
+            );
+            com!(
+               context,
+               RS_SET_SCISSOR_RECTS,
+               (u32, *const Rect),
+               1,
+               &raw const cut
+            );
+            com!(context, IA_SET_PRIMITIVE_TOPOLOGY, (u32), 1);
+            Bound::read(context)
+         };
          target.clear([0.0, 0.0, 0.0, 0.0]);
          // Discord goes on drawing as it was.
          // SAFETY: as above.
@@ -2740,7 +2730,7 @@ float4 ps_main(Pixel pixel) : SV_Target {
                0,
                null(),
                null_mut()
-            );
+            )
          };
          let pixels = target.read();
          let under = pixels[0];

@@ -138,11 +138,16 @@ pub struct RenderedAccessory {
    /// `text` as Discord markup with the names it shows, drawn in its place
    /// under a message.
    pub markup:     Option<Arc<crate::markup::Prepared>>,
+   /// The wasm decorator that drew it, 0 for none.
+   pub decorator:  u64,
    /// The wasm decorator that drew it, when a press on it reaches that
    /// decorator.
    pub press:      Option<u64>,
    /// `text` drawn as Discord's filled tag.
    pub tag:        bool,
+   /// The fill of the pill its icons and `text` share after a name, a theme
+   /// color's name or `#rrggbb`.
+   pub pill:       Option<String>,
    /// `text` drawn as a number badge.
    pub badge:      bool,
    /// It stands for Discord's own owner crown, drawn in its place where the
@@ -150,19 +155,27 @@ pub struct RenderedAccessory {
    pub crown:      bool,
    /// Earlier versions, drawn above the body.
    pub edits:      Vec<String>,
+   /// The same versions as markdown, drawn instead where [`crate::bodies`]
+   /// draws in the message.
+   pub versions:   Option<Arc<Versions>>,
    /// Washed over the row's background, its alpha the strength.
    pub row:        Option<u32>,
+   /// How opaque the row is in percent, and under the pointer.
+   pub opacity:    Option<[u8; 2]>,
    /// Hides Discord's own buttons in the toolbar over the message.
    pub bare:       bool,
    /// Draws the message's pictures in gray.
    pub gray:       bool,
    /// Blurs the message's pictures by this many pixels.
    pub blur:       u16,
+   /// The attachments `gray` and `blur` are about, all when empty.
+   pub only:       Vec<u64>,
    /// The wasm decorator that drew it on a message, whose plugin alone
    /// hears a click on it.
    pub owner:      Option<DecorationHit>,
    /// Shown over `text` while the pointer rests on it.
    pub tip:        Option<gpui::Tip>,
+   pub slant:      gpui::Slant,
    /// Draws before the author's name rather than after it.
    pub before:     bool,
    /// Draws after the time in a header, as the time is drawn, and not at all
@@ -174,6 +187,25 @@ pub struct RenderedAccessory {
    pub hides_tag:  bool,
    /// Takes the person's role color where the place draws those.
    pub role_color:  bool,
+}
+
+/// A message's earlier versions, oldest first, and its own text when that is
+/// drawn anew.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Versions {
+   pub old:     Vec<Arc<crate::markup::Prepared>>,
+   pub current: Option<Arc<crate::markup::Prepared>>,
+}
+
+impl Versions {
+   fn of(detail: &Detail, message_id: u64) -> Option<Arc<Self>> {
+      let run = |runs: &[phoenix_runtime::Run]| crate::markup::prepare_runs(runs, message_id);
+      let versions = Self {
+         old:     detail.versions.iter().filter_map(|runs| run(runs)).collect(),
+         current: run(&detail.current),
+      };
+      (versions != Self::default()).then(|| Arc::new(versions))
+   }
 }
 
 /// What a decorator draws in place of one person's name.
@@ -240,17 +272,23 @@ impl RenderedAccessory {
          header: Header::No,
          timeout: None,
          markup: None,
+         decorator: rendered.decorator,
          press: rendered.press,
          tag: rendered.tag,
+         pill: rendered.detail.background.clone(),
          badge: rendered.detail.badge,
          crown: rendered.crown,
          edits: Vec::new(),
+         versions: None,
          row: None,
+         opacity: None,
          bare: false,
          gray: false,
          blur: 0,
+         only: Vec::new(),
          owner: None,
          tip: tip.and_then(gpui::Tip::new),
+         slant: gpui::Slant::of(rendered.pieces.first().map(|piece| &piece.detail)),
          before: rendered.detail.before,
          after_time: rendered.detail.after_time,
          names: Names::of(&rendered.detail),
@@ -290,17 +328,25 @@ impl RenderedAccessory {
          },
          Decoration::TimeoutTooltip => item.timeout = Some(rendered.text()),
          Decoration::MessageEdits => {
+            item.versions = Versions::of(&rendered.detail, mid);
+            if item.versions.is_some() {
+               crate::bodies::versioned();
+            }
             item.edits = rendered
                .pieces
                .into_iter()
                .map(|piece| piece.text)
                .collect();
          },
-         Decoration::MessageRow => item.row = rendered.tint,
+         Decoration::MessageRow => {
+            item.row = rendered.tint;
+            item.opacity = rendered.detail.opacity;
+         },
          Decoration::MessageToolbar => item.bare = true,
          Decoration::MessageMedia => {
             item.gray = rendered.detail.blur.is_none();
             item.blur = rendered.detail.blur.unwrap_or_default();
+            item.only = rendered.detail.only;
          },
          _ => {
             let header = match decoration {
@@ -357,6 +403,7 @@ impl RenderedAccessory {
          badge: false,
          owner: None,
          tip:   piece.detail.tooltip.as_deref().and_then(gpui::Tip::new),
+         slant: gpui::Slant::of(Some(&piece.detail)),
       }
    }
 
@@ -376,6 +423,7 @@ impl RenderedAccessory {
          badge: self.badge,
          owner: self.owner,
          tip:   self.tip.clone(),
+         slant: self.slant,
       }
    }
 }
@@ -383,6 +431,7 @@ impl RenderedAccessory {
 /// Whether a piece of markup `rendered` asks for more than text.
 fn is_dressed(rendered: &Rendered) -> bool {
    rendered.detail.background.is_some()
+      || rendered.detail.chip.is_some()
       || rendered.detail.border.is_some()
       || rendered
          .pieces
@@ -407,6 +456,7 @@ fn prepare(rendered: &Rendered, message_id: u64) -> Option<Arc<crate::markup::Pr
             argb:   piece.color,
             tip:    piece.detail.tooltip.as_deref().and_then(gpui::Tip::new),
             press:  piece.detail.press.clone(),
+            wash:   false,
          })
       })
       .collect();
@@ -414,6 +464,7 @@ fn prepare(rendered: &Rendered, message_id: u64) -> Option<Arc<crate::markup::Pr
       pieces,
       detail.background.clone(),
       detail.border.clone(),
+      detail.chip,
       message_id,
    )
 }
@@ -819,6 +870,12 @@ pub fn header_items(message_id: u64) -> Vec<RenderedAccessory> {
       })
 }
 
+/// How opaque the row of a message is, in percent, and under the pointer.
+pub fn row_opacity(message_id: u64) -> Option<[u8; 2]> {
+   let cache = CACHE.read().ok()?;
+   cache.get(message_id)?.shown().iter().rev().find_map(|item| item.opacity)
+}
+
 /// Fast read-only tint lookup for the header detours (called inside
 /// `MessageRow::render`). Cache misses are queued right afterward by
 /// `render_row_detour`, which triggers a repaint.
@@ -855,6 +912,27 @@ pub fn cached_edits(message_id: u64) -> Vec<String> {
       .unwrap_or_default()
 }
 
+/// The same versions as [`cached_edits`] in markdown, and the text color
+/// plugins give the message.
+pub fn cached_versions(message_id: u64) -> Option<(Arc<Versions>, Option<[f32; 4]>)> {
+   let cache = CACHE.read().ok()?;
+   let items = cache.get(message_id)?.shown();
+   let versions = items.iter().rev().find_map(|item| item.versions.clone())?;
+   let color = body_color(items);
+   drop(cache);
+   let color = color.map(|color| {
+      let [r, g, b, a] = color
+         .over(
+            crate::mana_theme::sunbird_palette()
+               .text
+               .to_rgba_u32(),
+         )
+         .to_be_bytes();
+      gpui::argb_to_hsla(u32::from_be_bytes([a, r, g, b]))
+   });
+   Some((versions, color))
+}
+
 /// Whether a plugin hides Discord's own buttons in the toolbar over
 /// `message_id`.
 #[cfg(x86_desktop)]
@@ -868,15 +946,19 @@ pub fn bare_toolbar(message_id: u64) -> bool {
 
 /// Whether a plugin draws the pictures of a message among `ids` in gray, and
 /// the most pixels one blurs them by. Those that are no message's count for
-/// nothing.
+/// nothing. `shows` tells whether the picture is one of some attachments.
 #[cfg(x86_desktop)]
-pub fn media_look(ids: impl IntoIterator<Item = u64>) -> (bool, u16) {
+pub fn media_look(
+   ids: impl IntoIterator<Item = u64>,
+   shows: impl Fn(&[u64]) -> bool,
+) -> (bool, u16) {
    let Ok(cache) = CACHE.read() else {
       return (false, 0);
    };
    ids.into_iter()
       .filter_map(|id| cache.get(id))
       .flat_map(CacheEntry::shown)
+      .filter(|item| item.only.is_empty() || shows(&item.only))
       .fold((false, 0), |(gray, blur), item| (gray | item.gray, blur.max(item.blur)))
 }
 
@@ -909,13 +991,16 @@ impl BodyColor {
 /// How plugins recolor `message_id`'s body text, for the body detour (called
 /// inside `MessageRow::render`). The last tint wins over every text color.
 fn cached_body_color(message_id: u64) -> Option<BodyColor> {
-   let cache = CACHE.read().ok()?;
-   let items = cache.get(message_id)?.shown();
-   let color = items.iter().rev().find_map(|item| item.tint)
+   body_color(CACHE.read().ok()?.get(message_id)?.shown())
+}
+
+fn body_color(items: &[RenderedAccessory]) -> Option<BodyColor> {
+   items
+      .iter()
+      .rev()
+      .find_map(|item| item.tint)
       .map(BodyColor::Tint)
-      .or_else(|| items.iter().rev().find_map(|item| item.text_color));
-   drop(cache);
-   color
+      .or_else(|| items.iter().rev().find_map(|item| item.text_color))
 }
 
 /// Converts plugin ARGB (`0xAARRGGBB`, with `0x00RRGGBB` treated as opaque)

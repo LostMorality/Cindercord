@@ -210,6 +210,13 @@ unsafe fn composer_key(
    unsafe { crate::composer::surface::key_down(window, &key) }
 }
 
+/// Whether Shift is held and no other modifier.
+#[cfg(all(x86_desktop, windows))]
+const fn bare_shift(ctrl: bool, alt: u8, shift: u8, extra_modifier: bool) -> bool {
+   shift == 1 && !ctrl && alt == 0 && !extra_modifier
+}
+
+#[allow(clippy::too_many_lines)]
 unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool, bool) {
    let original = *ORIGINAL.wait();
    let layout = KEY_DOWN.wait();
@@ -262,8 +269,17 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
       // SAFETY: the key string owns `len` live bytes until the event is dropped.
       let named = |name: &[u8]| unsafe { is_key(ptr, len, name) };
       let (bare, enter, escape) = (!ctrl && no_others, named(b"enter"), named(b"escape"));
+      #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+      if bare && escape {
+         // Close the lens with the viewer, even while the mouse is down.
+         crate::elements::lens::let_go();
+      }
       copy = ctrl && no_others && named(b"c");
-      if bare
+      // SAFETY: the dispatcher's live window and app.
+      let boxed = bare
+         && (enter || escape)
+         && unsafe { crate::modal::field_keys::press(window, app, enter) };
+      if boxed || bare
          && ((enter && crate::modal::submit_on_enter(app))
             || (escape && crate::modal::escape_over_windows()))
       {
@@ -276,6 +292,15 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
          shift: shift == 1,
          alt: alt == 1,
       };
+      #[cfg(all(x86_desktop, windows))]
+      // SAFETY: the dispatcher's live window and app.
+      if (ctrl && no_others && named(b"v") || bare_shift(ctrl, alt, shift, extra_modifier) && named(b"insert"))
+         && unsafe { crate::composer::surface::paste_link(window, app) }
+      {
+         // SAFETY: this call takes the input the original would drop.
+         unsafe { (DROP_EVENT.wait())(event) };
+         return (false, true);
+      }
       #[cfg(x86_desktop)]
       // SAFETY: the dispatcher's live window and the key-down this call owns.
       if unsafe { composer_key(window, event, (ptr, len), mods, extra_modifier, held != 0) } {
@@ -308,7 +333,7 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
    // A key-down's paste already went through the composer's own filter.
    #[cfg(all(x86_desktop, windows))]
    // SAFETY: the host's live window, which outlives `original` below.
-   let pointer = (!key_down).then(|| unsafe { crate::clipboard_paste::Dispatching::enter(window) });
+   let pointer = (!key_down).then(|| unsafe { crate::clipboard_paste::Dispatching::enter(window, app) });
    // SAFETY: forwards the host's live window, owned event, and app unchanged.
    let mut result = unsafe { original(window, event, app) };
    #[cfg(all(x86_desktop, windows))]

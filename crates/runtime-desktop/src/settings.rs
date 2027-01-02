@@ -324,6 +324,32 @@ static PENDING_PAGE: Mutex<Option<(u8, Instant)>> = Mutex::new(None);
 const PAGE_WAIT: Duration = Duration::from_secs(5);
 /// The Account Standing page, see [`locate::settings_page_named`].
 static ACCOUNT_STANDING: OnceLock<u8> = OnceLock::new();
+/// Every page of Discord's with its English title, see
+/// [`locate::settings_page_titles`].
+static PAGE_TITLES: OnceLock<Vec<(u8, String)>> = OnceLock::new();
+/// Discord's web settings routes, each with the titles its page can have here,
+/// best first. A page this client folds into another is found where Discord's
+/// own settings links lead: keybinds to System, text and chat to Appearance,
+/// connections and authorized apps to Connected Apps, advanced to Developer.
+const DISCORD_ROUTES: [(&str, &[&str]); 15] = [
+   ("my_account", &["My Account", "Account"]),
+   ("profiles", &["Profiles"]),
+   ("data_and_privacy", &["Data & Privacy"]),
+   ("devices", &["Devices", "Logged-in Devices"]),
+   ("connections", &["Connections", "Connected Apps"]),
+   ("appearance", &["Appearance"]),
+   ("accessibility", &["Accessibility"]),
+   ("voice_and_video", &["Voice & Video"]),
+   ("chat", &["Chat", "Appearance"]),
+   ("text_and_images", &["Text & Images", "Appearance"]),
+   ("notifications", &["Notifications"]),
+   ("keybinds", &["Keybinds", "System"]),
+   ("authorized_apps", &["Authorized Apps", "Connected Apps"]),
+   ("family_center", &["Family Center"]),
+   ("advanced", &["Advanced", "Developer"]),
+];
+/// The Mana icon of the Changelog row.
+const CHANGELOG_ICON: &str = "Paper";
 /// The unit action Discord opens User Settings with.
 #[cfg(any(x86_desktop, target_os = "macos"))]
 const OPEN_USER_SETTINGS: &str = "nav::UserSettings";
@@ -371,6 +397,14 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
             let _ = ACCOUNT_STANDING.set(page);
          },
          Err(err) => log::warn!("desktop settings: no Account Standing page: {err}"),
+      }
+      match crate::located::get("locate::settings_page_titles", || {
+         locate::settings_page_titles(ix)
+      }) {
+         Ok(titles) => {
+            let _ = PAGE_TITLES.set(titles);
+         },
+         Err(err) => log::warn!("desktop settings: Discord's pages stay unnamed: {err}"),
       }
       phoenix_runtime::wasm::plugins::set_settings_opener(open_cindercord);
       log::info!(
@@ -624,6 +658,7 @@ fn sidebar_group(
       page_clicked::<3> as *const c_void,
       page_clicked::<4> as *const c_void,
       page_clicked::<5> as *const c_void,
+      page_clicked::<6> as *const c_void,
    ];
    let pages: [*const c_void; crate::settings_pages::MAX_PAGES] = [
       plugin_page_clicked::<0> as *const c_void,
@@ -1179,6 +1214,38 @@ pub fn account_standing_page() -> Option<u8> {
    ACCOUNT_STANDING.get().copied()
 }
 
+/// The page among `titles` that a web settings `route` opens.
+fn page_of_route(titles: &[(u8, String)], route: &str) -> Option<u8> {
+   let (_, names) = DISCORD_ROUTES.iter().find(|(known, _)| *known == route)?;
+   names
+      .iter()
+      .find_map(|name| titles.iter().find(|(_, title)| title == name))
+      .map(|(page, _)| *page)
+}
+
+/// Discord's own page behind a web settings `route` like `voice_and_video`.
+pub fn discord_page(route: &str) -> Option<u8> {
+   if !matches!(MODE.get(), Some(Mode::Entry)) || SETTER.get().is_none() {
+      return None;
+   }
+   page_of_route(PAGE_TITLES.get()?, route)
+}
+
+/// Whether `route` is one of Discord's web settings routes, on this build or
+/// not.
+pub fn is_discord_route(route: &str) -> bool {
+   DISCORD_ROUTES.iter().any(|(known, _)| *known == route)
+}
+
+/// The web settings routes [`discord_page`] finds a page for.
+pub fn discord_routes() -> Vec<&'static str> {
+   DISCORD_ROUTES
+      .iter()
+      .map(|(route, _)| *route)
+      .filter(|route| discord_page(route).is_some())
+      .collect()
+}
+
 /// Opens User Settings on Discord's own `page`: Discord's open action, then
 /// the page setter in the sidebar's next render. Blocks until the main window
 /// has the action, so it runs off the UI thread.
@@ -1407,6 +1474,7 @@ fn page_icons(found: [u16; 5]) -> [u16; Tab::ALL.len()] {
          Tab::Themes => brush,
          Tab::Catalog => globe,
          Tab::Updater => download,
+         Tab::Changelog => crate::context_menu::icon_id(CHANGELOG_ICON).unwrap_or(settings),
       }
    })
 }
@@ -1636,4 +1704,25 @@ unsafe fn render_section(
       }
    }
    false
+}
+
+#[cfg(test)]
+mod tests {
+   use super::{
+      DISCORD_ROUTES,
+      page_of_route,
+   };
+
+   #[test]
+   fn a_route_opens_its_page_or_the_one_that_took_it_in() {
+      let titles = [(1, "Account"), (10, "Voice & Video"), (11, "Appearance"), (14, "System")]
+         .map(|(page, title)| (page, title.to_owned()));
+      assert_eq!(page_of_route(&titles, "voice_and_video"), Some(10));
+      assert_eq!(page_of_route(&titles, "my_account"), Some(1));
+      assert_eq!(page_of_route(&titles, "chat"), Some(11));
+      assert_eq!(page_of_route(&titles, "keybinds"), Some(14));
+      assert_eq!(page_of_route(&titles, "family_center"), None);
+      assert_eq!(page_of_route(&titles, "nowhere"), None);
+      assert_eq!(DISCORD_ROUTES.len(), 15);
+   }
 }

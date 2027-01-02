@@ -11,6 +11,7 @@ wasmtime::component::bindgen!({
       "sunbird:plugin/messages.hook-sticker-picks": trappable,
       "sunbird:plugin/messages.show-local": trappable,
       "sunbird:plugin/messages.show-local-as-self": trappable,
+      "sunbird:plugin/messages.show-local-with": trappable,
       "sunbird:plugin/discord.observe": trappable,
       "sunbird:plugin/discord-write.intercept-requests": trappable,
       "sunbird:plugin/discord-write.intercept-responses": trappable,

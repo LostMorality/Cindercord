@@ -8,21 +8,24 @@ use crate::{
       DM,
       Person,
    },
-   sunbird::plugin::ui::{
-      Align,
-      BoxHover,
-      BoxStyle,
-      Button,
-      ButtonStyle,
-      Component,
-      Input,
-      InputStyle,
-      Justify,
-      Label,
-      Mounted,
-      Node,
-      UiError,
-      open_page,
+   sunbird::plugin::{
+      host::local_offset,
+      ui::{
+         Align,
+         BoxHover,
+         BoxStyle,
+         Button,
+         ButtonStyle,
+         Component,
+         Input,
+         InputStyle,
+         Justify,
+         Label,
+         Mounted,
+         Node,
+         UiError,
+         open_page,
+      },
    },
 };
 
@@ -89,6 +92,31 @@ fn label(text: &str, size: u32, weight: u32, color: &str) -> Result<Node, UiErro
       opacity: 1.0,
       clip: false,
    })
+}
+
+/// Who `person` is and the day they were last updated, as the original words it.
+fn tip(person: &Person) -> String {
+   let day = person.updated.map_or_else(
+      || "null".to_owned(),
+      |at| {
+         let offset = local_offset(at).unwrap_or(0);
+         date(at.saturating_add_signed(i64::from(offset) * 1000) / 86_400_000)
+      },
+   );
+   format!("{}, updated at {day}", person.username)
+}
+
+/// The day `days` after 1970 began, like 12/27/2026.
+fn date(days: u64) -> String {
+   // Years begin in March here, so a leap day is the last one.
+   let from = days + 719_468;
+   let (era, rest) = (from / 146_097, from % 146_097);
+   let year = (rest - rest / 1460 + rest / 36_524 - rest / 146_096) / 365;
+   let rest = rest - (365 * year + year / 4 - year / 100);
+   let month = (5 * rest + 2) / 153;
+   let day = rest - (153 * month + 2) / 5 + 1;
+   let year = era * 400 + year + u64::from(month >= 10);
+   format!("{}/{day}/{year}", (month + 2) % 12 + 1)
 }
 
 fn button(tag: u32, label: &str, style: ButtonStyle) -> Result<Node, UiError> {
@@ -252,7 +280,7 @@ impl View {
          self.add(label(EMPTY, 16, 400, "text-default")?);
       }
       let mut groups = people.0.iter().collect::<Vec<_>>();
-      groups.sort_by(|a, b| b.list.len().cmp(&a.list.len()));
+      groups.sort_by_key(|group| std::cmp::Reverse(group.list.len()));
       let mut left = self.shown;
       let mut cut = false;
       for group in groups {
@@ -335,7 +363,9 @@ impl View {
       if owner && person.owner {
          name.push_str(" (owner)");
       }
-      words.insert(&label(&name, 14, 400, "text-default")?, None);
+      let name = label(&name, 14, 400, "text-default")?;
+      let _ = name.set_tooltip(Some(&tip(person)));
+      words.insert(&name, None);
       let id = id_box(copy, &person.id.to_string(), 14, "text-default")?;
       if self.known.contains(&person.id) {
          let menu = Node::create_context_menu(PLAIN)?;

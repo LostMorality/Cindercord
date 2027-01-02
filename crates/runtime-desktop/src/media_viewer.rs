@@ -116,6 +116,7 @@ const fn text(key: u32, text: String, style: TextStyle) -> PageNode {
          color: None,
       },
       children: Vec::new(),
+      extras: phoenix_runtime::NodeExtras::NONE,
    }
 }
 
@@ -205,6 +206,7 @@ fn spec(page: u64, tree: u64, items: &[MediaItem], index: usize) -> PageModalSpe
                height,
             },
             children: Vec::new(),
+            extras: phoenix_runtime::NodeExtras::NONE,
          }
       },
       MediaKind::Video => text(
@@ -220,6 +222,7 @@ fn spec(page: u64, tree: u64, items: &[MediaItem], index: usize) -> PageModalSpe
          align: Align::Center,
       },
       children: vec![body, text(2, item.url.clone(), TextStyle::Muted)],
+      extras: phoenix_runtime::NodeExtras::NONE,
    };
    let mut footer = Vec::with_capacity(4);
    if items.len() > 1 {

@@ -464,6 +464,10 @@ pub fn value_of(chosen: &Chosen) -> settings::Value {
    }
 }
 
+const fn is_input(data: &NodeData) -> bool {
+   matches!(data.component(), Some(ui::Component::Input(_)))
+}
+
 /// Both page imports become the same controls before a plugin reads its
 /// choices.
 #[derive(Clone)]
@@ -791,6 +795,19 @@ impl gateway::Host for Guest {
 
    fn own_stream(&mut self) -> Option<String> {
       crate::voice::own_stream()
+   }
+
+   fn voice_flags(&mut self, user: u64) -> Option<gateway::VoiceSwitches> {
+      crate::voice::flags(user).map(|flags| {
+         gateway::VoiceSwitches {
+            mute:        flags.mute,
+            deaf:        flags.deaf,
+            self_mute:   flags.self_mute,
+            self_deaf:   flags.self_deaf,
+            self_video:  flags.self_video,
+            self_stream: flags.self_stream,
+         }
+      })
    }
 }
 
@@ -1414,7 +1431,7 @@ impl messages::Host for Guest {
       text: String,
       author: String,
    ) -> wasmtime::Result<Option<Resource<LocalMessage>>> {
-      self.add_local(&place, &text, crate::local::Author::Named(&author))
+      self.add_local(&place, &text, crate::local::Author::Named(&author), &crate::local::Rest::default())
    }
 
    fn show_local_as_self(
@@ -1428,7 +1445,23 @@ impl messages::Host for Guest {
          .and_then(|me| crate::local::shown_user(&me));
       me.map_or_else(
          || Ok(None),
-         |me| self.add_local(&place, &text, crate::local::Author::User(&me)),
+         |me| self.add_local(&place, &text, crate::local::Author::User(&me), &crate::local::Rest::default()),
+      )
+   }
+
+   fn show_local_with(
+      &mut self,
+      place: Place,
+      text: String,
+      rest: String,
+   ) -> wasmtime::Result<Option<Resource<LocalMessage>>> {
+      let me = crate::state()
+         .zip(crate::account::current_user())
+         .and_then(|(state, user)| crate::store::me(&state.files_dir(), user))
+         .and_then(|me| crate::local::shown_user(&me));
+      me.zip(crate::local::Rest::read(&rest)).map_or_else(
+         || Ok(None),
+         |(me, rest)| self.add_local(&place, &text, crate::local::Author::User(&me), &rest),
       )
    }
 }
@@ -1439,6 +1472,7 @@ impl Guest {
       place: &Place,
       text: &str,
       author: crate::local::Author<'_>,
+      rest: &crate::local::Rest,
    ) -> wasmtime::Result<Option<Resource<LocalMessage>>> {
       let Some(channel) = place.channel.map(|id| id.to_string()) else {
          return Ok(None);
@@ -1463,7 +1497,7 @@ impl Guest {
          guild_id: guild.as_deref(),
          embeds:   &embeds,
       };
-      let Some(id) = crate::local::add_for(&channel, text, &options, Some(target)) else {
+      let Some(id) = crate::local::add_for(&channel, text, &options, rest, Some(target)) else {
          return Ok(None);
       };
       Ok(Some(self.table.push(LocalMessage {
@@ -1538,6 +1572,15 @@ fn preview_body(channel: &str, mut text: String) -> Option<String> {
 }
 
 impl messages::HostLocalMessage for Guest {
+   fn id(&mut self, message: Resource<LocalMessage>) -> u64 {
+      self
+         .table
+         .get(&message)
+         .ok()
+         .and_then(|message| message.id.parse().ok())
+         .unwrap_or(0)
+   }
+
    fn drop(&mut self, message: Resource<LocalMessage>) -> wasmtime::Result<()> {
       self.table.delete(message)?;
       Ok(())
@@ -2910,6 +2953,7 @@ const fn panel_look(panel: &ui::FloatingPanel) -> crate::platform::FloatingPanel
       min_width:     panel.min_width,
       max_width:     panel.max_width,
       overlay:       false,
+      dim:           0,
    }
 }
 
@@ -3522,6 +3566,34 @@ impl Guest {
       Ok(())
    }
 
+   /// Changes the [`crate::NodeExtras`] of a node `fits` holds where the
+   /// platform draws `control`.
+   fn set_extra(
+      &self,
+      node: &Resource<Node>,
+      control: PageControl,
+      fits: impl Fn(&NodeData) -> bool,
+      set: impl FnOnce(&mut crate::NodeExtras),
+   ) -> Result<(), ui::UiError> {
+      crate::platform()
+         .ok_or(ui::UiError::NotOnThisPlatform)?
+         .page_control(control)
+         .map_err(refusal)?;
+      let tree = self.tree(node)?;
+      let mut data = lock(&tree);
+      if !fits(&data) {
+         return Err(ui::UiError::WrongKind);
+      }
+      let before = data.extras.clone();
+      set(&mut data.extras);
+      let changed = data.extras != before;
+      drop(data);
+      if changed {
+         pages::redraw(&tree);
+      }
+      Ok(())
+   }
+
    /// Swaps what `node` draws for `made`, of the same kind of control. The
    /// plugin's pick or state replaces the user's.
    fn update_made(&self, node: &Resource<Node>, made: Made) -> Result<(), ui::UiError> {
@@ -3610,6 +3682,15 @@ fn check_look(panel: &ui::FloatingPanel) -> Result<(), ui::UiError> {
          .zip(panel.max_width)
          .is_none_or(|(min, max)| min <= max);
    if corner && width && height && bounds { Ok(()) } else { Err(ui::UiError::Invalid) }
+}
+
+/// Pixels a drawing can take, on either side of an edge.
+fn pixels(length: i32) -> f32 {
+   f32::from(i16::try_from(length.clamp(-10_000, 10_000)).unwrap_or_default())
+}
+
+fn length(length: u32) -> f32 {
+   f32::from(u16::try_from(length.min(10_000)).unwrap_or_default())
 }
 
 /// Refuses a range that could never be drawn or dragged: ends a float cannot
@@ -3808,6 +3889,31 @@ impl ui::HostNode for Guest {
       )
    }
 
+   fn set_label_lines(
+      &mut self,
+      node: Resource<Node>,
+      lines: u32,
+      line_height: f32,
+      width: u32,
+   ) -> Result<(), ui::UiError> {
+      // Far more than a label's size is, and still a length a drawing can take.
+      const TALLEST: f32 = 100.0;
+      if !(line_height > 0.0 && line_height <= TALLEST) {
+         return Err(ui::UiError::Invalid);
+      }
+      self.set_look(
+         &node,
+         |data| matches!(data.made, Made::Label(_) | Made::ChatLabel(_)),
+         |data| {
+            data.lines = (lines > 0).then_some(crate::LabelLines {
+               most: lines,
+               height: line_height,
+               width,
+            });
+         },
+      )
+   }
+
    fn set_markup_look(
       &mut self,
       node: Resource<Node>,
@@ -3966,6 +4072,15 @@ impl ui::HostNode for Guest {
          color,
          note,
       })
+   }
+
+   fn create_version_text(
+      &mut self,
+      tag: u32,
+      runs: String,
+   ) -> Result<Resource<Node>, ui::UiError> {
+      let runs = serde_json::from_str(&runs).map_err(|_| ui::UiError::Invalid)?;
+      self.create_control(tag, PageControl::Markup, Made::VersionText(runs))
    }
 
    fn create_hover_row(&mut self, tag: u32) -> Result<Resource<Node>, ui::UiError> {
@@ -4136,6 +4251,201 @@ impl ui::HostNode for Guest {
       Ok(())
    }
 
+   fn set_tooltip(&mut self, node: Resource<Node>, text: Option<String>) -> Result<(), ui::UiError> {
+      self.set_extra(&node, PageControl::Tooltip, |_| true, |extras| {
+         extras.tooltip = text.filter(|text| !text.is_empty());
+      })
+   }
+
+   fn set_hover_underline(&mut self, node: Resource<Node>, on: bool) -> Result<(), ui::UiError> {
+      self.set_extra(
+         &node,
+         PageControl::HoverUnderline,
+         |data| matches!(data.made, Made::Label(_) | Made::ChatLabel(_)),
+         |extras| extras.hover_underline = on,
+      )
+   }
+
+   fn set_icon_color(
+      &mut self,
+      node: Resource<Node>,
+      color: Option<String>,
+   ) -> Result<(), ui::UiError> {
+      self.set_extra(
+         &node,
+         PageControl::Label,
+         |data| matches!(data.component(), Some(ui::Component::Icon(_))),
+         |extras| extras.icon_color = color,
+      )
+   }
+
+   fn set_box_shadow(
+      &mut self,
+      node: Resource<Node>,
+      shadows: Vec<ui::BoxShadow>,
+   ) -> Result<(), ui::UiError> {
+      /// As many as a theme's rule takes.
+      const MOST: usize = 4;
+      if shadows.len() > MOST {
+         return Err(ui::UiError::Invalid);
+      }
+      let px = |length: i32| f32::from(i16::try_from(length.clamp(-1000, 1000)).unwrap_or_default());
+      self.set_extra(
+         &node,
+         PageControl::Box,
+         |data| matches!(data.made, Made::Box(_)),
+         |extras| {
+            extras.shadows = shadows
+               .into_iter()
+               .map(|shadow| {
+                  crate::BoxShadow {
+                     x:      px(shadow.x),
+                     y:      px(shadow.y),
+                     blur:   px(shadow.blur).max(0.0),
+                     spread: px(shadow.spread),
+                     color:  shadow.color,
+                     inset:  shadow.inset,
+                  }
+               })
+               .collect();
+         },
+      )
+   }
+
+   fn set_input_keys(
+      &mut self,
+      node: Resource<Node>,
+      enter: bool,
+      escape: bool,
+   ) -> Result<(), ui::UiError> {
+      self.set_extra(&node, PageControl::InputKeys, is_input, |extras| {
+         extras.submits = enter;
+         extras.escapes = escape;
+      })
+   }
+
+   fn set_link_paste(&mut self, node: Resource<Node>, on: bool) -> Result<(), ui::UiError> {
+      self.set_extra(&node, PageControl::LinkPaste, is_input, |extras| {
+         extras.masks_links = on;
+      })
+   }
+
+   fn set_layer(
+      &mut self,
+      node: Resource<Node>,
+      layer: Option<ui::Layer>,
+   ) -> Result<(), ui::UiError> {
+      let control = if layer.is_some_and(|layer| layer.floats) {
+         PageControl::Floating
+      } else {
+         PageControl::Layer
+      };
+      self.set_extra(&node, control, |_| true, |extras| {
+         extras.layer = layer.map(|layer| {
+            crate::Layer {
+               inset:  [layer.top, layer.right, layer.bottom, layer.left]
+                  .map(|edge| edge.map(pixels)),
+               floats: layer.floats,
+            }
+         });
+      })
+   }
+
+   fn set_hover_shown(&mut self, node: Resource<Node>, on: bool) -> Result<(), ui::UiError> {
+      self.set_extra(&node, PageControl::HoverShown, |_| true, |extras| {
+         extras.hover_shown = on;
+      })
+   }
+
+   fn set_motion(
+      &mut self,
+      node: Resource<Node>,
+      motion: Option<ui::Motion>,
+   ) -> Result<(), ui::UiError> {
+      let motion = motion.map(|motion| {
+         crate::Motion {
+            kind:     match motion.kind {
+               ui::MotionKind::Scale => crate::MotionKind::Scale,
+               ui::MotionKind::Rotate => crate::MotionKind::Rotate,
+               ui::MotionKind::ShiftX => crate::MotionKind::ShiftX,
+               ui::MotionKind::ShiftY => crate::MotionKind::ShiftY,
+            },
+            frames:   motion.frames,
+            ms:       motion.ms,
+            delay_ms: motion.delay_ms,
+            around:   motion.around,
+         }
+      });
+      if motion.as_ref().is_some_and(|motion| !motion.is_valid()) {
+         return Err(ui::UiError::Invalid);
+      }
+      let kind = motion.as_ref().map(|motion| motion.kind);
+      self.set_extra(
+         &node,
+         PageControl::Motion,
+         |data| {
+            let image = matches!(data.component(), Some(ui::Component::Image(_)));
+            let label = matches!(data.made, Made::Label(_) | Made::ChatLabel(_));
+            match kind {
+               Some(crate::MotionKind::Rotate) => image || label,
+               Some(crate::MotionKind::Scale) => {
+                  image || label || matches!(data.made, Made::Avatar { .. })
+               },
+               _ => true,
+            }
+         },
+         |extras| extras.motion = motion,
+      )
+   }
+
+   fn set_slider_bar(
+      &mut self,
+      node: Resource<Node>,
+      bar: Option<ui::SliderBar>,
+   ) -> Result<(), ui::UiError> {
+      self.set_extra(
+         &node,
+         PageControl::SliderBar,
+         |data| matches!(data.made, Made::Slider(_)),
+         |extras| {
+            extras.bar = bar.map(|bar| {
+               crate::SliderBar {
+                  height:      length(bar.height),
+                  fill:        bar.fill,
+                  hover_fill:  bar.hover_fill,
+                  track:       bar.track,
+                  thumb:       length(bar.thumb),
+                  thumb_color: bar.thumb_color,
+               }
+            });
+         },
+      )
+   }
+
+   fn set_image_radius(&mut self, node: Resource<Node>, radius: u32) -> Result<(), ui::UiError> {
+      self.set_extra(
+         &node,
+         PageControl::Avatar,
+         |data| matches!(data.component(), Some(ui::Component::Image(_))),
+         |extras| extras.image_radius = Some(length(radius)),
+      )
+   }
+
+   fn set_scroll_end(
+      &mut self,
+      node: Resource<Node>,
+      margin: Option<u32>,
+   ) -> Result<(), ui::UiError> {
+      self.set_extra(
+         &node,
+         PageControl::ScrollEnd,
+         |data| {
+            matches!(data.component(), Some(ui::Component::Scroll(scroll)) if scroll.max_height.is_some())
+         },
+         |extras| extras.scroll_end = margin.map(length),
+      )
+   }
+
    fn drop(&mut self, node: Resource<Node>) -> wasmtime::Result<()> {
       self.table.delete(node)?;
       Ok(())
@@ -4217,6 +4527,14 @@ impl ui::Host for Guest {
    ) -> Result<Resource<Mounted>, ui::UiError> {
       if let Some(how) = settings_place(&slot) {
          return self.show_page(String::new(), &root, how);
+      }
+      if slot == "user-panel" {
+         let tree = self.tree(&root)?;
+         let high = matches!(&lock(&tree).made, Made::Box(style) if style.height.is_some());
+         if !high {
+            return Err(ui::UiError::WrongKind);
+         }
+         return self.show_page(String::new(), &root, pages::How::UserPanel);
       }
       let slot = match slot.as_str() {
          "composer-actions" => MountSlot::ComposerActions,
@@ -4449,6 +4767,17 @@ impl ui::Host for Guest {
    }
 
    fn open_overlay(&mut self, root: Resource<Node>) -> Result<Resource<Mounted>, ui::UiError> {
+      self.open_dimmed_overlay(root, 70)
+   }
+
+   fn open_dimmed_overlay(
+      &mut self,
+      root: Resource<Node>,
+      dim: u8,
+   ) -> Result<Resource<Mounted>, ui::UiError> {
+      if dim > 100 {
+         return Err(ui::UiError::Invalid);
+      }
       let look = crate::platform::FloatingPanelLook {
          width:         crate::platform::PanelWidth::Fit,
          min_width:     None,
@@ -4461,8 +4790,68 @@ impl ui::Host for Guest {
          close_outside: false,
          max_height:    crate::platform::PanelHeight::Fit,
          overlay:       true,
+         dim,
       };
       self.show_page(String::new(), &root, crate::wasm::pages::How::Floating(look, None))
+   }
+
+   fn mount_in_box(
+      &mut self,
+      place: String,
+      root: Resource<Node>,
+   ) -> Result<Resource<Mounted>, ui::UiError> {
+      let place = crate::BoxPlace::parse(&place).ok_or(ui::UiError::Invalid)?;
+      self.show_page(String::new(), &root, crate::wasm::pages::How::InBox(place))
+   }
+
+   fn set_hover_color(
+      &mut self,
+      node: Resource<Node>,
+      color: Option<String>,
+   ) -> Result<(), ui::UiError> {
+      let fits = |data: &NodeData| {
+         matches!(data.made, Made::Box(_) | Made::Label(_) | Made::ChatLabel(_))
+            || matches!(data.component(), Some(ui::Component::Icon(_)))
+      };
+      self.set_extra(&node, PageControl::HoverUnderline, fits, |extras| {
+         extras.hover_color = color;
+      })
+   }
+
+   fn set_underline(
+      &mut self,
+      node: Resource<Node>,
+      color: Option<String>,
+   ) -> Result<(), ui::UiError> {
+      let fits =
+         |data: &NodeData| matches!(data.made, Made::Box(_) | Made::Label(_) | Made::ChatLabel(_));
+      self.set_extra(&node, PageControl::Box, fits, |extras| extras.underline = color)
+   }
+
+   fn set_reveal(
+      &mut self,
+      node: Resource<Node>,
+      reveal: Option<ui::Reveal>,
+   ) -> Result<(), ui::UiError> {
+      /// Ten seconds, and higher than any window.
+      const MOST: u32 = 10_000;
+      if reveal.is_some_and(|reveal| reveal.ms > MOST || reveal.height > MOST) {
+         return Err(ui::UiError::Invalid);
+      }
+      self.set_extra(
+         &node,
+         PageControl::Box,
+         |data| matches!(data.made, Made::Box(_)),
+         |extras| {
+            extras.reveal = reveal.map(|reveal| {
+               crate::Reveal {
+                  open:   reveal.open,
+                  height: reveal.height,
+                  ms:     reveal.ms,
+               }
+            });
+         },
+      )
    }
 
    fn open_button_menu(

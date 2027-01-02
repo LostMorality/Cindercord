@@ -464,6 +464,11 @@ impl Tree<'_> {
       if click {
          gpui::style_div(&mut wrap, |s| s.float(s.at.flex_shrink, 0.0));
          gpui::pointing(&mut wrap);
+      } else if crate::user_panel::inside()
+         && matches!(&content.kind, PageKind::Box(style) if !style.fill)
+      {
+         // A name beside others there is only as wide as its words.
+         gpui::style_div(&mut wrap, |s| s.length(s.at.min_size[0], gpui_px(0.0)));
       } else {
          gpui::style_div(&mut wrap, |s| s.length(s.at.size[0], W_FULL));
       }
@@ -473,6 +478,18 @@ impl Tree<'_> {
       }
       let (page, key) = (self.page, node.key);
       let outside = super::draws_outside_modal();
+      if crate::user_panel::inside() {
+         // The account area is too small for a menu drawn in it.
+         let (page, menu) = (page & !super::OUTSIDE_MODAL, node.clone());
+         let action = register_modal_action(ModalAction::PageButton(Arc::new(move || {
+            if let Some(at) = PRESS.take() {
+               crate::plugin_menu::open_at(page, &menu, at);
+            }
+         })));
+         let vtbl = if click { &MENU_CLICK_VTBL } else { &MENU_OPEN_VTBL };
+         listen_mouse_down(&mut wrap, (action + 1) as *mut u8, vtbl);
+         return Some(wrap);
+      }
       let action = register_modal_action(ModalAction::PageButton(Arc::new(move || {
          if let Some(at) = PRESS.take() {
             set_menu(Some(OpenMenu {

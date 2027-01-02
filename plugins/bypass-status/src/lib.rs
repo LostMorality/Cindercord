@@ -48,6 +48,7 @@ use sunbird_sdk::{
    MenusKind,
    NoticesKind,
    NoticesOp,
+   SettingsPagesOp,
    Surface,
    json_text,
 };
@@ -57,22 +58,23 @@ const SUPPRESS_NOTIFICATIONS: u64 = 1 << 12;
 /// Notifications whose click still opens their message.
 const KEPT: usize = 64;
 
-/// A dot with a hole, as large in its box as the original's, `$paint` being what
-/// colors it.
+/// A dot around a smaller one, `$paint` and `$centre` being what colors them.
+/// The host gives each shape its own color by their classes.
 macro_rules! dot {
-   ($paint:literal) => {
+   ($paint:literal, $centre:literal) => {
       concat!(
-         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 18 18\"><path ",
+         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 18 18\"><circle ",
          $paint,
-         "fill-rule=\"evenodd\" d=\"M9 1a8 8 0 1 0 0 16A8 8 0 0 0 9 1Zm0 4.25a3.75 3.75 0 1 1 0 \
-          7.5 3.75 3.75 0 0 1 0-7.5Z\"/></svg>"
+         "cx=\"9\" cy=\"9\" r=\"8\"/><circle class=\"centre\" fill=\"",
+         $centre,
+         "\" cx=\"9\" cy=\"9\" r=\"3.75\"/></svg>"
       )
    };
 }
 
-const ENABLED: &str = dot!("");
+const ENABLED: &str = dot!("", "#000000");
 /// In Discord's `status-danger`.
-const DISABLED: &str = dot!("fill=\"#f23f43\" ");
+const DISABLED: &str = dot!("class=\"status-danger\" fill=\"#f23f43\" ", "#ffffff");
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Choice)]
 enum Status {
@@ -575,6 +577,8 @@ fn listen_all() -> Vec<Listener> {
    listeners
 }
 
+const FIELDS: &str = r#"{"fields":{"guilds":{"placeholder":"Separate with commas"},"channels":{"placeholder":"Separate with commas"},"users":{"placeholder":"Separate with commas"}}}"#;
+
 struct BypassStatus;
 
 #[sunbird_sdk::plugin(
@@ -589,6 +593,11 @@ struct BypassStatus;
 )]
 impl Plugin for BypassStatus {
    async fn init() -> Result<(), String> {
+      let _ = call(
+         Surface::SettingsPages.name(),
+         SettingsPagesOp::StyleFields.name(),
+         FIELDS,
+      );
       let all = Filter {
          channel: None,
          guild:   None,

@@ -198,10 +198,19 @@ pub fn fire_event(listener: &SurfaceListener, payload: &str) {
 /// caller's thread, which may be Discord's UI thread. Who listens is settled
 /// now, so a plugin that starts anew meanwhile isn't told of what came before.
 pub fn tell(area: Surface, kind: &str, plugin: &str, payload: String) {
-   let listeners = of_plugin(area, kind, plugin);
-   if listeners.is_empty() {
+   tell_all(of_plugin(area, kind, plugin), payload);
+}
+
+/// [`tell`] for `listener` alone.
+pub fn tell_one(listener: SurfaceListener, payload: String) {
+   tell_all(vec![listener], payload);
+}
+
+fn tell_all(listeners: Vec<SurfaceListener>, payload: String) {
+   let Some(first) = listeners.first() else {
       return;
-   }
+   };
+   let (plugin, kind) = (first.plugin.clone(), first.kind.clone());
    let Some(events) = teller() else {
       return;
    };

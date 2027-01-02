@@ -1,7 +1,15 @@
 //! The editor on the settings page: a preview, the three emoji with a picker
 //! under them, the animation, the word, and the buttons that save them.
 
-use std::cell::RefCell;
+use std::{
+   cell::RefCell,
+   mem,
+};
+
+use sunbird_sdk::{
+   Surface,
+   WindowOp,
+};
 
 use crate::{
    ANIMATIONS,
@@ -20,6 +28,7 @@ use crate::{
          Level,
          write,
       },
+      surfaces::call,
       ui::{
          Align,
          BoxHover,
@@ -32,6 +41,8 @@ use crate::{
          InputStyle,
          Justify,
          Label,
+         Motion,
+         MotionKind,
          Mounted,
          Node,
          Scroll,
@@ -49,6 +60,7 @@ const ANNOUNCED: std::ops::RangeInclusive<usize> = 1..=7;
 const NO_NITRO: &str = "Discord only saves this with full Nitro (not Nitro Basic). You can still \
                         try out styles here.";
 const ABOUT: &str = "This is how others see you. You never see your own while typing.";
+const STILL: &str = " Reduced Motion is on, so the preview stays still.";
 const UNANNOUNCED: &str = "Discord hasn't announced the last 5 words yet, so some phones may not \
                            show them.";
 const SAVED: &str = "Saved to your account. People on Discord's phone app, and desktop users with \
@@ -167,6 +179,8 @@ struct State {
    query:  String,
    /// What the picker shows.
    found:  Vec<Emoji>,
+   /// Whether Reduced Motion is on.
+   still:  bool,
 }
 
 thread_local! {
@@ -197,10 +211,53 @@ fn button(tag: u32, label: &str, style: ButtonStyle, disabled: bool) -> Result<N
    )
 }
 
-fn picture(emoji: &Emoji, size: u32) -> Result<Node, UiError> {
+/// How the emoji at `at` of the preview moves in Discord's `animation`.
+fn motion(animation: usize, at: u32) -> Option<Motion> {
+   let (kind, frames, around): (_, &[(f32, f32)], _) = match *ANIMATIONS.get(animation)? {
+      "Pulse" => {
+         (
+            MotionKind::Scale,
+            &[(0.0, 1.0), (0.3, 1.25), (0.6, 1.0), (1.0, 1.0)],
+            (0.5, 0.5),
+         )
+      },
+      "Ring" => {
+         (
+            MotionKind::Rotate,
+            &[
+               (0.0, 0.0),
+               (0.1, 16.0),
+               (0.2, -14.0),
+               (0.3, 10.0),
+               (0.4, -6.0),
+               (0.5, 0.0),
+               (1.0, 0.0),
+            ],
+            (0.5, 0.15),
+         )
+      },
+      "Wave" => {
+         (
+            MotionKind::ShiftY,
+            &[(0.0, 0.0), (0.3, -3.0), (0.6, 0.0), (1.0, 0.0)],
+            (0.5, 0.5),
+         )
+      },
+      _ => return None,
+   };
+   Some(Motion {
+      kind,
+      frames: frames.to_vec(),
+      ms: 1200,
+      delay_ms: at * 150,
+      around,
+   })
+}
+
+fn picture(emoji: &Emoji, size: u32, still: bool) -> Result<Node, UiError> {
    match emoji {
       Emoji::Custom(id, animated) => {
-         let kind = if *animated && emojis::animate() { "gif" } else { "webp" };
+         let kind = if *animated && !still && emojis::animate() { "gif" } else { "webp" };
          Node::create(
             PLAIN,
             &Component::Image(Image {
@@ -273,7 +330,13 @@ impl State {
             .draft
             .emojis
             .iter()
-            .map(|emoji| picture(emoji, 20))
+            .zip(0..)
+            .map(|(emoji, at)| {
+               let shown = picture(emoji, 20, self.still)?;
+               // A host that can't move it shows it still.
+               let _ = shown.set_motion(motion(self.draft.animation, at).as_ref());
+               Ok(shown)
+            })
             .collect::<Result<Vec<_>, _>>()?;
          in_row(&BoxStyle { gap: 1, ..ROW }, emojis)?
       } else {
@@ -321,7 +384,12 @@ impl State {
          },
          vec![shown, text],
       )?);
-      nodes.push(label(ABOUT, 12, 400, "text-muted")?);
+      let about = if self.still {
+         format!("{ABOUT}{STILL}")
+      } else {
+         ABOUT.to_owned()
+      };
+      nodes.push(label(&about, 12, 400, "text-muted")?);
       nodes.push(label("Emoji", 14, 600, "text-default")?);
       let slots = (SLOTS..)
          .zip(0..3)
@@ -348,7 +416,7 @@ impl State {
          ..ROW
       })?;
       let inside = match self.draft.emojis.get(at) {
-         Some(emoji) => picture(emoji, 24)?,
+         Some(emoji) => picture(emoji, 24, self.still)?,
          None => label("+", 14, 500, color)?,
       };
       node.insert(&inside, None);
@@ -379,7 +447,8 @@ impl State {
                   pressable: !locked,
                   ..ROW
                })?;
-               cell.insert(&picture(emoji, 28)?, None);
+               cell.insert(&picture(emoji, 28, self.still)?, None);
+               let _ = cell.set_tooltip(Some(&emojis::label(emoji)));
                Ok(cell)
             })
             .collect::<Result<Vec<_>, _>>()?
@@ -582,6 +651,16 @@ pub fn draw_all() {
    draw_emojis();
 }
 
+/// Asks whether Reduced Motion is on, and draws anew when that changed.
+pub fn look_at_motion() {
+   let still = call(Surface::Window.name(), WindowOp::ReducedMotion.name(), "{}")
+      .is_ok_and(|answer| answer == "true");
+   let changed = STATE.with_borrow_mut(|state| mem::replace(&mut state.still, still) != still);
+   if changed {
+      draw_all();
+   }
+}
+
 /// Fills the picker anew.
 pub fn draw_emojis() {
    told(STATE.with_borrow_mut(|state| {
@@ -636,6 +715,7 @@ fn put(show: impl FnOnce(&Node) -> Result<Mounted, UiError>) -> Result<(), UiErr
          rest,
       });
    });
+   look_at_motion();
    draw();
    draw_emojis();
    Ok(())

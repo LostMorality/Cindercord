@@ -70,14 +70,24 @@ fn supported() -> Vec<&'static str> {
       ("mention-name", hooked(&MENTION_NAME)),
       ("hide-tag", hooked(&HEADER_TAG)),
       ("cards", crate::profile::hooked()),
+      ("versions", crate::bodies::draws_versions()),
+      ("header-pill", crate::headers::draws_pills()),
+      ("header-menu", header_menus()),
+      ("row-opacity", crate::gpui::supports_accessories()),
       ("images", crate::channels::hooked() && crate::gpui::draws_images()),
       ("pins", crate::pins::ready()),
+      ("boxes", crate::box_trees::ready()),
+      #[cfg(all(windows, x86_desktop))]
+      ("file-cards", crate::file_cards::ready()),
+      #[cfg(all(windows, x86_desktop))]
+      ("forward-dialog", crate::forward_dialog::ready()),
       ("pin-menu", crate::pins::ready() && crate::popout::ready()),
       ("menu-sliders", crate::menu_sliders::ready()),
       #[cfg(x86_desktop)]
       ("viewer-menu", crate::context_menu::places::viewer()),
       ("gif-multi-select", crate::gif_picker::takes_several()),
       ("media-blur", crate::elements::blurs()),
+      ("text-blur", crate::elements::blurs()),
    ] {
       if on {
          parts.push(part);
@@ -94,15 +104,70 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
    }
 }
 
+/// The kind of listener that hears right presses on what its plugin draws
+/// after a message's author.
+const HEADER_MENU: &str = "header-menu";
+
+fn header_menus() -> bool {
+   crate::pins::ready() && crate::popout::ready() && crate::headers::marks()
+}
+
+/// Tells the plugin of `decorator` that what it drew in the header of
+/// `message`, maybe after the name of `user`, was pressed with the right button at `at`. False when it does not
+/// listen.
+pub fn header_pressed(
+   decorator: u64,
+   message: u64,
+   user: Option<u64>,
+   at: (f32, f32),
+) -> bool {
+   let Some(plugin) = phoenix_runtime::wasm_decorator_plugin(decorator) else {
+      return false;
+   };
+   let Some(listener) = crate::surfaces::of(phoenix_runtime::Surface::Decorations, HEADER_MENU)
+      .into_iter()
+      .find(|listener| listener.plugin == plugin)
+   else {
+      return false;
+   };
+   let mut payload = serde_json::json!({ "message": message.to_string() });
+   if let Some(user) = user {
+      payload["user"] = user.to_string().into();
+   }
+   crate::pins::asks(&listener, payload, at);
+   true
+}
+
 pub fn listened(listener: &SurfaceListener) -> Result<(), SurfaceError> {
+   if listener.kind == HEADER_MENU {
+      if !header_menus() {
+         return Err(unhooked(listener.area, HEADER_MENU));
+      }
+      crate::double_click::set_header_menus(true);
+      return Ok(());
+   }
    if listener.kind == crate::pins::KIND {
       return crate::pins::listened(listener);
+   }
+   if listener.kind == crate::box_trees::KIND {
+      return crate::box_trees::listened(listener);
+   }
+   #[cfg(all(windows, x86_desktop))]
+   if listener.kind == crate::forward_dialog::KIND && crate::forward_dialog::ready() {
+      return Ok(());
    }
    Err(unhooked(listener.area, &listener.kind))
 }
 
 pub fn unlistened(listener: &SurfaceListener) {
+   if listener.kind == HEADER_MENU {
+      let left = crate::surfaces::of(phoenix_runtime::Surface::Decorations, HEADER_MENU)
+         .iter()
+         .any(|other| other.id != listener.id);
+      crate::double_click::set_header_menus(left);
+   }
    crate::pins::unlistened(listener);
+   crate::box_trees::unlistened(listener);
 }
 
 type Known = HashMap<String, (Instant, Option<u32>)>;

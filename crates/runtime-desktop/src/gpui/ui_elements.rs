@@ -239,6 +239,7 @@ fn label(key: u32, text: &str, size: u32, weight: u32, color: Option<&str>) -> P
          opacity: 1.0,
          clip: false,
          font: None,
+         lines: None,
       }),
    )
 }

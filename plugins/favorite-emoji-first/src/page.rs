@@ -192,6 +192,7 @@ fn row(one: &Alias, editing: Option<&mut Editing>) -> Result<Node, UiError> {
          }),
       )?;
       let _ = input.focus_input();
+      let _ = input.set_input_keys(true, true);
       left.push(boxed(
          &BoxStyle {
             width: Some(180),
@@ -320,7 +321,8 @@ pub fn event(tag: u32, event: Event) -> Option<String> {
       (0, Event::Press) => {
          PAGE.with_borrow_mut(|page| {
             if let Some(page) = page {
-               // Escape can't be heard, so the pencil also takes the box away again.
+               // Not every client hears Escape, so the pencil also takes the box away
+               // again.
                let open = page
                   .editing
                   .take()
@@ -339,6 +341,14 @@ pub fn event(tag: u32, event: Event) -> Option<String> {
       (1, Event::Press) => return Some(alias),
       (2, Event::Input(typed)) if is_editing(&alias) => typing(typed, ""),
       (2, Event::Submit(typed)) if is_editing(&alias) => save(&alias, typed),
+      (2, Event::Dismissed) if is_editing(&alias) => {
+         PAGE.with_borrow_mut(|page| {
+            if let Some(page) = page {
+               page.editing = None;
+            }
+         });
+         draw();
+      },
       _ => {},
    }
    None

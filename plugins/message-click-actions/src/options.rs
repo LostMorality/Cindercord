@@ -1,8 +1,17 @@
 //! What the settings make of a click.
 
 use sunbird::plugin::{
-   settings::define,
+   settings::{
+      Field,
+      FieldKind,
+      define_page,
+   },
+   surfaces::call,
    ui::keys_held,
+};
+use sunbird_sdk::{
+   SettingsPagesOp,
+   Surface,
 };
 
 use crate::{
@@ -12,8 +21,12 @@ use crate::{
    sunbird,
 };
 
-const EXTRA: &str = "additionalReactEmojis";
-const MAX_EXTRA: usize = 8;
+pub const REACT: &str = "reactEmoji";
+pub const EXTRA: &str = "additionalReactEmojis";
+pub const MAX_EXTRA: usize = 8;
+/// The notices the emojis' boxes are drawn in place of.
+pub const REACT_BOX: &str = "reactEmojiBox";
+pub const MORE_BOX: &str = "additionalReactEmojisBox";
 
 /// The keys down at a click.
 #[derive(Clone, Copy, Default)]
@@ -116,9 +129,43 @@ pub struct Bound {
 impl Options {
    /// Puts the page up. The field for more emojis shows while they are added.
    pub fn show(&self) {
-      let mut specs = Self::specs().to_vec();
-      specs.retain(|spec| self.add_additional_reacts || spec.key != EXTRA);
-      define(&specs);
+      let mut page = Vec::new();
+      for spec in Self::specs() {
+         if spec.key == EXTRA && !self.add_additional_reacts {
+            continue;
+         }
+         let place = match spec.key.as_str() {
+            REACT => Some(REACT_BOX),
+            EXTRA => Some(MORE_BOX),
+            _ => None,
+         };
+         page.push(Field {
+            key:         spec.key,
+            title:       spec.title,
+            description: spec.description,
+            kind:        FieldKind::Basic(spec.kind),
+         });
+         page.extend(place.map(|place| {
+            Field {
+               key:         place.to_owned(),
+               title:       String::new(),
+               description: None,
+               kind:        FieldKind::Notice(false),
+            }
+         }));
+      }
+      define_page(&page);
+      // The first emoji is only picked, so its text box stays out of sight
+      // where there is a box to press.
+      let picks = crate::picker::show_boxes(self);
+      let looks = format!(
+         r#"{{"fields":{{"{REACT}":{{"hidden":{picks}}},"{EXTRA}":{{"placeholder":"comma/newline separated, max {MAX_EXTRA}"}}}}}}"#
+      );
+      let _ = call(
+         Surface::SettingsPages.name(),
+         SettingsPagesOp::StyleFields.name(),
+         &looks,
+      );
    }
 
    pub const fn needs_delete_key(&self) -> bool {
@@ -196,7 +243,7 @@ impl Options {
 
 /// An emoji as Discord's reactions name it: `name:id` for a custom one, written
 /// that way, as `:name:id` or as `<a:name:id>`.
-fn normalize(emoji: &str) -> Option<String> {
+pub fn normalize(emoji: &str) -> Option<String> {
    let emoji = emoji.trim();
    if emoji.is_empty() {
       return None;

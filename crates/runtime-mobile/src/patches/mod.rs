@@ -193,7 +193,7 @@ pub enum Outcome {
    /// A wasm profile tab's page, drawn from its tree as phone page `page`.
    Tree {
       page: u32,
-      root: PageNode,
+      root: Box<PageNode>,
    },
    /// The plugin was busy, so it is asked again instead of remembered.
    Busy,

@@ -10,6 +10,7 @@ use crate::{
    located::LazyIndex,
    advanced_permissions,
    always_expand_profiles,
+   connection_links,
    avatar_zoom,
    bypass_pin_prompt,
    cancel_friend_request,
@@ -34,6 +35,9 @@ use crate::{
    normalize_message_links,
    plain_status_icons,
    plain_typing_dots,
+   members::plain_names,
+   own_activity_buttons,
+   user_panel_roll,
    remove_activity_section,
    remove_channel_suggestions,
    reply_commands,
@@ -86,6 +90,10 @@ pub enum Patch {
    MaxAccounts(u32),
    AlwaysExpandProfiles,
    GifFavorites,
+   ConnectionLinks,
+   OwnActivityButtons,
+   AlwaysShowUsername,
+   PlainMemberNames,
 }
 
 impl Patch {
@@ -128,6 +136,10 @@ impl Patch {
          Self::MaxAccounts(_) => "saved accounts",
          Self::AlwaysExpandProfiles => "profile popouts",
          Self::GifFavorites => "GIF picker favorites",
+         Self::ConnectionLinks => "connection links",
+         Self::OwnActivityButtons => "own activity buttons",
+         Self::AlwaysShowUsername => "account panel roll",
+         Self::PlainMemberNames => "member name styles",
       }
    }
 
@@ -170,6 +182,10 @@ impl Patch {
          Self::MaxAccounts(count) => max_accounts::acquire(count),
          Self::AlwaysExpandProfiles => always_expand_profiles::acquire(),
          Self::GifFavorites => gif_favorites::acquire(),
+         Self::ConnectionLinks => connection_links::acquire(),
+         Self::OwnActivityButtons => own_activity_buttons::acquire(),
+         Self::AlwaysShowUsername => user_panel_roll::acquire(),
+         Self::PlainMemberNames => plain_names::acquire(),
       }
    }
 
@@ -212,6 +228,10 @@ impl Patch {
          Self::MaxAccounts(count) => max_accounts::release(count),
          Self::AlwaysExpandProfiles => always_expand_profiles::release(),
          Self::GifFavorites => gif_favorites::release(),
+         Self::ConnectionLinks => connection_links::release(),
+         Self::OwnActivityButtons => own_activity_buttons::release(),
+         Self::AlwaysShowUsername => user_panel_roll::release(),
+         Self::PlainMemberNames => plain_names::release(),
       }
    }
 }
@@ -237,6 +257,8 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
    feature("no_quests_on_startup", || no_quests_on_startup::install(ix));
    feature("plain_typing_dots", || plain_typing_dots::install(ix));
    feature("plain_status_icons", || plain_status_icons::install(image, ix));
+   feature("own_activity_buttons", || own_activity_buttons::install(ix));
+   feature("user_panel_roll", || user_panel_roll::install(ix));
    feature("remove_activity_section", || remove_activity_section::install(ix));
    feature("remove_channel_suggestions", || remove_channel_suggestions::install(ix));
    // Only mapped there, so elsewhere they are no failed patches.

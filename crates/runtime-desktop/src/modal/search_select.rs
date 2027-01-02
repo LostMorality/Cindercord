@@ -126,6 +126,7 @@ impl Select<'_> {
          multiline: false,
          set: 0,
          focus: 1,
+         keys: None,
          on_change: &on_change,
       })?;
       let menu = wide(menu?);

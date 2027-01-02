@@ -75,6 +75,8 @@ pub struct Clicked {
    content:     String,
    replyable:   bool,
    pinned:      bool,
+   /// A logger keeps it in the chat after it was deleted.
+   pub deleted: bool,
    /// Whether it came from an app the account installed for itself.
    from_my_app: bool,
    /// The account's own reactions.
@@ -103,6 +105,7 @@ impl Clicked {
          content: message.content().unwrap_or_default(),
          replyable: REPLYABLE.contains(&kind) && !message.flags().contains(MessageFlags::EPHEMERAL),
          pinned: json.get("pinned").and_then(|pinned| pinned.boolean()) == Some(true),
+         deleted: json.get("deleted").and_then(|deleted| deleted.boolean()) == Some(true),
          from_my_app: me.is_some() && installer(&json) == me,
          reacted: json
             .get("reactions")
@@ -178,7 +181,9 @@ fn say(text: &str, kind: ToastKind) {
 /// taken out of it.
 async fn delete(clicked: &Clicked) {
    const NOT_FOUND: u16 = 404;
-   if request(WriteMethod::Delete, clicked.path(), "deleting").await != Some(NOT_FOUND) {
+   if !clicked.deleted
+      && request(WriteMethod::Delete, clicked.path(), "deleting").await != Some(NOT_FOUND)
+   {
       return;
    }
    let guild = clicked

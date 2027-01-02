@@ -64,7 +64,11 @@ use sunbird::plugin::{
       Cell as SqlCell,
       sql,
    },
-   surfaces::call,
+   surfaces::{
+      Listener,
+      call,
+      listen,
+   },
    types::Place,
    ui::{
       Align,
@@ -80,6 +84,7 @@ use sunbird::plugin::{
       InputStyle,
       Justify,
       Label,
+      Layer,
       Mounted,
       Node,
       Select,
@@ -98,6 +103,9 @@ use sunbird::plugin::{
 use sunbird_sdk::{
    AccountSwitch,
    Event as GatewayEvent,
+   PluginStoreKind,
+   SettingsPagesKind,
+   PluginStoreOp,
    PresenceOp,
    Slot,
    Surface,
@@ -137,6 +145,10 @@ const TAG_CANCEL: u32 = 19;
 const TAG_CONFIRMED: u32 = 20;
 const TAG_LINK: u32 = 21;
 const TAG_SECOND_LINK: u32 = 22;
+const TAG_TOOLBOX: u32 = 23;
+const TAG_OPENED: u32 = 24;
+const TAG_CLOSED: u32 = 25;
+const TAG_TICK: u32 = 26;
 const TAG_FIELD: u32 = 100;
 
 const FORMAT: &str = "cordmuffin.customRpcPresets";
@@ -473,6 +485,10 @@ struct State {
    selected:  String,
    frames:    Option<SendHook>,
    sharing:   Option<Subscription>,
+   /// The presses of this plugin's rows in the toolbox.
+   presses:   Option<Listener>,
+   /// This plugin's own page opening and closing.
+   seen:      Vec<Listener>,
    page:      Option<Page>,
    /// The activity put into presence updates, as JSON.
    activity:  Option<String>,
@@ -488,7 +504,12 @@ thread_local! {
    static STATE: RefCell<State> = RefCell::new(State::default());
    static REVISION: Cell<u64> = const { Cell::new(0) };
    static LOOP: Cell<u64> = const { Cell::new(0) };
+   /// Counts the page's openings and closings, so only the last one's preview
+   /// ticks.
+   static SEEN: Cell<u64> = const { Cell::new(0) };
    static WARNED: Cell<bool> = const { Cell::new(false) };
+   /// Turned off, so nothing is shown any more.
+   static STOPPED: Cell<bool> = const { Cell::new(false) };
    /// Whether the account shares what it plays.
    static SHARED: Cell<bool> = const { Cell::new(true) };
 }
@@ -518,6 +539,61 @@ fn store() {
       write(Level::Warn, &format!("saving profiles: {err:?}"));
    }
    let _ = storage::set(SELECTED_KEY, &selected);
+   offer();
+}
+
+/// The toolbox's rows: the switch and, once there are profiles, which one is
+/// shown.
+const SHOW_ROW: &str = "show";
+const PROFILE_ROW: &str = "profile-";
+/// Under the host's limit on a plugin's rows and the length of one.
+const MAX_ROWS: usize = 250;
+const MAX_ROW: usize = 120;
+
+fn toolbox_args(state: &State, on: bool) -> String {
+   let selected = selected_index(state);
+   let rows = state
+      .profiles
+      .iter()
+      .take(MAX_ROWS)
+      .enumerate()
+      .map(|(at, profile)| {
+         let label = shown_label(profile).chars().take(MAX_ROW).collect::<String>();
+         format!(
+            "{{\"id\":{},\"label\":{},\"kind\":\"radio\",\"checked\":{}}}",
+            format!("{PROFILE_ROW}{}", profile.id).to_json(),
+            label.to_json(),
+            selected == Some(at)
+         )
+      })
+      .collect::<Vec<_>>()
+      .join(",");
+   let mut items = format!(
+      "{{\"id\":\"{SHOW_ROW}\",\"label\":\"Show Custom RPC\",\"kind\":\"check\",\"checked\":{on}}}"
+   );
+   if !rows.is_empty() {
+      items.push_str(&format!(
+         ",{{\"id\":\"profiles\",\"label\":\"RPC profile\",\"children\":[{rows}]}}"
+      ));
+   }
+   format!("{{\"items\":[{items}]}}")
+}
+
+/// Puts the rows of now into the toolbox, and shares the application ID for
+/// IgnoreActivities to import. A host without either has neither.
+fn offer() {
+   let on = Options::load().enable_presence;
+   let (rows, app) = STATE.with_borrow(|state| {
+      let app = selected_index(state).map(|index| state.profiles[index].text("appID"));
+      (toolbox_args(state, on), app.unwrap_or_default())
+   });
+   let share = format!("{{\"key\":\"appID\",\"value\":{}}}", app.to_json());
+   for (op, args) in [
+      (PluginStoreOp::SetToolbox, rows),
+      (PluginStoreOp::Share, share),
+   ] {
+      let _ = call(Surface::PluginStore.name(), op.name(), &args);
+   }
 }
 
 /// The selected profile's index, or the first one's, as the original picks it.
@@ -738,7 +814,7 @@ async fn apply(edited: bool) {
       },
       None => (None, None),
    };
-   if revision != REVISION.get() {
+   if revision != REVISION.get() || STOPPED.get() {
       return;
    }
    let args = format!(
@@ -771,11 +847,11 @@ async fn apply(edited: bool) {
 
 async fn republish(app: &str) {
    let args = format!("{{\"application_id\":{}}}", app.to_json());
-   if let Err(err) = command("publish_presence".to_owned(), args).await {
-      if !WARNED.replace(true) {
-         write(Level::Warn, &format!("publish_presence: {err}"));
-         toast("CustomRPC: shows with your next presence update");
-      }
+   if let Err(err) = command("publish_presence".to_owned(), args).await
+      && !WARNED.replace(true)
+   {
+      write(Level::Warn, &format!("publish_presence: {err}"));
+      toast("CustomRPC: shows with your next presence update");
    }
 }
 
@@ -962,6 +1038,8 @@ impl Field {
 struct Form {
    fields:  Vec<Field>,
    preview: Part,
+   /// The line of the preview that says how long.
+   time:    Option<Node>,
 }
 
 /// What this draws on the settings page.
@@ -1350,6 +1428,7 @@ impl Form {
       let mut form = Self {
          fields: Vec::with_capacity(FIELDS.len()),
          preview,
+         time: None,
       };
       for line in LINES {
          form.line(&card, line, profile)?;
@@ -1483,8 +1562,51 @@ fn redraw_preview() {
       let shown = activity
          .as_ref()
          .and_then(|activity| drawn(preview(activity)));
+      let (shown, time) = shown.unzip();
       form.preview.put(shown);
+      form.time = time.flatten();
    });
+}
+
+/// How long the activity has been on or still is, `None` without a time.
+fn time_text(activity: &Value) -> Option<String> {
+   let stamps = activity.get("timestamps")?;
+   let at = i64::try_from(now()).unwrap_or(i64::MAX);
+   let stamp = |key: &str| stamps.get(key).and_then(|value| value.integer());
+   match (stamp("start"), stamp("end")) {
+      (_, Some(end)) if end > at => Some(format!("{} left", clock(end - at))),
+      (Some(start), _) => Some(format!("{} elapsed", clock(at.saturating_sub(start)))),
+      _ => None,
+   }
+}
+
+fn time_label(text: String) -> Label {
+   Label {
+      text,
+      size: 12,
+      weight: 400,
+      color: Some("text-feedback-positive".to_owned()),
+      opacity: 1.0,
+      clip: true,
+   }
+}
+
+/// Moves the preview's time on, and draws it anew when it no longer has one.
+fn tick() {
+   let kept = STATE.with_borrow(|state| {
+      let form = state.page.as_ref().and_then(|page| page.form.as_ref());
+      let Some(line) = form.and_then(|form| form.time.as_ref()) else {
+         return true;
+      };
+      let activity = state.preview.as_deref().and_then(Value::parse);
+      match activity.as_ref().and_then(time_text) {
+         Some(text) => line.update_label(&time_label(text)).is_ok(),
+         None => false,
+      }
+   });
+   if !kept {
+      redraw_preview();
+   }
 }
 
 /// Where the picture an activity's `image` names is.
@@ -1495,8 +1617,8 @@ fn picture(app: &str, image: &str) -> String {
    }
 }
 
-/// The activity as the profile card shows it.
-fn preview(activity: &Value) -> Result<Node, UiError> {
+/// The activity as the profile card shows it, and its line that says how long.
+fn preview(activity: &Value) -> Result<(Node, Option<Node>), UiError> {
    let field = |value: &Value, key: &str| {
       value
          .get(key)
@@ -1544,21 +1666,32 @@ fn preview(activity: &Value) -> Result<Node, UiError> {
          fill: false,
          ..PLAIN
       })?;
-      for (url, size) in pictures {
-         if let Some(url) = url {
-            let image = Node::create(
-               TAG_PAGE,
-               &Component::Image(Image {
-                  url,
-                  width: size,
-                  height: size,
-               }),
-            );
-            // A host without a grant for the picture draws the rest.
-            if let Some(image) = drawn(image) {
-               side.insert(&image, None);
-            }
-         }
+      let [large, small] = pictures.map(|(url, size)| {
+         // A host without a grant for the picture draws the rest.
+         drawn(Node::create(
+            TAG_PAGE,
+            &Component::Image(Image {
+               url: url?,
+               width: size,
+               height: size,
+            }),
+         ))
+      });
+      if let Some(small) = &small
+         && small.set_image_radius(10).is_ok()
+         && large.is_some()
+      {
+         // Beside the large one where it can't lie over it.
+         let _ = small.set_layer(Some(Layer {
+            top:    None,
+            right:  Some(-4),
+            bottom: Some(-4),
+            left:   None,
+            floats: false,
+         }));
+      }
+      for image in [large, small].iter().flatten() {
+         side.insert(image, None);
       }
       body.insert(&side, None);
    }
@@ -1593,17 +1726,11 @@ fn preview(activity: &Value) -> Result<Node, UiError> {
    if !state.is_empty() {
       line(&state, 12, 400, "text-default")?;
    }
-   if let Some(stamps) = activity.get("timestamps") {
-      let at = i64::try_from(now()).unwrap_or(i64::MAX);
-      let stamp = |key: &str| stamps.get(key).and_then(|value| value.integer());
-      let time = match (stamp("start"), stamp("end")) {
-         (_, Some(end)) if end > at => Some(format!("{} left", clock(end - at))),
-         (Some(start), _) => Some(format!("{} elapsed", clock(at.saturating_sub(start)))),
-         _ => None,
-      };
-      if let Some(time) = time {
-         line(&time, 12, 400, "text-feedback-positive")?;
-      }
+   let time = time_text(activity)
+      .map(|text| Node::create_label(TAG_PAGE, &time_label(text)))
+      .transpose()?;
+   if let Some(time) = &time {
+      lines.insert(time, None);
    }
    body.insert(&lines, None);
    around.insert(&body, None);
@@ -1614,7 +1741,7 @@ fn preview(activity: &Value) -> Result<Node, UiError> {
    for (tag, label) in (TAG_LINK..).zip(labels.iter().filter_map(Value::text)) {
       around.insert(&button(tag, &label, ButtonStyle::Secondary)?, None);
    }
-   Ok(around)
+   Ok((around, time))
 }
 
 fn stream_site(url: &str) -> &'static str {
@@ -2145,7 +2272,9 @@ async fn export(all: bool) {
    toast("CustomRPC: preset code copied");
 }
 
-fn parse_import(text: &str) -> Result<(Vec<Profile>, Vec<String>, Vec<String>), String> {
+type Imported = (Vec<Profile>, Vec<String>, Vec<String>);
+
+fn parse_import(text: &str) -> Result<Imported, String> {
    let trimmed = text.trim();
    if trimmed.is_empty() {
       return Err("Paste a preset code or choose a file first.".to_owned());
@@ -2311,6 +2440,21 @@ impl Plugin for CustomRpc {
    async fn init() -> Result<(), String> {
       define_settings();
       load();
+      offer();
+      let presses = listen(
+         TAG_TOOLBOX,
+         Surface::PluginStore.name(),
+         PluginStoreKind::ToolboxPress.name(),
+         "null",
+      )
+      .ok();
+      let seen = [
+         (TAG_OPENED, SettingsPagesKind::OwnOpened),
+         (TAG_CLOSED, SettingsPagesKind::OwnClosed),
+      ]
+      .into_iter()
+      .filter_map(|(tag, kind)| listen(tag, Surface::SettingsPages.name(), kind.name(), "null").ok())
+      .collect();
       let frames = intercept(TAG_FRAME, PRESENCE_OP)
          .map_err(|err| format!("can't add to presence updates: {err:?}"))?;
       let sharing = subscribe(
@@ -2333,6 +2477,8 @@ impl Plugin for CustomRpc {
       STATE.with_borrow_mut(|state| {
          state.frames = Some(frames);
          state.sharing = sharing;
+         state.presses = presses;
+         state.seen = seen;
          state.page = page;
       });
       refill();
@@ -2344,8 +2490,51 @@ impl Plugin for CustomRpc {
 
    async fn setting_changed(_key: OptionsKey, _options: Options) {
       redraw_notes();
+      offer();
       REVISION.set(REVISION.get() + 1);
       apply(true).await;
+   }
+
+   async fn surface_event(tag: u32, _area: String, _kind: String, payload: String) {
+      if matches!(tag, TAG_OPENED | TAG_CLOSED) {
+         SEEN.set(SEEN.get() + 1);
+         if tag == TAG_OPENED {
+            defer(TAG_TICK, SEEN.get());
+         }
+         return;
+      }
+      let id = Value::parse(&payload)
+         .filter(|_| tag == TAG_TOOLBOX)
+         .and_then(|payload| payload.get("id")?.text());
+      let Some(id) = id else {
+         return;
+      };
+      if id == SHOW_ROW {
+         let on = Options::load().enable_presence;
+         let _ = settings::set("enablePresence", &SettingValue::Switch(!on));
+      } else if let Some(id) = id.strip_prefix(PROFILE_ROW) {
+         select(id);
+      }
+   }
+
+   /// The original clears its activity as it stops, where the client would
+   /// keep showing it until its next presence update.
+   async fn stopping() {
+      STOPPED.set(true);
+      SEEN.set(SEEN.get() + 1);
+      REVISION.set(REVISION.get() + 1);
+      LOOP.set(LOOP.get() + 1);
+      let shown = STATE.with_borrow_mut(|state| {
+         state.loop_from = None;
+         state.activity.take()
+      });
+      if shown.is_some() {
+         let asked = command("publish_presence".to_owned(), "{}".to_owned()).await;
+         if let Err(err) = asked {
+            write(Level::Info, &format!("goes with the next presence update: {err}"));
+         }
+      }
+      STATE.with_borrow_mut(|state| state.frames = None);
    }
 
    async fn gateway_event(_tag: u32, _payload: &Payload) {
@@ -2370,6 +2559,12 @@ impl Plugin for CustomRpc {
          TAG_NOW => {
             if id == REVISION.get() {
                apply(true).await;
+            }
+         },
+         TAG_TICK => {
+            while id == SEEN.get() {
+               tick();
+               sleep(1000).await;
             }
          },
          TAG_LOOP => {

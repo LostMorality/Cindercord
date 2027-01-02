@@ -20,6 +20,7 @@ use std::{
       MutexGuard,
       PoisonError,
       atomic::{
+         AtomicBool,
          AtomicU64,
          AtomicUsize,
          Ordering,
@@ -48,9 +49,12 @@ use crate::{
    popout,
    scrolling::Handle,
    surfaces,
+   views::Put,
 };
 
 const DRAWN: &str = "drawn";
+/// Its listeners' plugins may say which messages are deleted.
+const DELETED: &str = "deleted";
 /// What the name of a message's text starts with, before the message.
 const PREFIX: &[u8] = b"message-content-";
 /// Messages kept, past which all are asked for again.
@@ -116,6 +120,11 @@ struct Forget {
    message: Option<String>,
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct Marked {
+   ids: Vec<String>,
+}
+
 /// What a message's JSON holds that matters here.
 #[derive(serde::Deserialize)]
 struct Written {
@@ -172,6 +181,61 @@ static GONE: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 /// Tables shown as they were written.
 static RAW: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Mutex::default);
 
+/// Messages plugins keep in the chat after they were deleted, by plugin.
+static DELETED_IDS: LazyLock<Mutex<HashMap<String, HashSet<u64>>>> =
+   LazyLock::new(Mutex::default);
+
+fn deleted_ids() -> MutexGuard<'static, HashMap<String, HashSet<u64>>> {
+   DELETED_IDS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What a message's JSON ends with when a plugin keeps it deleted.
+const FLAG: &str = ",\"deleted\":true}";
+
+/// `json` of message `id`, saying whether a plugin keeps it after it was
+/// deleted.
+pub fn flagged(json: String, id: u64) -> String {
+   let deleted = deleted_ids().values().any(|ids| ids.contains(&id));
+   flag(json, deleted)
+}
+
+fn flag(mut json: String, deleted: bool) -> String {
+   if json.ends_with(FLAG) != deleted {
+      if deleted {
+         if json.len() > 2 && json.ends_with('}') {
+            json.truncate(json.len() - 1);
+            json.push_str(FLAG);
+         }
+      } else {
+         json.truncate(json.len() - FLAG.len());
+         json.push('}');
+      }
+   }
+   json
+}
+
+/// Whether `plugin` listens for deleted messages, and so may keep some.
+fn keeps_deleted(plugin: &str) -> bool {
+   surfaces::of(Surface::MessageBody, DELETED)
+      .iter()
+      .any(|listener| listener.plugin == plugin)
+}
+
+/// Makes `ids` the messages `plugin` keeps after they were deleted.
+fn keep_deleted(plugin: &str, ids: &HashSet<u64>) {
+   let mut held = deleted_ids();
+   let before = if ids.is_empty() {
+      held.remove(plugin)
+   } else {
+      held.insert(plugin.to_owned(), ids.clone())
+   }
+   .unwrap_or_default();
+   drop(held);
+   for &id in ids.symmetric_difference(&before) {
+      crate::rows::flag(id);
+   }
+}
+
 fn bodies() -> MutexGuard<'static, HashMap<u64, Held>> {
    BODIES.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -210,6 +274,19 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
             None => clear(),
          }
       },
+      "mark-deleted" => {
+         let marked: Marked = serde_json::from_str(call.args).map_err(|_| SurfaceError::Invalid)?;
+         if !keeps_deleted(call.plugin) {
+            return Err(SurfaceError::Invalid);
+         }
+         let ids = marked
+            .ids
+            .iter()
+            .map(|id| number(id))
+            .collect::<Result<_, _>>()?;
+         keep_deleted(call.plugin, &ids);
+         return Ok("null".to_owned());
+      },
       other => return Err(surfaces::unhooked(Surface::MessageBody, other)),
    }
    crate::accessories::invalidate_discord_windows();
@@ -218,6 +295,9 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
 
 /// Starts `listener`'s events, refusing kinds this build does not hook.
 pub fn listened(listener: &SurfaceListener) -> Result<(), SurfaceError> {
+   if listener.kind == DELETED {
+      return Ok(());
+   }
    if listener.kind != DRAWN {
       return Err(surfaces::unhooked(Surface::MessageBody, &listener.kind));
    }
@@ -233,7 +313,13 @@ pub fn listened(listener: &SurfaceListener) -> Result<(), SurfaceError> {
 
 /// Stops what [`listened`] started, and gives the messages their text back
 /// with the last.
-pub fn unlistened(_listener: &SurfaceListener) {
+pub fn unlistened(listener: &SurfaceListener) {
+   if listener.kind == DELETED {
+      if !keeps_deleted(&listener.plugin) {
+         keep_deleted(&listener.plugin, &HashSet::new());
+      }
+      return;
+   }
    if LISTENING.fetch_sub(1, Ordering::AcqRel) == 1 {
       clear();
       crate::mana_theme::request_apply();
@@ -248,7 +334,38 @@ fn clear() {
 
 /// Whether messages may be drawn by a plugin.
 pub fn wanted() -> bool {
-   LISTENING.load(Ordering::Acquire) > 0
+   LISTENING.load(Ordering::Acquire) > 0 || versioning()
+}
+
+/// A plugin gave earlier versions of a message as markdown.
+static VERSIONED: AtomicBool = AtomicBool::new(false);
+
+/// Has earlier versions drawn above the text of their messages from here on.
+pub fn versioned() {
+   if draws_versions() && !VERSIONED.swap(true, Ordering::AcqRel) {
+      crate::mana_theme::request_apply();
+   }
+}
+
+fn versioning() -> bool {
+   VERSIONED.load(Ordering::Acquire)
+      && phoenix_runtime::wasm_decorates(phoenix_runtime::Decoration::MessageEdits)
+}
+
+/// Whether this build can draw above a message's text.
+pub fn draws_versions() -> bool {
+   crate::elements::supported() && gpui::layout().is_some()
+}
+
+/// Whether the earlier versions of `message` are drawn here, which takes a
+/// message with a text, and element rules that were not switched off since.
+pub fn has_versions(message: u64) -> bool {
+   versioning()
+      && draws_versions()
+      && crate::accessories::cached_versions(message).is_some()
+      && crate::rows::json(message)
+         .and_then(|json| serde_json::from_str::<Written>(&json).ok())
+         .is_some_and(|written| !written.content.trim().is_empty())
 }
 
 fn block(part: Part, message: u64) -> Option<Block> {
@@ -327,11 +444,105 @@ fn named(name: &[u8]) -> Option<u64> {
 pub unsafe fn lay_out(div: *mut u8, row: bool) -> bool {
    // SAFETY: the caller's live `Div`, before it reads its children.
    unsafe {
-      crate::views::swap_named(div, PREFIX, row, &|name| {
-         let (body, edited) = body_of(named(name)?)?;
-         gpui::with_app(gpui::known_app(), || draw(&body, edited)).and_then(gpui::div_any)
+      crate::views::swap_named(div, &[PREFIX], row, &|name| {
+         let message = named(name)?;
+         let body = (LISTENING.load(Ordering::Acquire) > 0)
+            .then(|| body_of(message))
+            .flatten();
+         let versions = versioning()
+            .then(|| crate::accessories::cached_versions(message))
+            .flatten();
+         if body.is_none() && versions.is_none() {
+            return None;
+         }
+         // The text a plugin set for the message goes before its own with
+         // what changed.
+         let above = body.is_none()
+            && versions
+               .as_ref()
+               .is_some_and(|(versions, _)| versions.current.is_none());
+         let element = gpui::with_app(gpui::known_app(), || {
+            let mut column = gpui::v_stack(0.0)?;
+            if let Some((versions, color)) = &versions {
+               column = draw_versions(column, message, versions, *color, body.is_none());
+            }
+            if let Some((body, edited)) = &body {
+               column = gpui::push_div(column, draw(body, *edited)?);
+            }
+            Some(column)
+         })
+         .and_then(gpui::div_any)?;
+         Some(if above { Put::Above(element) } else { Put::Over(element) })
       })
    }
+}
+
+/// What the names of a message's boxes start with that are no `Div`s, before
+/// the message.
+#[cfg(x86_desktop)]
+const HELD: [&[u8]; 1] = [PREFIX];
+
+/// Whether `pattern` is of boxes that are no `Div`s of their own.
+#[cfg(x86_desktop)]
+pub fn is_held(pattern: &str) -> bool {
+   HELD
+      .iter()
+      .any(|prefix| pattern.as_bytes().starts_with(prefix))
+}
+
+/// Puts those boxes among the children of `div` that something goes in, or
+/// hears of, in a `Div` with the name Discord gives them, so that what goes by
+/// the names of `Div`s finds them. Discord makes one of a text's box itself
+/// only while something reads the app for assistive technology. `row` in a
+/// message's row.
+///
+/// # Safety
+/// `div` is a live `Div` named `own` whose layout begins, on the UI thread.
+#[cfg(x86_desktop)]
+pub unsafe fn name_held(div: *mut u8, own: Option<&[u8]>, row: bool) {
+   if own.is_some_and(|own| HELD.iter().any(|prefix| own.starts_with(prefix))) {
+      return;
+   }
+   // SAFETY: the caller's live `Div`, before it reads its children.
+   unsafe {
+      crate::views::swap_named(div, &HELD, row, &|name| {
+         let name = std::str::from_utf8(name).ok()?;
+         if !crate::box_trees::goes_by(name)
+            && !crate::pins::goes_by(name)
+            && !crate::elements::goes_by(name)
+         {
+            return None;
+         }
+         let mut holder = gpui::raw_div()?;
+         modal::set_div_id(&mut holder, name).then(|| Put::In(Box::new(holder)))
+      });
+   }
+}
+
+/// Adds the earlier versions of `message` to `column`, then its own text with
+/// what changed when it has that and is to be drawn.
+fn draw_versions(
+   mut column: RawDiv,
+   message: u64,
+   versions: &crate::accessories::Versions,
+   color: Option<[f32; 4]>,
+   own: bool,
+) -> RawDiv {
+   let note = crate::edits::edited_label();
+   let old = versions.old.iter().map(|text| (text, true));
+   let current = versions.current.iter().filter(|_| own).map(|text| (text, false));
+   for (text, old) in old.chain(current) {
+      let look = gpui::VersionLook {
+         message,
+         color,
+         note: Some(&note),
+         old,
+      };
+      if let Some(drawn) = gpui::version_div(text, look) {
+         column = gpui::push_div(column, drawn);
+      }
+   }
+   column
 }
 
 /// What a plugin draws for `message` as it reads now, and whether it was
@@ -830,17 +1041,50 @@ mod tests {
    #[test]
    fn only_the_box_around_the_text_is_one() {
       assert_eq!(
-         named(b"message-content-1583262653936312490"),
-         Some(1_583_262_653_936_312_490)
+         named(b"message-content-1583000000000000001"),
+         Some(1_583_000_000_000_000_001)
       );
       for other in [
          &b"message-content-"[..],
          b"message-content-1-2",
-         b"message-1583262653936312490",
-         b"edited-1583262653936312490",
+         b"message-1583000000000000001",
+         b"edited-1583000000000000001",
       ] {
          assert_eq!(named(other), None);
       }
+   }
+
+   #[test]
+   fn deleted_messages_stay_until_the_last_listener_goes() {
+      const PLUGIN: &str = "keeps-deleted";
+      let [first, last] = [(); 2].map(|()| {
+         SurfaceListener {
+            id:      phoenix_runtime::next_surface_id(),
+            plugin:  PLUGIN.to_owned(),
+            area:    Surface::MessageBody,
+            kind:    DELETED.to_owned(),
+            options: "null".to_owned(),
+            owner:   phoenix_runtime::SurfaceOwner::Js,
+         }
+      });
+      for listener in [&first, &last] {
+         surfaces::listened(listener).expect("every build takes it");
+      }
+      keep_deleted(PLUGIN, &HashSet::from([5]));
+      surfaces::unlistened(&first);
+      assert_eq!(deleted_ids().get(PLUGIN), Some(&HashSet::from([5])));
+      surfaces::unlistened(&last);
+      assert_eq!(deleted_ids().get(PLUGIN), None);
+   }
+
+   #[test]
+   fn a_deleted_message_says_so_until_it_is_not() {
+      let json = r#"{"id":"5","content":"hi"}"#;
+      let deleted = flag(json.to_owned(), true);
+      assert_eq!(deleted, r#"{"id":"5","content":"hi","deleted":true}"#);
+      assert_eq!(flag(deleted.clone(), true), deleted);
+      assert_eq!(flag(deleted, false), json);
+      assert_eq!(flag(json.to_owned(), false), json);
    }
 
    #[test]

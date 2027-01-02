@@ -1,3 +1,7 @@
+//! In Discord's badge window, a click on any tier shows it in the big view,
+//! with an eye button for the locked ones. A client whose window can't be
+//! hooked gets a window of the plugin's own instead, from the menu on people.
+
 use std::cell::RefCell;
 
 use exports::sunbird::plugin::ui_handler::Event;
@@ -12,9 +16,18 @@ use sunbird::plugin::{
       Kind,
       Value,
    },
+   log::{
+      Level,
+      write,
+   },
    settings::{
       self,
       Value as SettingValue,
+   },
+   surfaces::{
+      Listener,
+      call,
+      listen,
    },
    types::{
       Icon,
@@ -45,15 +58,42 @@ use sunbird::plugin::{
       TextStyle,
       UiError,
       add_menu_action,
+      mount_in_box,
       open_dialog,
       toast,
    },
+};
+use sunbird_sdk::{
+   BoxPlace,
+   BoxSide,
+   DecorationsKind,
+   Pin,
+   PinLayer,
+   PinPlace,
+   ProfileKind,
+   ProfileOp,
+   Surface,
+   pin_ids,
 };
 
 const TAG_MENU: u32 = 0;
 const TAG_DIALOG: u32 = 1;
 const TAG_INERT: u32 = 2;
 const TAG_EYE: u32 = 3;
+const TAG_SHOWN: u32 = 4;
+const TAG_TILE: u32 = 5;
+const TAG_WINDOW_EYE: u32 = 6;
+const TAG_MARK: u32 = 7;
+/// Discord's boxes of one tier, and of everything in the view of a badge.
+const TILE_BOX: &str = "badge-tier";
+const VIEW_BOX: &str = "badge-detail-scroller";
+/// Its box around the tiers.
+const TIERS_BOX: &str = "badge-tier-timeline";
+/// From the top and the left of the big view to its art, and how large it is.
+/// Neither ever changes.
+const ART: [f32; 3] = [57.0, 148.0, 120.0];
+/// How long the badges read last are good for.
+const FRESH_MS: u64 = 5 * 60_000;
 /// Each badge has `TIER_SPAN` tags from here on, one per tier.
 const TAG_TIERS: u32 = 1000;
 const TIER_SPAN: u32 = 64;
@@ -77,6 +117,11 @@ const EYE_CLOSED: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 
                           12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z\"/><circle cx=\"12\" \
                           cy=\"12\" r=\"3\"/><path d=\"M3 3l18 18\"/></svg>";
 
+/// The eye as Discord's window has it, in the pin's own color.
+const DISC: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="12"/></svg>"#;
+const WINDOW_EYE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>"#;
+const WINDOW_EYE_CLOSED: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/><path d="M3 3l18 18"/></svg>"#;
+
 #[derive(sunbird_sdk::Settings)]
 struct Options {
    #[setting(
@@ -87,6 +132,30 @@ struct Options {
       default = false
    )]
    reveal_locked: bool,
+}
+
+/// The badge Discord's window shows.
+struct Open {
+   tiers:  Vec<(String, bool)>,
+   /// The box of each tier, once they are laid out.
+   tiles:  Vec<u64>,
+   /// The tier Discord shows by itself.
+   shows:  Option<String>,
+   owned:  bool,
+   own:    bool,
+   /// The tier clicked.
+   picked: Option<String>,
+   /// Whether the tier it opened on is shown unlocked.
+   opened: bool,
+}
+
+/// The tier of the badge in Discord's window that is shown, as the badges read
+/// from Discord have it.
+struct Showing {
+   key:   String,
+   owned: bool,
+   /// The line under the name.
+   text:  String,
 }
 
 struct Shown {
@@ -100,13 +169,27 @@ struct Shown {
 struct State {
    menu:   Option<Action>,
    dialog: Option<Shown>,
+   /// The events of Discord's window, and the press on its tiers.
+   hooks:  Vec<Listener>,
+   /// The line over the tiers.
+   hint:   Option<Mounted>,
+   /// The eye, the lock and the mark on the tier clicked.
+   over:   Vec<Listener>,
+   open:   Option<Open>,
+   /// The tile of the tier clicked.
+   tile:   Option<u64>,
+   /// Your badges, when they were read and whether they say how far off a
+   /// tier is.
+   mine:   Option<(u64, bool, Vec<Badge>)>,
 }
 
 thread_local! {
    static STATE: RefCell<State> = RefCell::new(State::default());
 }
 
+#[derive(Clone)]
 struct Tier {
+   key:   String,
    name:  String,
    owned: bool,
    need:  Option<String>,
@@ -114,6 +197,7 @@ struct Tier {
    date:  Option<String>,
 }
 
+#[derive(Clone)]
 struct Badge {
    title:  String,
    tiers:  Vec<Tier>,
@@ -309,6 +393,7 @@ fn read_badge(badge: &Value, own: bool) -> Option<Badge> {
             .and_then(|dates| field(dates, &key))
             .or_else(|| field(badge, "obtained_at").filter(|_| owned && opens.as_ref() == Some(&key)));
          let read = Tier {
+            key:   key.clone(),
             name:  field(tier, "name").unwrap_or_else(|| key.clone()),
             owned: has,
             need:  if has { None } else { need_text(badge, tier, own) },
@@ -329,13 +414,14 @@ fn read_badge(badge: &Value, own: bool) -> Option<Badge> {
    })
 }
 
-async fn badges(user: u64) -> Result<Vec<Badge>, String> {
+/// The badges of `user`, whose locked tiers say how far off they are with
+/// `own`.
+async fn badges(user: u64, own: bool) -> Result<Vec<Badge>, String> {
    let response = get(format!("/users/{user}/badges")).await.map_err(|err| err.name().to_owned())?;
    if response.status != 200 {
       return Err(format!("HTTP {}", response.status));
    }
    let body = Value::parse(&response.body).ok_or("bad reply")?;
-   let own = current_user() == Some(user);
    let list = if body.kind() == Kind::Array { body.items() } else { body.get("badges").map(|list| list.items()).unwrap_or_default() };
    Ok(list
       .iter()
@@ -456,12 +542,10 @@ fn hero(badge: &Badge, reveal: bool) -> Result<Node, UiError> {
       // Faint while the shown tier is one it changes nothing on.
       let frame = Node::create_box(TAG_INERT, &BoxStyle {
          opacity: if owned { 0.45 } else { 1.0 },
-         hover: owned.then(|| {
-            BoxHover {
-               background: None,
-               border:     None,
-               opacity:    0.8,
-            }
+         hover: owned.then_some(BoxHover {
+            background: None,
+            border:     None,
+            opacity:    0.8,
          }),
          ..plain_box()
       })?;
@@ -628,18 +712,344 @@ fn show(list: Vec<Badge>, own: bool) -> Result<(), UiError> {
    Ok(())
 }
 
+fn show_tier(args: &str) -> Option<Value> {
+   match call(Surface::Profile.name(), ProfileOp::ShowBadgeTier.name(), args) {
+      Ok(answer) => Value::parse(&answer),
+      Err(err) => {
+         write(Level::Info, &format!("the tier isn't shown: {}", err.name()));
+         None
+      },
+   }
+}
+
+/// Reads your badges unless they are at hand. What a tier takes is the same
+/// for everyone, but only yours say how far off it is.
+async fn read_mine(own: bool) {
+   let fresh = STATE.with_borrow(|state| {
+      state
+         .mine
+         .as_ref()
+         .is_some_and(|(at, mine, _)| *mine == own && now().saturating_sub(*at) < FRESH_MS)
+   });
+   let Some(me) = current_user().filter(|_| !fresh) else {
+      return;
+   };
+   match badges(me, own).await {
+      Ok(list) => {
+         STATE.with_borrow_mut(|state| {
+            // The window can be on a badge of someone else by now.
+            if state.open.as_ref().is_some_and(|open| open.own == own) {
+               state.mine = Some((now(), own, list));
+            }
+         });
+      },
+      Err(err) => write(Level::Warn, &format!("couldn't read the badges: {err}")),
+   }
+}
+
+/// What Discord's window should show in place of its own choice.
+fn showing(open: &Open, mine: &[Badge], reveal: bool) -> Option<Showing> {
+   let first = &open.tiers.first()?.0;
+   let badge = mine
+      .iter()
+      .find(|badge| badge.tiers.first().is_some_and(|tier| tier.key == *first));
+   let key = open.picked.as_ref().or(open.shows.as_ref())?.clone();
+   let owned = open.tiers.iter().find(|(known, _)| *known == key)?.1;
+   // Until a tier is picked, Discord's own view stays, but for the eye.
+   if open.picked.is_none() && (owned || !reveal) {
+      return None;
+   }
+   let tier = badge.and_then(|badge| badge.tiers.iter().find(|tier| tier.key == key));
+   let need = || {
+      tier
+         .and_then(|tier| tier.need.clone())
+         .unwrap_or_else(|| "Not unlocked yet".to_owned())
+   };
+   let text = if !owned {
+      if reveal {
+         format!("Preview \u{2022} {}", need())
+      } else {
+         need()
+      }
+   } else {
+      tier
+         .filter(|_| open.own)
+         .and_then(|tier| tier.date.as_ref())
+         .map_or_else(|| "Unlocked".to_owned(), |date| format!("Unlocked {date}"))
+   };
+   Some(Showing { key, owned, text })
+}
+
+/// Brings Discord's window up to date with the pick and the eye.
+fn update_window() {
+   let reveal = Options::load().reveal_locked;
+   let (shown, before) = STATE.with_borrow_mut(|state| {
+      let Some(open) = &mut state.open else {
+         return (None, false);
+      };
+      let mine = state
+         .mine
+         .as_ref()
+         .filter(|(_, own, _)| *own == open.own)
+         .map(|(.., mine)| mine.as_slice())
+         .unwrap_or_default();
+      let shown = showing(open, mine, reveal);
+      let before = std::mem::replace(&mut open.opened, shown.is_some());
+      (shown, before)
+   });
+   if let Some(shown) = &shown {
+      let args = format!(
+         r#"{{"key":{},"text":{}}}"#,
+         shown.key.to_json(),
+         shown.text.to_json()
+      );
+      show_tier(&args);
+   } else if before {
+      show_tier("{}");
+   }
+   draw_over(shown.as_ref(), reveal);
+}
+
+/// The eye beside the art of the big view, the lock on it, and the line
+/// around the tier clicked.
+fn draw_over(shown: Option<&Showing>, reveal: bool) {
+   let (locked, badge_owned, tile) = STATE.with_borrow(|state| {
+      let Some(open) = &state.open else {
+         return (false, false, None);
+      };
+      let key = open.picked.as_ref().or(open.shows.as_ref());
+      let tile = open
+         .tiers
+         .iter()
+         .position(|(known, _)| Some(known) == key)
+         .and_then(|at| open.tiles.get(at).copied());
+      (
+         open.tiers.iter().any(|(_, owned)| !owned),
+         open.owned,
+         tile.or(state.tile),
+      )
+   });
+   let owned = shown.map_or(badge_owned, |shown| shown.owned);
+   let at = |top: f32, left: f32| {
+      Pin {
+         on: VIEW_BOX,
+         place: PinPlace::Over,
+         inset: [Some(top), None, None, Some(left)],
+         ..Pin::default()
+      }
+   };
+   let [top, left, side] = ART;
+   // It changes nothing on a tier that is owned.
+   let idle = owned;
+   let eye = Pin {
+      size: Some(16.0),
+      padding: [5.0, 5.0],
+      radius: 13.0,
+      icon: &[PinLayer {
+         svg:   if reveal { WINDOW_EYE } else { WINDOW_EYE_CLOSED },
+         color: None,
+      }],
+      color: Some(match (reveal, idle) {
+         (true, true) => "text-brand/45",
+         (true, false) => "text-brand",
+         (false, true) => "interactive-icon-default/45",
+         (false, false) => "interactive-icon-default",
+      }),
+      background: Some(if idle { "background-mod-normal" } else { "background-mod-strong" }),
+      alpha: Some(if idle { 0.45 } else { 0.8 }),
+      hover: Some(if idle { 0.8 } else { 1.0 }),
+      tooltip: Some(if idle {
+         "Only changes locked tiers"
+      } else if reveal {
+         "Show as locked"
+      } else {
+         "Show unlocked look"
+      }),
+      press: true,
+      ..at(top, left + side + 8.0)
+   };
+   // Nothing fades the art itself, so what is behind it shows over it.
+   let veil = Pin {
+      size: Some(side),
+      icon: &[PinLayer {
+         svg:   DISC,
+         color: None,
+      }],
+      color: Some("background-surface-high/60"),
+      ..at(top, left)
+   };
+   let lock = Pin {
+      size: Some(18.0),
+      padding: [9.0, 9.0],
+      radius: 18.0,
+      icon: &[PinLayer {
+         svg:   LOCK,
+         color: None,
+      }],
+      color: Some("#ffffff"),
+      background: Some("#000000"),
+      alpha: Some(0.6),
+      ..at(top + side / 2.0 - 18.0, left + side / 2.0 - 18.0)
+   };
+   let away = shown.is_some_and(|shown| !shown.owned) && !reveal;
+   let marked = tile.into_iter().collect::<Vec<_>>();
+   let mark = Pin {
+      on: TILE_BOX,
+      ids: &marked,
+      place: PinPlace::Over,
+      inset: [Some(0.0); 4],
+      fill: true,
+      background: Some("background-mod-normal"),
+      radius: 8.0,
+      border: Some(("text-brand", 1.0)),
+      line: Some(2.0),
+      ..Pin::default()
+   };
+   let mut over = Vec::new();
+   for (wanted, tag, pin) in [
+      (locked, TAG_WINDOW_EYE, eye),
+      (away, TAG_MARK, veil),
+      (away, TAG_MARK, lock),
+      (!marked.is_empty(), TAG_MARK, mark),
+   ] {
+      if wanted {
+         over.extend(pinned(tag, &pin));
+      }
+   }
+   STATE.with_borrow_mut(|state| state.over = over);
+}
+
+fn pinned(tag: u32, pin: &Pin<'_>) -> Option<Listener> {
+   listen(
+      tag,
+      Surface::Decorations.name(),
+      DecorationsKind::Pin.name(),
+      &pin.json(),
+   )
+   .inspect_err(|err| write(Level::Info, &format!("nothing on {}: {}", pin.on, err.name())))
+   .ok()
+}
+
+/// Says over the tiers what a click on one does.
+fn hint() -> Result<Mounted, UiError> {
+   let line = Node::create_label(TAG_MARK, &Label {
+      text:    "Click a tier to see it above.".to_owned(),
+      size:    12,
+      weight:  400,
+      color:   Some("text-muted".to_owned()),
+      opacity: 1.0,
+      clip:    false,
+   })?;
+   let place = BoxPlace {
+      on: TIERS_BOX,
+      side: BoxSide::Start,
+      wrap: true,
+      ..BoxPlace::default()
+   };
+   mount_in_box(&place.json(), &line)
+}
+
+/// Follows Discord's own badge window, `false` in a client where it can't be
+/// told what to show.
+fn follow_window() -> bool {
+   let Ok(shown) = listen(
+      TAG_SHOWN,
+      Surface::Profile.name(),
+      ProfileKind::BadgeShown.name(),
+      "null",
+   ) else {
+      return false;
+   };
+   let Some(press) = pinned(TAG_TILE, &Pin {
+      on: TILE_BOX,
+      place: PinPlace::Over,
+      inset: [Some(0.0); 4],
+      fill: true,
+      // Seen under the pointer only.
+      background: Some("background-mod-subtle"),
+      alpha: Some(0.0),
+      hover: Some(1.0),
+      radius: 8.0,
+      press: true,
+      ..Pin::default()
+   }) else {
+      return false;
+   };
+   let hint = hint()
+      .inspect_err(|err| write(Level::Info, &format!("no line over the tiers: {err:?}")))
+      .ok();
+   STATE.with_borrow_mut(|state| {
+      state.hooks = vec![shown, press];
+      state.hint = hint;
+   });
+   true
+}
+
+fn tiles(payload: &Value) -> Vec<u64> {
+   payload
+      .get("tiles")
+      .map(|tiles| tiles.items().iter().filter_map(|tile| tile.text()?.parse().ok()).collect())
+      .unwrap_or_default()
+}
+
+fn read_open(payload: &str) -> Option<Open> {
+   let payload = Value::parse(payload)?;
+   Some(Open {
+      tiers:  payload
+         .get("tiers")?
+         .items()
+         .iter()
+         .filter_map(|tier| Some((field(tier, "key")?, flag(tier, "owned"))))
+         .collect(),
+      tiles:  tiles(&payload),
+      shows:  field(&payload, "shows"),
+      owned:  flag(&payload, "owned"),
+      own:    flag(&payload, "own"),
+      picked: field(&payload, "picked"),
+      opened: false,
+   })
+}
+
+/// Shows the tier whose tile was clicked.
+fn click(payload: &str) {
+   let Some(tile) = pin_ids(payload).last().copied() else {
+      return;
+   };
+   let key = show_tier(&format!(r#"{{"tile":"{tile}"}}"#)).and_then(|tier| field(&tier, "key"));
+   let Some(key) = key else {
+      return;
+   };
+   STATE.with_borrow_mut(|state| {
+      state.tile = Some(tile);
+      if let Some(open) = &mut state.open {
+         open.picked = Some(key);
+      }
+   });
+   update_window();
+}
+
+fn flip() {
+   let reveal = !Options::load().reveal_locked;
+   if !settings::set("revealLocked", &SettingValue::Switch(reveal)) {
+      toast("Couldn't save the switch");
+   }
+}
+
 struct BadgeTierViewer;
 
 #[sunbird_sdk::plugin(
-   grants: [discord_read],
+   grants: [discord_read, surfaces],
    platform: "desktop",
    settings: Options,
-   description: "Adds Badge tiers to the menu on people. Click any tier to preview it in the big badge view. An eye button next to it shows locked tiers either locked or the way they look once unlocked.",
+   description: "In Your Badges, click any tier to preview it in the big badge view. An eye button next to it shows locked tiers either locked or the way they look once unlocked.",
    version: "0.1.4",
    author: "Cindercord",
 )]
 impl Plugin for BadgeTierViewer {
    async fn init() -> Result<(), String> {
+      if follow_window() {
+         return Ok(());
+      }
       let action = add_menu_action(TAG_MENU, MenuTarget::User, &MenuAction {
          row:         Choice {
             label:  "Badge tiers".to_owned(),
@@ -659,7 +1069,7 @@ impl Plugin for BadgeTierViewer {
       if tag != TAG_MENU {
          return;
       }
-      match badges(id).await {
+      match badges(id, current_user() == Some(id)).await {
          Ok(list) if list.is_empty() => toast("No tiered badges to show"),
          Ok(list) => {
             if let Err(err) = show(list, current_user() == Some(id)) {
@@ -670,15 +1080,41 @@ impl Plugin for BadgeTierViewer {
       }
    }
 
+   async fn surface_event(tag: u32, _area: String, _kind: String, payload: String) {
+      match tag {
+         TAG_SHOWN => {
+            let Some(open) = read_open(&payload) else {
+               return;
+            };
+            let own = open.own;
+            // The same badge again, now that its tiers are laid out.
+            let laid = STATE.with_borrow_mut(|state| {
+               let known = state.open.as_mut().filter(|known| {
+                  !open.tiles.is_empty() && known.own == own && known.tiers == open.tiers
+               })?;
+               known.tiles.clone_from(&open.tiles);
+               Some(())
+            });
+            if laid.is_some() {
+               return update_window();
+            }
+            STATE.with_borrow_mut(|state| {
+               state.tile = None;
+               state.open = Some(open);
+            });
+            read_mine(own).await;
+            update_window();
+         },
+         TAG_TILE => click(&payload),
+         TAG_WINDOW_EYE => flip(),
+         _ => {},
+      }
+   }
+
    async fn ui_event(tag: u32, event: Event, _place: Place) {
       match (tag, event) {
          (TAG_DIALOG, Event::Dismissed) => STATE.with_borrow_mut(|state| state.dialog = None),
-         (TAG_EYE, Event::Press) => {
-            let reveal = !Options::load().reveal_locked;
-            if !settings::set("revealLocked", &SettingValue::Switch(reveal)) {
-               toast("Couldn't save the switch");
-            }
-         },
+         (TAG_EYE, Event::Press) => flip(),
          (tag, Event::Press) if tag >= TAG_TIERS => pick(tag),
          _ => {},
       }
@@ -686,5 +1122,8 @@ impl Plugin for BadgeTierViewer {
 
    async fn setting_changed(_key: OptionsKey, options: Options) {
       redraw(None, options.reveal_locked);
+      if STATE.with_borrow(|state| state.open.is_some()) {
+         update_window();
+      }
    }
 }

@@ -90,6 +90,18 @@ scenario!(the_time_sits_after_the_messages_own, |app| {
    );
 });
 
+scenario!(my_own_time_zone_is_slanted_and_dimmed, |app| {
+   let friend = app.user();
+   app.draw_message(&Message::new(at(WINTER)).in_channel(500).by(friend.id()));
+   set(app, friend, "America/New_York");
+   for drawn in app.decorations(Decoration::MessageMark, at(WINTER)) {
+      let piece = &drawn.pieces[0];
+      let own = piece.text == "(local)";
+      assert_eq!(piece.detail.italic, own);
+      assert_eq!(piece.detail.opacity, own.then_some(70));
+   }
+});
+
 scenario!(only_the_first_of_a_group_shows_a_time, |app| {
    app.setting("showLocalTimezone").switch(true);
    let friend = app.user();

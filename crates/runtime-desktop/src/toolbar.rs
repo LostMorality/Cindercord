@@ -138,6 +138,9 @@ pub struct HeaderButton {
    pub icon:     u16,
    /// An SVG path of the button's own.
    pub art:      Option<&'static str>,
+   /// The icon's color under the pointer, a theme token and what stands in for
+   /// one the theme lacks.
+   pub hover:    Option<(&'static str, [f32; 4])>,
    pub label:    String,
    /// Higher ones are further right.
    pub priority: i32,
@@ -494,6 +497,32 @@ unsafe fn push(div: *mut u8, place: Place) {
    }
 }
 
+/// `icon` in `color` over the whole box of a button, there only while the
+/// pointer is over it: an SVG takes no color from the box it is in.
+fn tinted(
+   icon: &'static str,
+   icon_size: u64,
+   size: u64,
+   space: u64,
+   element: &str,
+   color: [f32; 4],
+) -> Option<gpui::RawAnyElement> {
+   if !gpui::supports_hover_style() {
+      return None;
+   }
+   let mut over = gpui::raw_div()?;
+   gpui::style_div(&mut over, |s| {
+      s.set(s.at.position, gpui::POSITION_ABSOLUTE);
+      s.lengths(&s.at.inset, gpui::gpui_px(0.0));
+      s.lengths(&s.at.size, size);
+      s.lengths(&s.at.padding, space);
+      s.float(s.at.opacity, 0.0);
+   });
+   gpui::push_any(&mut over, &mut gpui::svg_any(icon, icon_size, color)?);
+   let id = gpui::intern_str(&format!("{element}-hover"));
+   gpui::hover_style(&mut over, id, |s| s.float(s.at.opacity, 1.0)).then(|| gpui::div_any(over))?
+}
+
 /// `button` as an icon in a box of its own, with its label as the tooltip.
 fn drawn(button: &HeaderButton, place: Place) -> Option<gpui::RawDiv> {
    let icon = match button.art {
@@ -540,8 +569,13 @@ fn drawn(button: &HeaderButton, place: Place) -> Option<gpui::RawDiv> {
    } else {
       colors.icon
    };
-   let mut icon = gpui::svg_any(icon, icon_size, color)?;
-   gpui::push_any(&mut cell, &mut icon);
+   let mut plain = gpui::svg_any(icon, icon_size, color)?;
+   gpui::push_any(&mut cell, &mut plain);
+   if let Some((name, fallback)) = button.hover
+      && let Some(mut over) = tinted(icon, icon_size, size, space, element, popout::token(name, fallback))
+   {
+      gpui::push_any(&mut cell, &mut over);
+   }
    gpui::pointing(&mut cell);
    // Ids start at 1, so the data pointer is never null.
    modal::listen_mouse_down(
@@ -639,17 +673,17 @@ unsafe fn pressed(
          return;
       }
       // SAFETY: GPUI hands listeners its live MouseDownEvent.
-      let taken = unsafe { ContextButton::of(event) }.is_some_and(|mouse| {
-         surface::button_context(id, &ContextPress {
-            place: ButtonPlace::Header,
-            mouse,
-            channel: None,
-            message: None,
-         })
-      });
-      if !taken {
+      let Some(mouse) = (unsafe { ContextButton::of(event) }) else {
          let _ = worker().send(id);
-      }
+         return;
+      };
+      // One no one takes does nothing, as on Discord's own buttons.
+      surface::button_context(id, &ContextPress {
+         place: ButtonPlace::Header,
+         mouse,
+         channel: None,
+         message: None,
+      });
    });
 }
 
@@ -662,7 +696,9 @@ fn add(toolbar: *mut u8, button: &HeaderButton, cx: *mut c_void) {
    };
    // Discord's builder draws only its own icons, and always gives its button a
    // tooltip, which would lie over the button's own open menu.
-   if (button.art.is_some() || crate::plugin_menu::open_under(button.id))
+   if (button.art.is_some()
+      || button.hover.is_some()
+      || crate::plugin_menu::open_under(button.id))
       && gpui::layout().is_some_and(|gpui| gpui.div.size == TOOLBAR_SIZE.load(Ordering::Acquire))
       && let Some(cell) = drawn(button, Place::Channel)
    {

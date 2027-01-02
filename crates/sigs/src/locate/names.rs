@@ -259,6 +259,116 @@ pub fn member_args(ix: &Index<'_>, func: usize) -> Found<MemberArgs> {
    )
 }
 
+/// Where a member row's name style says there is nothing to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MemberStyle {
+   /// The tag byte of the font effect and its colors, [`NO_EFFECT`] for none.
+   pub effect: usize,
+   /// The font's byte, [`NO_FONT`] for the app's own.
+   pub font:   usize,
+}
+
+/// What the style's first word is without a role's gradient.
+pub const NO_GRADIENT: u64 = u64::MAX;
+pub const NO_EFFECT: u8 = 2;
+pub const NO_FONT: u8 = 0xFF;
+
+/// Locates [`MemberStyle`] of name builder `func`, which takes the style's
+/// address third. The builder asks for the gradient, the effect and the font
+/// each once, and reads nothing else of the style without them.
+#[cfg(desktop_locators)]
+pub fn member_style(ix: &Index<'_>, func: usize) -> Found<MemberStyle> {
+   use crate::locate::{
+      arg_offset,
+      regs_of,
+      seeded_steps,
+   };
+   /// Whether the gradient fades, after its three words.
+   const FADES: isize = 0x18;
+   /// From the effect's fields to its tag.
+   const FIELDS: [isize; 3] = [-0x10, -8, -4];
+
+   let style = ix.isa.arg(2).ok_or("no argument registers")?;
+   let steps = seeded_steps(ix, ix.func(func)?.flat_steps(), &[(style, 0)]);
+   let regs = regs_of(ix, &steps);
+   let mut bytes = [None::<isize>; 32];
+   let (mut gradient, mut effects, mut fonts) = (0, Vec::new(), Vec::new());
+   let mut read = std::collections::BTreeSet::new();
+   for (step, regs) in steps.iter().zip(&regs) {
+      let field = |base: Reg, offset: isize| Some(arg_offset(regs[usize::from(base)])? + offset);
+      if let Op::Cmp { reg, value } = step.op
+         && let Some(at) = bytes.get(usize::from(reg)).copied().flatten()
+      {
+         if value & 0xFF == u64::from(NO_FONT) {
+            fonts.push(at);
+         } else if value == u64::from(NO_EFFECT) {
+            effects.push(at);
+         }
+      }
+      let called = if flow::calls(step) { ix.isa.caller_saved() } else { 0 };
+      for (reg, byte) in bytes.iter_mut().enumerate() {
+         if (step.writes | called) & 1 << reg != 0 {
+            *byte = None;
+         }
+      }
+      match step.op {
+         Op::CmpMem {
+            base,
+            offset,
+            size,
+            value,
+         } => {
+            let at = field(base, offset);
+            read.extend(at);
+            gradient += usize::from(at == Some(0) && size == 8 && value == NO_GRADIENT);
+         },
+         Op::Load {
+            reg,
+            base,
+            offset,
+            size,
+         } => {
+            let at = field(base, offset);
+            read.extend(at);
+            if size == 1
+               && let Some(byte) = bytes.get_mut(usize::from(reg))
+            {
+               *byte = at;
+            }
+         },
+         _ => {
+            if let Some(load) = step.untraced_load
+               && let Some(at) = arg_offset(regs[usize::from(load.base)])
+            {
+               let (offset, _) = load.span.ok_or("a style read at no set place")?;
+               read.insert(at + offset);
+            }
+         },
+      }
+   }
+   effects.sort_unstable();
+   effects.dedup();
+   fonts.sort_unstable();
+   fonts.dedup();
+   let effect = one("name style effect", &effects)?;
+   let font = one("name style font", &fonts)?;
+   let known = FIELDS
+      .iter()
+      .map(|field| effect + field)
+      .chain([0, FADES, effect, font])
+      .collect::<std::collections::BTreeSet<_>>();
+   if gradient != 1 || read != known {
+      return Err(format!(
+         "name style: asks for {gradient} gradients and reads {read:x?}, not {known:x?}"
+      ));
+   }
+   let at = |field: isize| usize::try_from(field).map_err(|err| err.to_string());
+   Ok(MemberStyle {
+      effect: at(effect)?,
+      font:   at(font)?,
+   })
+}
+
 /// What was proven of either argument, or why neither could be.
 fn both(name: Found<bool>, color: Found<bool>) -> Found<MemberArgs> {
    match (name, color) {
@@ -431,6 +541,53 @@ pub fn reply_name(ix: &Index<'_>) -> Found<ReplyName> {
 #[cfg(test)]
 mod tests {
    use super::both;
+
+   #[cfg(desktop_locators)]
+   #[test]
+   fn a_call_ends_what_a_register_had_of_a_style() {
+      use super::{
+         MemberStyle,
+         member_style,
+      };
+      use crate::index::{
+         Index,
+         Isa,
+         test_image::{
+            BASE,
+            macho,
+         },
+      };
+
+      let find = |between: &[u8]| {
+         let code = [
+            &[
+               0xC3, // another function
+               0x49, 0x83, 0x38, 0xFF, // cmp qword [r8], -1
+               0x41, 0x8B, 0x40, 0x18, // mov eax, [r8+18h]
+               0x49, 0x8B, 0x40, 0x60, // mov rax, [r8+60h]
+               0x41, 0x8B, 0x40, 0x68, // mov eax, [r8+68h]
+               0x41, 0x8B, 0x40, 0x6C, // mov eax, [r8+6Ch]
+               0x41, 0x0F, 0xB6, 0x48, 0x70, // movzx ecx, byte [r8+70h]
+               0x83, 0xF9, 2, // cmp ecx, 2
+               0x41, 0x0F, 0xB6, 0x80, 0x80, 1, 0, 0, // movzx eax, byte [r8+180h]
+            ][..],
+            between,
+            &[0x3C, 0xFF, 0xC3], // cmp al, 0FFh; ret
+         ]
+         .concat();
+         let image = macho(code, &[1, 1]);
+         member_style(&Index::new(&image, Isa::X86_64 { win64: true }), BASE + 1)
+      };
+      assert_eq!(
+         find(&[]),
+         Ok(MemberStyle {
+            effect: 0x70,
+            font:   0x180,
+         })
+      );
+      // call the other one, whose answer is no font
+      assert!(find(&[0xE8, 0xD6, 0xFF, 0xFF, 0xFF]).is_err());
+   }
 
    #[test]
    fn a_function_that_cannot_be_read_fails_only_where_nothing_is_proven() {

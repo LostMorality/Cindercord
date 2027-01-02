@@ -188,7 +188,7 @@ pub fn wanted() -> bool {
 
 /// The message and the emoji in a reaction's name. Its count, its glow and
 /// the row they are in are named alike, with a word before the message.
-fn named(name: &[u8]) -> Option<(u64, &str)> {
+pub fn named(name: &[u8]) -> Option<(u64, &str)> {
    let (message, key) = std::str::from_utf8(name)
       .ok()?
       .strip_prefix("reaction-")?
@@ -463,20 +463,20 @@ mod tests {
 
    #[test]
    fn only_the_reaction_itself_is_one() {
-      let custom = b"reaction-1583262653936312490-1470190733901303859-n";
+      let custom = b"reaction-1583000000000000001-1470000000000000001-n";
       assert_eq!(
          named(custom),
-         Some((1_583_262_653_936_312_490, "1470190733901303859-n"))
+         Some((1_583_000_000_000_000_001, "1470000000000000001-n"))
       );
       assert_eq!(
-         named("reaction-1583262653936312490-\u{1F44D}-n".as_bytes()),
-         Some((1_583_262_653_936_312_490, "\u{1F44D}-n"))
+         named("reaction-1583000000000000001-\u{1F44D}-n".as_bytes()),
+         Some((1_583_000_000_000_000_001, "\u{1F44D}-n"))
       );
       for other in [
-         &b"reaction-count-1583262653936312490-1"[..],
-         b"reaction-bar-1583262653936312490",
-         b"reaction-add-1583262653936312490",
-         b"reaction-1583262653936312490-",
+         &b"reaction-count-1583000000000000001-1"[..],
+         b"reaction-bar-1583000000000000001",
+         b"reaction-add-1583000000000000001",
+         b"reaction-1583000000000000001-",
          b"reaction-1-2",
          b"super-reaction-toggle-1",
       ] {

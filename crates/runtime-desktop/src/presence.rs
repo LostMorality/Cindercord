@@ -126,6 +126,9 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
       "set-voice-state" if crate::gateway_requests::hooked() => {
          crate::gateway_requests::resend_voice(call.args).map(|()| "null".to_owned())
       },
+      "reconnect" if crate::gateway_requests::hooked() => {
+         Ok(crate::gateway_requests::renew().to_string())
+      },
       "exit-idle" if crate::idle_timeout::ready() => {
          crate::idle_timeout::exit_idle();
          Ok("null".to_owned())
@@ -502,6 +505,7 @@ mod tests {
          "send-presence",
          "set-voice-state",
          "request-members",
+         "reconnect",
       ] {
          let refused = call(&SurfaceCall {
             plugin: "test",

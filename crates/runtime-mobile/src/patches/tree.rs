@@ -115,7 +115,7 @@ pub fn show_tab(tab: ContributionId, user: u64, id: u64, page: &PageSpec) {
    });
    queue(Job::Evaluated(tab, place, Outcome::Tree {
       page: phone,
-      root: page.root.clone(),
+      root: Box::new(page.root.clone()),
    }));
 }
 
@@ -124,7 +124,7 @@ pub fn update(id: u64, page: &PageSpec) {
       Some((phone, Some((tab, place)))) => {
          queue(Job::Evaluated(tab, place, Outcome::Tree {
             page: phone,
-            root: page.root.clone(),
+            root: Box::new(page.root.clone()),
          }));
       },
       Some((phone, None)) => {

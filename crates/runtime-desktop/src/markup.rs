@@ -64,6 +64,7 @@ pub struct Dress {
    /// Theme colors or `#rrggbb` behind the text and along its left edge.
    pub fill:   Option<String>,
    pub edge:   Option<String>,
+   pub chip:   Option<phoenix_runtime::Chip>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -77,6 +78,8 @@ pub struct PieceDress {
    pub tip:    Option<crate::gpui::Tip>,
    /// The name a press on it reports, see [`crate::double_click::listen_piece`].
    pub press:  Option<String>,
+   /// Its color also washes over its emojis.
+   pub wash:   bool,
 }
 
 impl PieceDress {
@@ -136,6 +139,7 @@ pub fn prepare_pieces(
    pieces: Vec<(&str, PieceDress)>,
    fill: Option<String>,
    edge: Option<String>,
+   chip: Option<phoenix_runtime::Chip>,
    message_id: u64,
 ) -> Option<Arc<Prepared>> {
    if pieces
@@ -155,6 +159,7 @@ pub fn prepare_pieces(
       owners,
       fill,
       edge,
+      chip,
    };
    Some(finish(markup, Some(dress), &whole, message_id))
 }
@@ -255,6 +260,44 @@ fn finish(
    })
 }
 
+/// `runs` as one version of message `message_id`.
+pub fn prepare_runs(runs: &[phoenix_runtime::Run], message_id: u64) -> Option<Arc<Prepared>> {
+   // One plain run is a whole text, whose markdown goes across it.
+   if let [run] = runs
+      && run.color.is_none()
+   {
+      return prepare(&run.text, message_id);
+   }
+   let pieces = runs
+      .iter()
+      .map(|run| {
+         (run.text.as_str(), PieceDress {
+            color: run.color.clone(),
+            wash: run.color.is_some(),
+            ..PieceDress::default()
+         })
+      })
+      .collect();
+   prepare_pieces(pieces, None, None, None, message_id)
+}
+
+/// [`prepare_runs`] for a dialog, kept as [`prepare_dialog`] keeps its texts.
+pub fn prepare_dialog_runs(runs: &[phoenix_runtime::Run]) -> Option<Arc<Prepared>> {
+   type Kept = HashMap<Vec<phoenix_runtime::Run>, Arc<Prepared>>;
+   static PREPARED: LazyLock<Mutex<Kept>> = LazyLock::new(Mutex::default);
+   let mut held = PREPARED.lock().unwrap_or_else(PoisonError::into_inner);
+   if let Some(prepared) = held.get(runs) {
+      return Some(Arc::clone(prepared));
+   }
+   let prepared = prepare_runs(runs, 0)?;
+   if held.len() >= 256 {
+      held.clear();
+   }
+   held.insert(runs.to_vec(), Arc::clone(&prepared));
+   drop(held);
+   Some(prepared)
+}
+
 /// `text` prepared for a plugin's dialog, which has no message or server.
 /// Dialogs redraw every frame, so each text is parsed and its names read once.
 pub fn prepare_dialog(text: &str) -> Option<Arc<Prepared>> {
@@ -275,10 +318,15 @@ pub fn prepare_dialog(text: &str) -> Option<Arc<Prepared>> {
 
 /// The server of message `id` from the row that drew it last.
 fn live_guild(id: u64) -> Server {
-   live_server(id).unwrap_or(Server::Unknown)
+   live_server(id, |channel| {
+      let state = phoenix_runtime::state()?;
+      let database = phoenix_runtime::store::database(&state.files_dir()).ok()?;
+      Some(markup::channel_guild(&database, channel).map_or(Server::Direct, Server::In))
+   })
+   .unwrap_or(Server::Unknown)
 }
 
-pub fn live_server(id: u64) -> Option<Server> {
+pub fn live_server(id: u64, resolve: impl FnOnce(u64) -> Option<Server>) -> Option<Server> {
    #[derive(serde::Deserialize)]
    struct Placed {
       channel_id: Option<String>,
@@ -289,10 +337,7 @@ pub fn live_server(id: u64) -> Option<Server> {
    if let Some(guild) = placed.guild_id.and_then(|guild| guild.parse().ok()) {
       return Some(Server::In(guild));
    }
-   let channel = placed.channel_id?.parse().ok()?;
-   let state = phoenix_runtime::state()?;
-   let database = phoenix_runtime::store::database(&state.files_dir()).ok()?;
-   Some(markup::channel_guild(&database, channel).map_or(Server::Direct, Server::In))
+   resolve(placed.channel_id?.parse().ok()?)
 }
 
 /// The local clock, in the language and hour cycle of the account once Discord
@@ -414,6 +459,35 @@ fn spoiler_reveals_follow_the_same_text_and_position_across_redraws() {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn runs_keep_their_colors_and_wash_their_emojis() {
+      let run = |text: &str, color: Option<&str>| {
+         phoenix_runtime::Run {
+            text:  text.to_owned(),
+            color: color.map(str::to_owned),
+         }
+      };
+      let drawn = prepare_runs(
+         &[
+            run("see you ", None),
+            run("soon", Some("#f47068")),
+            run("<:wave:1583000000000000001>", Some("#85e89d")),
+         ],
+         0,
+      )
+      .expect("draws");
+      let dress = drawn.dress.as_ref().expect("dressed");
+      let color = |span| dress.piece(0, span).and_then(PieceDress::color);
+      assert_eq!([color(0), color(1), color(2)], [
+         None,
+         Some(0xFFF4_7068),
+         Some(0xFF85_E89D)
+      ]);
+      assert!(dress.piece(0, 2).is_some_and(|piece| piece.wash));
+      // A whole text keeps the markdown that goes across it.
+      assert!(prepare_runs(&[run("**bold**", None)], 0).is_some_and(|text| text.dress.is_none()));
+   }
 
    fn text(markup: &Markup) -> Vec<String> {
       markup

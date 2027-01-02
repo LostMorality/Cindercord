@@ -4,7 +4,10 @@
 mod words;
 
 use std::{
-   cell::RefCell,
+   cell::{
+      Cell,
+      RefCell,
+   },
    collections::HashSet,
    fmt::Write as _,
 };
@@ -40,6 +43,7 @@ use sunbird::plugin::{
    stores::drawn_message,
    surfaces::{
       Listener,
+      call,
       listen,
    },
    types::Place,
@@ -51,7 +55,10 @@ use sunbird::plugin::{
 };
 use sunbird_sdk::{
    Decoration,
+   DecorationPart,
+   DecorationParts,
    DecorationsKind,
+   DecorationsOp,
    Event,
    Pin,
    PinPlace,
@@ -66,10 +73,17 @@ const ON_CLICK: &str = "onClick";
 const MOST: usize = 500;
 /// What Discord names the box around a message's text, before its id.
 const BOX: &str = "message-content-";
-/// Discord can't blur text, so it fades until it can't be read, on a patch
+/// Where the host can't blur text it fades until it can't be read, on a patch
 /// that shows there is something.
 const COVERED: &str = "opacity: 0.06; background: #808080; border-radius: 4px;";
 const SHOWN: &str = "opacity: 1; background: #00000000;";
+/// What the original's class says, on the text and the pictures in it. The
+/// host lifts it while the message paints with a whole percent of opacity,
+/// which is how it hears of the pointer.
+const FILTER: &str = "filter: blur(5px) brightness(30%);";
+const CLEAR: &str = "filter: blur(0px) brightness(100%);";
+const AWAY: &str = "opacity: 0.998;";
+const OVER: &str = "opacity: 1;";
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
@@ -102,6 +116,8 @@ thread_local! {
    static WORDS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
    static STATE: RefCell<State> = RefCell::default();
    static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
+   /// Whether the host blurs text. Without that it fades until it can't be read.
+   static BLURS: Cell<bool> = const { Cell::new(false) };
 }
 
 fn load() -> Vec<String> {
@@ -179,6 +195,21 @@ fn on_click() -> bool {
    matches!(settings::get(ON_CLICK), settings::Value::Switch(true))
 }
 
+/// The rules where the host can blur text. `bared` are the ones a click
+/// showed, which ease to their own look.
+fn blurred(covered: &[u64], bared: &[u64], hover: bool) -> String {
+   let mut css = String::new();
+   let every = covered.iter().map(|id| (id, FILTER)).chain(bared.iter().map(|id| (id, CLEAR)));
+   for (id, filter) in every {
+      let _ = writeln!(css, "#{BOX}{id} {{ {AWAY} }}");
+      if hover {
+         let _ = writeln!(css, "#{BOX}{id}:hover {{ {OVER} }}");
+      }
+      let _ = writeln!(css, "#{BOX}{id}::text, #{BOX}{id}::image {{ {filter} }}");
+   }
+   css
+}
+
 fn css(covered: &[u64], hover: bool) -> String {
    let mut css = String::new();
    for id in covered {
@@ -204,9 +235,26 @@ fn cover() {
       (covered, state.rules.take(), state.presses.take())
    });
 
-   let wanted = css(&covered, !click);
+   let blurs = BLURS.get();
+   let bared = if click && blurs {
+      STATE.with_borrow(|state| {
+         state
+            .flagged
+            .iter()
+            .filter(|id| state.revealed.contains(id))
+            .copied()
+            .collect::<Vec<_>>()
+      })
+   } else {
+      Vec::new()
+   };
+   let wanted = if blurs {
+      blurred(&covered, &bared, !click)
+   } else {
+      css(&covered, !click)
+   };
    let kept = rules.filter(|(held, _)| *held == wanted);
-   let rules = if covered.is_empty() || kept.is_some() {
+   let rules = if wanted.is_empty() || kept.is_some() {
       kept
    } else {
       match element_rules(&wanted) {
@@ -229,6 +277,8 @@ fn cover() {
       inset: [Some(0.0); 4],
       fill: true,
       background: Some("#808080"),
+      // Over a blurred text it is there for the click alone.
+      fade: blurs.then_some([[0.0, 0.0], [1.0, 0.0]]),
       press: true,
       ..Pin::default()
    }
@@ -273,6 +323,12 @@ struct ContentWarning;
 impl Plugin for ContentWarning {
    async fn init() -> Result<(), String> {
       WORDS.set(load());
+      let parts = call(
+         Surface::Decorations.name(),
+         DecorationsOp::Supports.name(),
+         "null",
+      );
+      BLURS.set(parts.is_ok_and(|parts| DecorationParts::new(parts).has(DecorationPart::TextBlur)));
       let embedded = words::embed(FLAGGED).is_ok();
       define_page(&[
          Field {

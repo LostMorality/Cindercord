@@ -1,6 +1,8 @@
 //! Port of Vencord's SpotifyShareCommands by katlyn.
 //! https://github.com/Vendicated/Vencord/tree/main/src/plugins/spotifyShareCommands
 
+mod player;
+
 use std::cell::RefCell;
 
 use exports::sunbird::plugin::gateway_send_handler::Verdict;
@@ -55,8 +57,8 @@ impl Share {
    }
 }
 
-/// The song Discord last told Spotify plays. A local file has no ids.
-#[derive(Debug, Default, PartialEq, Eq)]
+/// The song Spotify plays. A local file has no ids.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Track {
    id:     Option<String>,
    album:  Option<String>,
@@ -77,6 +79,8 @@ impl Track {
 thread_local! {
    static COMMANDS: RefCell<Vec<Command>> = const { RefCell::new(Vec::new()) };
    static HOOK: RefCell<Option<SendHook>> = const { RefCell::new(None) };
+   /// The song Discord last sent as the account's status, for when Spotify
+   /// can't be asked.
    static PLAYING: RefCell<Option<Track>> = const { RefCell::new(None) };
    static SAID: RefCell<Vec<LocalMessage>> = const { RefCell::new(Vec::new()) };
 }
@@ -125,7 +129,7 @@ struct SpotifyShareCommands;
 
 #[sunbird_sdk::plugin(
    platform: "desktop",
-   grants: [gateway_send, messages],
+   grants: [discord_read, gateway_send, http, messages],
    description: "Share your current Spotify track, album or artist via slash command (/track, /album, /artist)",
    version: "1.0.0",
    author: "katlyn",
@@ -173,15 +177,21 @@ impl Plugin for SpotifyShareCommands {
    }
 
    async fn command_with(share: Share, arguments: Vec<Argument>, place: Place) -> Outcome {
-      let link = PLAYING.with_borrow(|playing| {
-         let Some(track) = playing else {
-            return Err("You're not listening to any music.");
-         };
-         let id = track
-            .id_of(share)
-            .ok_or("Failed to find the track on spotify.")?;
-         Ok(format!("https://open.spotify.com/{}/{id}", share.name()))
-      });
+      let playing = match player::track().await {
+         Ok(playing) => playing,
+         Err(err) => {
+            write(Level::Warn, &format!("can't ask Spotify what plays: {err}"));
+            PLAYING.with_borrow(Clone::clone)
+         },
+      };
+      let link = playing
+         .ok_or("You're not listening to any music.")
+         .and_then(|track| {
+            let id = track
+               .id_of(share)
+               .ok_or("Failed to find the track on spotify.")?;
+            Ok(format!("https://open.spotify.com/{}/{id}", share.name()))
+         });
       let link = match link {
          Ok(link) => link,
          Err(answer) => return say(place, answer),

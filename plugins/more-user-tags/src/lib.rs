@@ -44,6 +44,7 @@ use sunbird::plugin::{
    },
    stores::{
       Cell,
+      drawn_message,
       sql,
    },
    surfaces::{
@@ -89,7 +90,9 @@ const WATCH_MS: u32 = 700;
 /// After the platform icons and before the owner's crown, as Discord orders
 /// them.
 const TAG_PRIORITY: i32 = 10;
-const WEBHOOK_SCAN: u32 = 25;
+/// Messages remembered at once, and read from the cache in one go.
+const SENT_MAX: usize = 4096;
+const SENT_READ: usize = 50;
 
 /// Discord's own APP tag wherever it draws one, which ours don't share.
 const BOT_TAG: &str = "#app-tag { display: none; }";
@@ -159,6 +162,7 @@ const TAGS: [TagDef; 7] = [
 enum Hook {
    Author,
    Members,
+   Header,
    Load,
    Watch,
    Messages,
@@ -192,10 +196,11 @@ struct Overwrite {
    deny:  u64,
 }
 
-/// What the cached messages said about a webhook author.
-#[derive(Clone, Copy, Default)]
-struct WebhookSeen {
-   direct:   bool,
+/// A message a webhook sent.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WebhookSent {
+   author:   u64,
+   /// It came from a channel this one follows.
    followed: bool,
 }
 
@@ -221,10 +226,11 @@ struct State {
    /// Role ids per `(guild, user)`, `None` when the cache has no member row.
    members:  HashMap<(u64, u64), Option<Vec<u64>>>,
    bots:     HashMap<u64, bool>,
-   webhooks: HashMap<u64, WebhookSeen>,
-   /// Users whose channel was scanned for webhook messages, per `(channel,
-   /// user)`.
-   scanned:  HashSet<(u64, u64)>,
+   /// Authors that are webhooks, whose tag goes by the message.
+   webhooks: HashSet<u64>,
+   /// What was read of each message, `None` for one no webhook sent.
+   sent:     HashMap<u64, Option<WebhookSent>>,
+   unread:   Vec<(u64, u64)>,
    /// The tag last picked per `(guild, user, in chat)`, shown while what it
    /// depends on is read again, so it doesn't blink.
    picked:   HashMap<(u64, u64, bool), Option<usize>>,
@@ -235,6 +241,7 @@ struct State {
 
 struct Held {
    author:   Option<Decorator>,
+   headers:  Option<Decorator>,
    members:  Option<Decorator>,
    /// The `profile` surface's nickname-icons hook, where the host has one.
    profile:  Option<Listener>,
@@ -380,6 +387,24 @@ fn invalidate(user: Option<u64>) {
       for decorator in [&held.author, &held.members].into_iter().flatten() {
          decorator.invalidate(user);
       }
+      if let Some(headers) = &held.headers {
+         match user {
+            None => headers.invalidate(None),
+            Some(user) => {
+               let sent = STATE.with_borrow(|state| {
+                  state
+                     .sent
+                     .iter()
+                     .filter(|(_, sent)| sent.is_some_and(|sent| sent.author == user))
+                     .map(|(message, _)| *message)
+                     .collect::<Vec<_>>()
+               });
+               for message in sent {
+                  headers.invalidate(Some(message));
+               }
+            },
+         }
+      }
       let shown = user.is_none_or(|user| held.profiled.contains(&user));
       (held.profile.is_some() && shown).then_some(())
    });
@@ -410,7 +435,7 @@ fn nickname_icons(payload: &str) -> Option<String> {
          held.profiled.insert(user);
       }
    });
-   let rendered = render_for(user, false)?;
+   let rendered = render_for(user, false, None)?;
    let text = rendered
       .pieces
       .into_iter()
@@ -475,8 +500,14 @@ enum Lookup {
    Missing,
 }
 
-/// The index into `TAGS` that `user` gets at `place`.
-fn pick(place: Spot, user: u64, in_chat: bool, options: &Options) -> Lookup {
+/// The index into `TAGS` that `user` gets at `place`, or their message `sent`.
+fn pick(
+   place: Spot,
+   user: u64,
+   in_chat: bool,
+   sent: Option<WebhookSent>,
+   options: &Options,
+) -> Lookup {
    let Some(guild_id) = place.guild else {
       return Lookup::Known(None);
    };
@@ -491,7 +522,7 @@ fn pick(place: Spot, user: u64, in_chat: bool, options: &Options) -> Lookup {
          return Lookup::Known(None);
       };
       if let Some(channel) = place.channel
-         && (!state.channels.contains_key(&channel) || !state.scanned.contains(&(channel, user)))
+         && !state.channels.contains_key(&channel)
       {
          return Lookup::Missing;
       }
@@ -505,7 +536,6 @@ fn pick(place: Spot, user: u64, in_chat: bool, options: &Options) -> Lookup {
       let roles = member.as_deref().unwrap_or(&[]);
       let perms = permissions(guild_id, guild, user, roles, overwrites);
       let owner = guild.owner == user;
-      let webhook = state.webhooks.get(&user).copied().unwrap_or_default();
       for (index, (tag, setting)) in TAGS.iter().zip(&options.tags).enumerate() {
          if in_chat && !setting.in_chat || !in_chat && !setting.in_lists {
             continue;
@@ -518,7 +548,7 @@ fn pick(place: Spot, user: u64, in_chat: bool, options: &Options) -> Lookup {
          let hit = match tag.rule {
             // Only a message tells a webhook from a bot, so lists and profiles never show it.
             Rule::Webhook => {
-               in_chat && (webhook.direct || webhook.followed && options.followed_webhooks)
+               sent.is_some_and(|sent| !sent.followed || options.followed_webhooks)
             },
             Rule::Owner => owner,
             Rule::Permissions(mask) => perms & mask != 0,
@@ -531,16 +561,42 @@ fn pick(place: Spot, user: u64, in_chat: bool, options: &Options) -> Lookup {
    })
 }
 
-fn render_for(user: u64, in_chat: bool) -> Option<Rendered> {
+/// The tag of message `id`, where a webhook sent it.
+fn render_sent(id: u64) -> Option<Rendered> {
+   let known = STATE.with_borrow(|state| state.sent.get(&id).copied());
+   if known.is_none() {
+      // A chat beside the open one draws its messages too.
+      let channel = drawn_message(id)
+         .and_then(|message| message.channel())
+         .or_else(|| here().channel)?;
+      STATE.with_borrow_mut(|state| {
+         if state.sent.len() >= SENT_MAX {
+            state.sent.clear();
+         }
+         // Holds its place, so it is read once.
+         state.sent.insert(id, None);
+         state.unread.push((channel, id));
+         if state.unread.len() == 1 {
+            defer(Hook::Header.into(), id);
+         }
+      });
+   }
+   let sent = known.flatten()?;
+   render_for(sent.author, true, Some(sent))
+}
+
+fn render_for(user: u64, in_chat: bool, sent: Option<WebhookSent>) -> Option<Rendered> {
    if user < MIN_SNOWFLAKE {
       return None;
    }
    let place = here();
    let guild = place.guild?;
    let options = options();
-   let index = match pick(place, user, in_chat, &options) {
+   let index = match pick(place, user, in_chat, sent, &options) {
       Lookup::Known(index) => {
-         STATE.with_borrow_mut(|state| state.picked.insert((guild, user, in_chat), index));
+         if sent.is_none() {
+            STATE.with_borrow_mut(|state| state.picked.insert((guild, user, in_chat), index));
+         }
          index
       },
       Lookup::Missing => {
@@ -765,59 +821,80 @@ fn webhook_message(message: &Value) -> Option<bool> {
    (discriminator.as_deref() == Some("0000")).then(|| is_followed(message))
 }
 
-fn note_webhook(state: &mut State, user: u64, followed: bool) {
-   let seen = state.webhooks.entry(user).or_default();
-   if followed {
-      seen.followed = true;
-   } else {
-      seen.direct = true;
-   }
+/// The id of `message`, and who sent it as a webhook if one did.
+fn sent_by(message: &Value) -> Option<(u64, Option<WebhookSent>)> {
+   let id = message.get("id")?.unsigned()?;
+   let sent = webhook_message(message).and_then(|followed| {
+      Some(WebhookSent {
+         author: message.get("author")?.get("id")?.unsigned()?,
+         followed,
+      })
+   });
+   Some((id, sent))
 }
 
-async fn scan_webhooks(channel: u64, user: u64) -> Result<(), String> {
-   let rows = sql(
-      format!(
-         "SELECT CAST(v AS TEXT) FROM messages WHERE k > ? AND k < ? AND json_extract(CAST(v AS \
-          TEXT), '$.author.id') = ? AND json_extract(CAST(v AS TEXT), '$.webhook_id') IS NOT NULL \
-          LIMIT {WEBHOOK_SCAN}"
-      ),
-      vec![
-         format!("{channel:020}:"),
-         format!("{channel:020};"),
-         user.to_string(),
-      ],
-   )
-   .await?;
-   let found: Vec<bool> = rows
-      .rows
-      .iter()
-      .filter_map(|row| text_cell(row.first()))
-      .filter_map(|text| Value::parse(&text))
-      .filter_map(|message| webhook_message(&message))
-      .collect();
-   STATE.with_borrow_mut(|state| {
-      for followed in found {
-         note_webhook(state, user, followed);
+/// Notes it, and tells whether its author was not known as a webhook.
+fn note_sent(state: &mut State, id: u64, sent: Option<WebhookSent>) -> bool {
+   state.sent.insert(id, sent);
+   sent.is_some_and(|sent| state.webhooks.insert(sent.author))
+}
+
+/// Reads the messages drawn since the last time, which webhooks may have sent.
+async fn read_sent() {
+   let unread = STATE.with_borrow_mut(|state| std::mem::take(&mut state.unread));
+   for some in unread.chunks(SENT_READ) {
+      let slots = vec!["?"; some.len()].join(",");
+      let keys = some
+         .iter()
+         .map(|(channel, id)| format!("{channel:020}:{id:020}"))
+         .collect();
+      let rows = sql(
+         format!(
+            "SELECT CAST(v AS TEXT) FROM messages WHERE k IN ({slots}) AND json_extract(CAST(v AS \
+             TEXT), '$.webhook_id') IS NOT NULL"
+         ),
+         keys,
+      )
+      .await;
+      let rows = match rows {
+         Ok(rows) => rows.rows,
+         Err(err) => {
+            write(Level::Warn, &format!("reading messages: {err}"));
+            continue;
+         },
+      };
+      for (id, sent) in rows
+         .iter()
+         .filter_map(|row| text_cell(row.first()))
+         .filter_map(|text| sent_by(&Value::parse(&text)?))
+      {
+         let Some(sent) = sent else {
+            continue;
+         };
+         if STATE.with_borrow_mut(|state| note_sent(state, id, Some(sent))) {
+            invalidate(Some(sent.author));
+         } else {
+            HELD.with_borrow(|held| {
+               if let Some(headers) = held.as_ref().and_then(|held| held.headers.as_ref()) {
+                  headers.invalidate(Some(id));
+               }
+            });
+         }
       }
-      state.scanned.insert((channel, user));
-   });
-   Ok(())
+   }
 }
 
 async fn load(place: Spot, user: u64) -> Result<(), String> {
    let Some(guild) = place.guild else {
       return Ok(());
    };
-   let (has_guild, has_member, has_channel, has_scan) = STATE.with_borrow(|state| {
+   let (has_guild, has_member, has_channel) = STATE.with_borrow(|state| {
       (
          state.guilds.contains_key(&guild),
          state.members.contains_key(&(guild, user)),
          place
             .channel
             .is_none_or(|channel| state.channels.contains_key(&channel)),
-         place
-            .channel
-            .is_none_or(|channel| state.scanned.contains(&(channel, user))),
       )
    });
    if !has_guild {
@@ -826,24 +903,10 @@ async fn load(place: Spot, user: u64) -> Result<(), String> {
    if !has_member {
       load_member(guild, user).await?;
    }
-   if let Some(channel) = place.channel {
-      if !has_channel {
-         load_channel(guild, channel).await?;
-      }
-      if !has_scan {
-         // Members are never webhooks, so only strangers cost a scan.
-         let member = STATE.with_borrow(|state| {
-            state
-               .members
-               .get(&(guild, user))
-               .is_some_and(Option::is_some)
-         });
-         if member {
-            STATE.with_borrow_mut(|state| state.scanned.insert((channel, user)));
-         } else {
-            scan_webhooks(channel, user).await?;
-         }
-      }
+   if let Some(channel) = place.channel
+      && !has_channel
+   {
+      load_channel(guild, channel).await?;
    }
    Ok(())
 }
@@ -861,7 +924,6 @@ async fn drain() {
             }
             if let Some(channel) = place.channel {
                state.channels.entry(channel).or_default();
-               state.scanned.insert((channel, user));
             }
          });
       }
@@ -900,7 +962,7 @@ fn on_message(payload: &Payload) {
       .get("author")
       .and_then(|author| author.get("bot"))
       .and_then(|bot| bot.boolean());
-   let webhook = webhook_message(&json);
+   let sent = sent_by(&json);
    let guild = payload.guild();
    let roles = json.get("member").map(|member| role_ids(&member));
    let changed = STATE.with_borrow_mut(|state| {
@@ -908,11 +970,11 @@ fn on_message(payload: &Payload) {
       if let Some(bot) = bot {
          changed |= state.bots.insert(author, bot) != Some(bot);
       }
-      if let Some(followed) = webhook {
-         let before = state.webhooks.get(&author).copied().unwrap_or_default();
-         note_webhook(state, author, followed);
-         let after = state.webhooks[&author];
-         changed |= before.direct != after.direct || before.followed != after.followed;
+      if let Some((id, sent)) = sent {
+         if state.sent.len() >= SENT_MAX {
+            state.sent.clear();
+         }
+         changed |= note_sent(state, id, sent);
       }
       if let (Some(guild), Some(roles)) = (guild, roles) {
          let roles = Some(roles);
@@ -996,7 +1058,8 @@ impl Plugin for MoreUserTags {
       if author.is_err() && members.is_err() {
          return Err("no name decorations in this build".to_owned());
       }
-      for decorator in [&author, &members].into_iter().flatten() {
+      let headers = decorate(Hook::Header.into(), Decoration::MessageHeader.name(), TAG_PRIORITY);
+      for decorator in [&author, &members, &headers].into_iter().flatten() {
          let _ = decorator.set_tag(true);
       }
       let all = Filter {
@@ -1031,6 +1094,7 @@ impl Plugin for MoreUserTags {
       .ok();
       HELD.set(Some(Held {
          author: author.ok(),
+         headers: headers.ok(),
          members: members.ok(),
          profile,
          profiled: HashSet::new(),
@@ -1043,6 +1107,7 @@ impl Plugin for MoreUserTags {
    async fn deferred(tag: Hook, _id: u64) {
       match tag {
          Hook::Load => drain().await,
+         Hook::Header => read_sent().await,
          Hook::Watch => watch().await,
          _ => {},
       }
@@ -1067,7 +1132,9 @@ impl Plugin for MoreUserTags {
       match tag {
          Hook::Author => {
             let hidden = hide_bot_tag();
-            render_for(id, true).or_else(|| {
+            let webhook = STATE.with_borrow(|state| state.webhooks.contains(&id));
+            let tag = (!webhook).then(|| render_for(id, true, None)).flatten();
+            tag.or_else(|| {
                hidden.then(|| {
                   Rendered {
                      pieces: Vec::new(),
@@ -1076,7 +1143,8 @@ impl Plugin for MoreUserTags {
                })
             })
          },
-         Hook::Members => render_for(id, false),
+         Hook::Members => render_for(id, false, None),
+         Hook::Header => render_sent(id),
          _ => None,
       }
    }

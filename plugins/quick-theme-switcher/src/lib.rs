@@ -65,6 +65,13 @@ struct Options {
    )]
    include_local:      bool,
    #[setting(
+      key = "includeOnline",
+      title = "Include Online",
+      description = "Include online themes",
+      default = true
+   )]
+   include_online:     bool,
+   #[setting(
       key = "sortOrder",
       title = "Sort Order",
       description = "Sort method",
@@ -97,10 +104,12 @@ enum Hook {
    Reload,
 }
 
-/// The files in the themes folder and the one that shows.
+/// The files in the themes folder, those of themes added by link apart, and
+/// the one that shows.
 struct Installed {
-   files: Vec<String>,
-   on:    Option<String>,
+   local:  Vec<String>,
+   online: Vec<String>,
+   on:     Option<String>,
 }
 
 #[derive(Default)]
@@ -113,7 +122,9 @@ struct State {
    unsure: bool,
    /// When a shortcut last changed the theme.
    acted:  u64,
+   /// How many local themes there were, and which ones added by link.
    count:  usize,
+   links:  Vec<String>,
    _keys:  Vec<Mounted>,
 }
 
@@ -134,8 +145,9 @@ fn store(op: PluginStoreOp, args: &str) -> Option<Value> {
 /// None when the client couldn't say, which is no reason to forget themes.
 fn installed() -> Option<Installed> {
    let mut found = Installed {
-      files: Vec::new(),
-      on:    None,
+      local:  Vec::new(),
+      online: Vec::new(),
+      on:     None,
    };
    for theme in store(PluginStoreOp::Themes, "{}")?.items() {
       let Some(file) = theme.get("name").and_then(|name| name.text()) else {
@@ -147,7 +159,11 @@ fn installed() -> Option<Installed> {
       if theme.get("enabled").and_then(|on| on.boolean()) == Some(true) {
          found.on = Some(file.clone());
       }
-      found.files.push(file);
+      if theme.get("online").and_then(|online| online.boolean()) == Some(true) {
+         found.online.push(file);
+      } else {
+         found.local.push(file);
+      }
    }
    Some(found)
 }
@@ -166,11 +182,14 @@ fn quoted(text: &str) -> String {
 }
 
 /// The themes to switch between, in the order of the settings.
-fn listed(files: Vec<String>, options: &Options) -> Vec<String> {
-   if !options.include_local {
-      return Vec::new();
+fn listed(found: Installed, options: &Options) -> Vec<String> {
+   let mut themes = Vec::new();
+   if options.include_local {
+      themes.extend(found.local);
    }
-   let mut themes = files;
+   if options.include_online {
+      themes.extend(found.online);
+   }
    let name = |file: &String| file.strip_suffix(".css").unwrap_or(file).to_lowercase();
    match options.sort_order {
       SortOrder::Alphabetical => themes.sort_by_key(name),
@@ -240,10 +259,11 @@ impl State {
    }
 
    fn refresh(&mut self, found: Installed, silent: bool) {
+      let on = found.on.clone();
       let old = self.themes.get(self.at).cloned();
       let count = self.themes.len();
-      self.themes = listed(found.files, &Options::load());
-      self.follow(found.on);
+      self.themes = listed(found, &Options::load());
+      self.follow(on);
       self.at = self
          .place(old.as_ref())
          .or_else(|| self.place(self.on.as_ref()))
@@ -255,18 +275,26 @@ impl State {
 
    fn watch(&mut self) {
       let options = Options::load();
-      if !options.auto_refresh || !options.include_local {
+      if !options.auto_refresh {
          return;
       }
       let Some(found) = installed() else {
          return;
       };
-      let (before, count) = (self.count, found.files.len());
+      let links = std::mem::replace(&mut self.links, found.online.clone()) != found.online;
+      let before = self.count;
+      let count = if options.include_local {
+         found.local.len()
+      } else {
+         before
+      };
       if before != 0 && count != before {
          self.refresh(found, false);
          if options.show_notifications {
             told(&changed(before, count, "local theme"));
          }
+      } else if links {
+         self.refresh(found, false);
       } else {
          self.follow(found.on);
       }
@@ -332,9 +360,16 @@ impl Plugin for QuickThemeSwitcher {
       STATE.with_borrow_mut(|state| {
          state._keys = keys;
          if let Some(found) = found {
-            state.themes = listed(found.files, &Options::load());
-            state.count = state.themes.len();
-            state.follow(found.on);
+            let options = Options::load();
+            let on = found.on.clone();
+            state.count = if options.include_local {
+               found.local.len()
+            } else {
+               0
+            };
+            state.links.clone_from(&found.online);
+            state.themes = listed(found, &options);
+            state.follow(on);
          }
       });
       if watch {
@@ -379,6 +414,7 @@ impl Plugin for QuickThemeSwitcher {
    async fn setting_changed(key: OptionsKey, options: Options) {
       let silent = match key {
          OptionsKey::IncludeLocal => options.include_local,
+         OptionsKey::IncludeOnline => options.include_online,
          OptionsKey::SortOrder => true,
          _ => return,
       };

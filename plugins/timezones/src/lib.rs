@@ -239,7 +239,12 @@ fn system_zone() -> &'static str {
 struct Words {
    text: String,
    long: String,
+   /// It only says that the time is the user's own, slanted and dimmed.
+   own:  bool,
 }
+
+/// How opaque a [`Words::own`] is, in percent.
+const OWN_OPACITY: u8 = 70;
 
 /// The time at `at` for `user`, none without a time zone.
 fn words(user: u64, at: u64, options: &Options) -> Option<Words> {
@@ -254,14 +259,20 @@ fn words(user: u64, at: u64, options: &Options) -> Option<Words> {
       Words {
          text: "local".to_owned(),
          long: format!("{long} (Your local timezone)"),
+         own:  true,
       }
    } else if options.show_timezone_info {
       Words {
          text: format!("{short} {name}"),
          long,
+         own: false,
       }
    } else {
-      Words { text: short, long }
+      Words {
+         text: short,
+         long,
+         own: false,
+      }
    })
 }
 
@@ -311,8 +322,13 @@ fn profile_time(user: u64) -> Option<String> {
    if !TICKING.replace(true) {
       defer(Hook::Tick.into(), 0);
    }
+   let look = if words.own {
+      format!(r#","italic":true,"opacity":{OWN_OPACITY}"#)
+   } else {
+      String::new()
+   };
    Some(format!(
-      r#"[{{"id":"time","label":{},"place":"banner","corner":"bottom-right","tooltip":{}}}]"#,
+      r#"[{{"id":"time","label":{},"place":"banner","corner":"bottom-right","tooltip":{}{look}}}]"#,
       words.text.to_json(),
       words.long.to_json()
    ))
@@ -660,6 +676,8 @@ impl Plugin for Timezones {
       let detail = Detail {
          pieces: &[PieceDetail {
             tooltip: Some(&words.long),
+            italic: words.own,
+            opacity: words.own.then_some(OWN_OPACITY),
             ..PieceDetail::default()
          }],
          after_time: true,

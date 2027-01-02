@@ -1,4 +1,7 @@
-use phoenix_runtime::Look;
+use phoenix_runtime::{
+   Look,
+   Tweak,
+};
 use plugin_harness::{
    App,
    Read,
@@ -60,6 +63,14 @@ scenario!(switches_apply_at_once, |app| {
    app.setting("removeBillingSettings").switch(false);
    assert!(hides(app, "Avatar #decoration"));
    assert!(!hides(app, "#us-Billing"));
+});
+
+scenario!(the_switches_hold_their_tweaks, |app| {
+   assert_eq!(app.tweaks(), [Tweak::AlwaysShowUsername, Tweak::PlainMemberNames]);
+   app.setting("alwaysShowUsername").switch(false);
+   assert_eq!(app.tweaks(), [Tweak::PlainMemberNames]);
+   app.setting("removeDisplayNameStyles").switch(false);
+   assert_eq!(app.tweaks(), []);
 });
 
 scenario!(strips_profiles_of_everyone, |app| {

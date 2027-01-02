@@ -44,12 +44,17 @@ use sunbird::plugin::{
       set_list,
    },
    storage,
+   surfaces::call,
    ui::{
       open_url,
       toast,
    },
 };
-use sunbird_sdk::Api;
+use sunbird_sdk::{
+   Api,
+   PluginStoreOp,
+   Surface,
+};
 
 const API_URL: &str = "apiUrl";
 /// The client mods whose badges show.
@@ -85,10 +90,12 @@ const ART_HOSTS: [&str; 8] = [
    "i.imgur.com",
 ];
 
+type Provider = (&'static str, &'static str, Option<(&'static str, &'static str)>);
+
 /// Each mod with its name on a badge, and where it can be picked its value and
 /// name in the setting. Vencord's and Equicord's always show: Equicord's own
 /// badge plugin, which can't be turned off, draws those.
-const PROVIDERS: [(&str, &str, Option<(&str, &str)>); 18] = [
+const PROVIDERS: [Provider; 18] = [
    (
       "badgevault",
       "BadgeVault",
@@ -125,7 +132,7 @@ const PROVIDERS: [(&str, &str, Option<(&str, &str)>); 18] = [
    ("equicord", "Equicord", None),
 ];
 
-#[derive(sunbird_sdk::FromJson, sunbird_sdk::ToJson)]
+#[derive(Clone, sunbird_sdk::FromJson, sunbird_sdk::ToJson)]
 struct BadgeEntry {
    #[json(rename = "mod", skip_if_none)]
    mod_name: Option<String>,
@@ -453,6 +460,30 @@ fn load_settings() {
    let _ = storage::set(OLD_READ, "true");
 }
 
+/// Whether an entry is from Vencord's or Equicord's donor list, which also has
+/// Equicord's translators. Contributors are on neither.
+fn from_donor_list(entry: &BadgeEntry) -> bool {
+   let text = |field: &Option<String>| field.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+   matches!(text(&entry.mod_name).as_str(), "vencord" | "equicord")
+      && !text(&entry.tooltip).contains("contributor")
+}
+
+/// Whether HideClientBadges is on and wants the donor lists left out.
+fn donors_blocked() -> bool {
+   call(
+      Surface::PluginStore.name(),
+      PluginStoreOp::Shared.name(),
+      "{\"plugin\":\"hide-client-badges\",\"key\":\"blockDonorLists\"}",
+   )
+   .ok()
+   .and_then(|answer| Value::parse(&answer))
+   .is_some_and(|answer| {
+      ["enabled", "value"]
+         .iter()
+         .all(|key| answer.get(key).and_then(|on| on.boolean()) == Some(true))
+   })
+}
+
 fn badges_for(user_id: &str) -> Vec<Badge> {
    let shown = get_list(MODS);
    let api = host_of(&api_url());
@@ -460,6 +491,14 @@ fn badges_for(user_id: &str) -> Vec<Badge> {
       let Some(entries) = state.users.get(user_id) else {
          return vec![];
       };
+      if entries.iter().any(from_donor_list) && donors_blocked() {
+         let entries = entries
+            .iter()
+            .filter(|entry| !from_donor_list(entry))
+            .cloned()
+            .collect::<Vec<_>>();
+         return parse_badges(&entries, shown.as_deref(), api.as_deref());
+      }
       parse_badges(entries, shown.as_deref(), api.as_deref())
    })
 }
@@ -502,7 +541,7 @@ impl UserRoute {
 struct GlobalBadges;
 
 #[sunbird_sdk::plugin(
-   grants: [discord_write, http],
+   grants: [discord_write, http, surfaces],
    description: "Adds global badges from other client mods",
    version: "0.6.0",
    min_sunbird: "2026.12.19.2012",
@@ -519,11 +558,7 @@ impl Plugin for GlobalBadges {
                "Couldn't refetch the badges"
             });
          },
-         JOIN => {
-            if open_url(INVITE).is_err() {
-               toast("Couldn't open the invite");
-            }
-         },
+         JOIN if open_url(INVITE).is_err() => toast("Couldn't open the invite"),
          _ => {},
       }
    }

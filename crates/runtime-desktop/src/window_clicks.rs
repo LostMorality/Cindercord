@@ -26,7 +26,38 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
       },
       #[cfg(x86_desktop)]
       "create-thread" => create_thread(call.args),
+      "message-bounds" => {
+         let message = serde_json::from_str::<serde_json::Value>(call.args)
+            .ok()
+            .and_then(|args| args["message"].as_str()?.parse().ok())
+            .ok_or(SurfaceError::Invalid)?;
+         crate::message_bounds::of(message)
+      },
+      #[cfg(x86_desktop)]
+      "user-panel-width" => {
+         Ok(serde_json::json!(crate::user_panel::nodes::width()).to_string())
+      },
       "panels-under-activity" if crate::user_panel::activity::hooked() => Ok("null".to_owned()),
+      "reduced-motion" => Ok(crate::still::read_now().to_string()),
+      "theme" => Ok(serde_json::json!(crate::mana_theme::discord_theme()).to_string()),
+      "set-theme" => {
+         let args =
+            serde_json::from_str::<serde_json::Value>(call.args).map_err(|_| SurfaceError::Invalid)?;
+         let theme = args["theme"].as_str().ok_or(SurfaceError::Invalid)?;
+         match crate::user_settings::set_theme(theme) {
+            Ok(()) => Ok("null".to_owned()),
+            Err(phoenix_runtime::discord::DiscordError::NotInBuild { .. }) => {
+               Err(unhooked(AREA, "set-theme"))
+            },
+            Err(phoenix_runtime::discord::DiscordError::SettingRefused { .. }) => {
+               Err(SurfaceError::Invalid)
+            },
+            Err(err) => {
+               log::warn!("window: the theme stays: {err}");
+               Err(SurfaceError::Failed)
+            },
+         }
+      },
       op => Err(unhooked(AREA, op)),
    }
 }

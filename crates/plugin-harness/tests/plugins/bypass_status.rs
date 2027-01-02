@@ -105,6 +105,9 @@ scenario!(the_menu_rows_add_and_remove, |app| {
    app.press_menu_row("guild", &context, &["status-guild-bypass"]);
    assert_eq!(label(), "Add Status Bypass");
 
+   let icon = || app.menu_rows("guild", &context)[0]["icon"].to_string();
+   assert!(icon().contains("status-danger") && icon().contains("#ffffff"));
+
    let user = json!({ "user_id": "123456789012345678" });
    let rows = app.menu_rows("user", &user);
    assert_eq!(

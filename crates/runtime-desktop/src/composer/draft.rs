@@ -197,6 +197,7 @@ pub unsafe fn refocus(window: *const c_void, channel: u64) -> bool {
       .rev()
       .find(|pane| pane.channel == channel && pane.focus != 0)
       .map(|pane| pane.focus)
+      .or_else(|| super::fields::focus_of(channel))
    else {
       return false;
    };
@@ -331,6 +332,18 @@ unsafe fn focus_of(pane: usize, app: *mut u8) -> u64 {
    unsafe { state_focus(state(pane, app)) }
 }
 
+/// [`editor_state`] for the fields beside the message box.
+///
+/// # Safety
+///
+/// As for [`editor_state`].
+pub(super) unsafe fn editor_state_of(editor: *const u8, app: *mut u8) -> *mut u8 {
+   FOUND.get().map_or(ptr::null_mut(), |found| {
+      // SAFETY: forwarded from the caller.
+      unsafe { editor_state(found, editor.cast(), app) }
+   })
+}
+
 /// The focus id of the editor whose `Entity<RichTextState>` is at `editor`, 0
 /// when unknown.
 ///
@@ -341,6 +354,33 @@ pub unsafe fn editor_focus(editor: *const u8, app: *mut u8) -> u64 {
    let Some(found) = FOUND.get() else { return 0 };
    // SAFETY: forwarded from the caller.
    unsafe { state_focus(editor_state(found, editor.cast(), app)) }
+}
+
+/// Whether [`window_focus`] and [`editor_focus`] read anything.
+pub fn reads_focus() -> bool {
+   FOUND.get().is_some() && FOCUS.get().is_some()
+}
+
+/// What is picked in the editor whose `Entity<RichTextState>` is at `editor`.
+/// `None` without any, and while an IME composes there.
+///
+/// # Safety
+///
+/// As for [`editor_state`].
+#[cfg(windows)]
+pub unsafe fn editor_picked(
+   editor: *const u8,
+   app: *mut u8,
+) -> Option<crate::modal::field_keys::Picked> {
+   // SAFETY: forwarded from the caller, and the state is live while not null.
+   let (text, start, end) = unsafe {
+      let state = editor_state(FOUND.get()?, editor.cast(), app);
+      if state.is_null() || composing(state) {
+         return None;
+      }
+      text_of(state)?
+   };
+   crate::modal::field_keys::Picked::of(&text, start..end)
 }
 
 /// The focus id of the `RichTextState` at `state`, 0 for null.

@@ -11,24 +11,40 @@
 //! | `insert` | `{text}` | `null` |
 //! | `set-overlay` | `{text: string \| null, tone?, color?} \| {parts: [{text, tone?, color?}]}` with `place?: "over" \| "inside"` | `null` |
 //! | `set-popup` | `{items: [string] \| null, selected?, title?}` | `null` |
-//! | `set-strip` | `{chips: [{text, kind?, hint?}] \| null, place?, anchor?}` | `null` |
+//! | `set-strip` | `{chips: [{text, kind?, hint?, tooltip?}] \| null, place?, anchor?}` | `null` |
+//! | `set-mark` | `{start, text, ms?}` | `null` |
 //! | `set-pager` | `{page, pages} \| {pages: null}` | `null` |
 //! | `set-reply` | `{open: false} \| {mention: bool}` | `null` |
 //! | `hold-tooltip` | `{tag, text, ms?}` | `null` |
 //! | `set-button-text` | `{tag, text, color?}` | `null` |
 //! | `set-upload-button` | `{id, label, icon?, clips?, uploads?: {"<upload>": {label?, icon?}}} \| {id, label: null}` | `null` |
 //! | `uploads` | `{}` | `[{upload, clip}]` |
+//! | `sending-files` | `{channel}` | `[{name, size, file: "<id>" \| null}] \| null` |
+//! | `read-file` | `{file, offset, length}` | base64 |
+//! | `spell-learn` | `{words: [string]}` | `null` |
+//! | `spell-unlearn` | `{words: [string]}` | `null` |
 //! | `sending` | `{}` | `{files, stickers, voice, forward, reply, poll} \| null` |
 //! | `set-hold-shortcut` | `{id, keys: "ctrl+shift+k" \| null}` | `null` |
+//! | `end-edit` | `{}` | `null` |
 //!
 //! Events: `draft-changed`, `key` (filter, `{handled: true}` swallows the
 //! key), `paste` (filter, `{text}` or `{cancel: true}`), `autocomplete`
 //! (filter, `{items: [{id}]}` reorders), `time-mention` (filter,
 //! `{rows}`), `reply` (filter as a reply opens, `{mention?, toggle?}`), `button-context`,
-//! `upload-button` (`{id, upload, clip}`, to the button's plugin), `hold` and
+//! `upload-button` (`{id, upload, clip}`, to the button's plugin),
+//! `custom-status` (`{text, emoji: {id, name} | null, clearAfter}` as the
+//! listener's button `{label, margin?}` in that dialog is pressed), `hold` and
 //! `popup` (`{action: "pick", index, item}` or `{action: "dismiss"}`, to
 //! the popup's plugin; a pager sends `{action: "page", page}` and
 //! `{action: "page-close"}`).
+//!
+//! With `{fields: "all"}` as its options a `draft-changed` or `key` listener
+//! also hears of the other text boxes people write in, and with
+//! `{fields: [name]}` a `draft-changed` listener hears only of the boxes with
+//! those names, focused or not. Such a payload has `field: {id, name, names,
+//! focused}`, whose `id` as the argument `field` has `get-draft`,
+//! `replace-range`, `set-draft`, `set-strip` and `set-popup` act on that box.
+//! A field that lost the focus is told of once more with `focused: false`.
 //!
 //! Offsets are UTF-16, the selection and the draft are the active window's
 //! message box. Filters run on GPUI's thread and block it, so they fire
@@ -55,6 +71,8 @@ use serde_json::{
 
 #[cfg(x86_desktop)]
 use super::popup::Nav;
+#[cfg(x86_desktop)]
+use super::mark;
 use super::popup::{
    self,
    Chip,
@@ -124,6 +142,8 @@ struct Event {
    plugin:  Option<String>,
    /// Where the pressed button of a `button-context` is.
    place:   Option<ButtonPlace>,
+   /// The ids of the listeners told of a field beside the message box.
+   fields:  Option<Vec<u64>>,
    payload: String,
 }
 
@@ -131,6 +151,10 @@ impl Event {
    fn reaches(&self, listener: &SurfaceListener) -> bool {
       self.plugin.as_ref().is_none_or(|plugin| *plugin == listener.plugin)
          && self.place.is_none_or(|place| place.heard(&listener.options))
+         && self.fields.as_ref().map_or_else(
+            || self.kind != "draft-changed" || hears_message_box(listener),
+            |ids| ids.contains(&listener.id),
+         )
    }
 }
 
@@ -160,6 +184,7 @@ fn send(kind: &'static str, plugin: Option<String>, payload: String) {
       kind,
       plugin,
       place: None,
+      fields: None,
       payload,
    });
 }
@@ -225,6 +250,7 @@ fn set_button_text(call: &SurfaceCall<'_>, args: &Value) -> Result<String, Surfa
 }
 
 /// Runs `call`, answering JSON.
+#[expect(clippy::too_many_lines, reason = "one arm per operation")]
 pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
    let args: Value = if call.args.trim().is_empty() {
       Value::Null
@@ -242,6 +268,9 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
    match call.op {
       "get-draft" => {
          draft_ready()?;
+         if let Some(field) = field_of(&args)? {
+            return Ok(field_draft(field));
+         }
          Ok(current().map_or_else(|| "null".to_owned(), |draft| draft.json()))
       },
       "set-draft" => {
@@ -253,10 +282,14 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
             },
             Some(_) => return Err(SurfaceError::Invalid),
          };
-         edit(super::input::Change::Set {
+         let change = super::input::Change::Set {
             text: text("text")?,
             selection,
-         })
+         };
+         match field_of(&args)? {
+            Some(field) => edit_field(field, change),
+            None => edit(change),
+         }
       },
       "replace-range" => {
          draft_ready()?;
@@ -264,11 +297,15 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
          if start > end {
             return Err(SurfaceError::Invalid);
          }
-         edit(super::input::Change::Replace {
+         let change = super::input::Change::Replace {
             start,
             end,
             text: text("text")?,
-         })
+         };
+         match field_of(&args)? {
+            Some(field) => edit_field(field, change),
+            None => edit(change),
+         }
       },
       "insert" => edit(super::input::Change::Insert(text("text")?)),
       "set-overlay" => {
@@ -278,7 +315,7 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
          Ok("null".to_owned())
       },
       "set-popup" => {
-         let channel = drawn()?;
+         let channel = floats_on(&args)?;
          let items = popup_items(args.get("items"))?;
          let selected = offset_or(args.get("selected"), 0)?;
          let title = args.get("title").and_then(Value::as_str);
@@ -286,9 +323,30 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
          Ok("null".to_owned())
       },
       "set-strip" => {
-         let channel = drawn()?;
+         let channel = floats_on(&args)?;
          let chips = parse_chips(args.get("chips"))?;
          popup::set_strip(call.plugin, channel, chips, parse_place(&args)?);
+         Ok("null".to_owned())
+      },
+      #[cfg(not(x86_desktop))]
+      "set-mark" => Err(unhooked(AREA, "set-mark")),
+      #[cfg(x86_desktop)]
+      "set-mark" => {
+         let channel = draft_ready().and_then(|()| drawn())?;
+         if !mark::supported() {
+            return Err(unhooked(AREA, "set-mark"));
+         }
+         let start = offset(args.get("start"))?;
+         let text = args
+            .get("text")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty() && text.len() <= MAX_TEXT)
+            .ok_or(SurfaceError::Invalid)?;
+         let ms = match args.get("ms") {
+            None | Some(Value::Null) => mark::MS,
+            value => value.and_then(Value::as_u64).ok_or(SurfaceError::Invalid)?,
+         };
+         mark::set(call.plugin, channel, start, text, ms);
          Ok("null".to_owned())
       },
       "set-pager" => {
@@ -316,9 +374,128 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
       "set-upload-button" => set_upload_button(call.plugin, &args),
       "uploads" => waiting_uploads(),
       "sending" => Ok(phoenix_runtime::sending::now().unwrap_or_else(|| "null".to_owned())),
+      "sending-files" => sending_files(call.plugin, &args),
+      "read-file" => read_file(call.plugin, &args),
+      "spell-learn" => change_spelling(call.plugin, &args, false),
+      "spell-unlearn" => change_spelling(call.plugin, &args, true),
       "set-hold-shortcut" => hold_shortcut(call.plugin, &args),
+      "end-edit" => end_edit(),
       op => Err(unhooked(AREA, op)),
    }
+}
+
+/// `args`' `key`, an id or a number.
+#[cfg(all(x86_desktop, windows))]
+fn whole(args: &Value, key: &str) -> Result<u64, SurfaceError> {
+   let value = args.get(key).ok_or(SurfaceError::Invalid)?;
+   value
+      .as_u64()
+      .or_else(|| value.as_str()?.parse().ok())
+      .ok_or(SurfaceError::Invalid)
+}
+
+#[cfg(all(x86_desktop, windows))]
+fn sending_files(plugin: &str, args: &Value) -> Result<String, SurfaceError> {
+   if !crate::chat_files::ready() {
+      return Err(unhooked(AREA, "sending-files"));
+   }
+   Ok(crate::sent_files::sending(plugin, whole(args, "channel")?))
+}
+
+#[cfg(not(all(x86_desktop, windows)))]
+fn sending_files(_plugin: &str, _args: &Value) -> Result<String, SurfaceError> {
+   Err(unhooked(AREA, "sending-files"))
+}
+
+#[cfg(all(x86_desktop, windows))]
+fn read_file(plugin: &str, args: &Value) -> Result<String, SurfaceError> {
+   crate::sent_files::read(
+      plugin,
+      whole(args, "file")?,
+      whole(args, "offset")?,
+      whole(args, "length")?,
+   )
+}
+
+#[cfg(not(all(x86_desktop, windows)))]
+fn read_file(_plugin: &str, _args: &Value) -> Result<String, SurfaceError> {
+   Err(unhooked(AREA, "read-file"))
+}
+
+/// Teaches Discord's spellcheck the words of `args` or has it forget them.
+/// The plugin hears which with `spell-changed`.
+#[cfg(all(x86_desktop, windows))]
+fn change_spelling(plugin: &str, args: &Value, forget: bool) -> Result<String, SurfaceError> {
+   use crate::spell_words::{
+      LONGEST,
+      MOST,
+   };
+
+   let words = args
+      .get("words")
+      .and_then(Value::as_array)
+      .filter(|words| words.len() <= MOST)
+      .ok_or(SurfaceError::Invalid)?
+      .iter()
+      .map(|word| {
+         word
+            .as_str()
+            .filter(|word| {
+               !word.is_empty() && word.len() <= LONGEST && !word.contains(char::is_whitespace)
+            })
+            .map(str::to_owned)
+      })
+      .collect::<Option<Vec<_>>>()
+      .ok_or(SurfaceError::Invalid)?;
+   crate::spell_words::change(plugin, words, forget)?;
+   Ok("null".to_owned())
+}
+
+#[cfg(not(all(x86_desktop, windows)))]
+fn change_spelling(_plugin: &str, _args: &Value, _forget: bool) -> Result<String, SurfaceError> {
+   Err(unhooked(AREA, "spell-learn"))
+}
+
+/// Tells `plugin` which of the words it asked for Discord's spellcheck
+/// learned or forgot.
+#[cfg(all(x86_desktop, windows))]
+pub fn spell_changed(plugin: &str, forgot: bool, words: &[String], running: bool) {
+   let payload = json!({"forgot": forgot, "words": words, "running": running}).to_string();
+   send("spell-changed", Some(plugin.to_owned()), payload);
+}
+
+#[cfg(all(x86_desktop, windows))]
+fn spelling_hooked() -> bool {
+   crate::spell_words::hooked()
+}
+
+#[cfg(not(all(x86_desktop, windows)))]
+const fn spelling_hooked() -> bool {
+   false
+}
+
+/// Closes the edit of a message that has the focus, as Escape does. Discord
+/// takes it with its next frame, which nobody waits for here.
+#[cfg(any(x86_desktop, target_os = "macos"))]
+fn end_edit() -> Result<String, SurfaceError> {
+   const CANCEL: &str = "chat::EditCancel";
+   if !crate::gpui_actions::names().contains(&CANCEL) {
+      return Err(unhooked(AREA, "end-edit"));
+   }
+   std::thread::Builder::new()
+      .name("sunbird-end-edit".to_owned())
+      .spawn(|| {
+         if let Err(err) = crate::gpui_actions::dispatch(CANCEL) {
+            log::warn!("composer: the edit stays open: {err}");
+         }
+      })
+      .map_err(|_| SurfaceError::Failed)?;
+   Ok("null".to_owned())
+}
+
+#[cfg(not(any(x86_desktop, target_os = "macos")))]
+fn end_edit() -> Result<String, SurfaceError> {
+   Err(unhooked(AREA, "end-edit"))
 }
 
 /// The parts of a `set-overlay` line, none for one to clear, and whether it
@@ -392,6 +569,81 @@ fn set_reply(_args: &Value) -> Result<String, SurfaceError> {
    Err(unhooked(AREA, "set-reply"))
 }
 
+/// The field an operation is for, `None` for the message box.
+fn field_of(args: &Value) -> Result<Option<u64>, SurfaceError> {
+   match args.get("field") {
+      None | Some(Value::Null) => Ok(None),
+      Some(Value::String(id)) => id.parse().map(Some).map_err(|_| SurfaceError::Invalid),
+      Some(_) => Err(SurfaceError::Invalid),
+   }
+}
+
+/// What a strip or popup set with `args` goes with: the open channel, or a
+/// field while someone writes there.
+fn floats_on(args: &Value) -> Result<u64, SurfaceError> {
+   match field_of(args)? {
+      None => drawn(),
+      #[cfg(x86_desktop)]
+      Some(field) if super::fields::writing_in(field) => Ok(field),
+      Some(_) => Err(SurfaceError::Failed),
+   }
+}
+
+#[cfg(x86_desktop)]
+fn field_draft(field: u64) -> String {
+   super::fields::json(field).map_or_else(|| "null".to_owned(), |draft| draft.to_string())
+}
+
+#[cfg(not(x86_desktop))]
+fn field_draft(_field: u64) -> String {
+   "null".to_owned()
+}
+
+#[cfg(x86_desktop)]
+fn edit_field(field: u64, change: super::input::Change) -> Result<String, SurfaceError> {
+   if super::fields::edit(field, change) {
+      Ok("null".to_owned())
+   } else {
+      Err(SurfaceError::Failed)
+   }
+}
+
+#[cfg(all(arm64_desktop, not(x86_desktop)))]
+fn edit_field(_field: u64, _change: super::input::Change) -> Result<String, SurfaceError> {
+   Err(unhooked(AREA, "field"))
+}
+
+/// Tells the `draft-changed` listeners whose options `hears` takes of a field.
+#[cfg(x86_desktop)]
+pub(super) fn field_changed(payload: String, hears: impl Fn(&str) -> bool) {
+   let to = surfaces::of(AREA, "draft-changed")
+      .into_iter()
+      .filter(|listener| hears(&listener.options))
+      .map(|listener| listener.id)
+      .collect::<Vec<_>>();
+   if !to.is_empty() {
+      let _ = worker().send(Event {
+         kind: "draft-changed",
+         plugin: None,
+         place: None,
+         fields: Some(to),
+         payload,
+      });
+   }
+}
+
+/// Whether `listener` hears of the message box, which one that named the fields
+/// it is after doesn't.
+#[cfg(x86_desktop)]
+fn hears_message_box(listener: &SurfaceListener) -> bool {
+   super::fields::hears_message_box(&listener.options)
+}
+
+#[cfg(not(x86_desktop))]
+const fn hears_message_box(_listener: &SurfaceListener) -> bool {
+   true
+}
+
 /// The `chips` argument of `set-strip`.
 fn parse_chips(value: Option<&Value>) -> Result<Vec<Chip>, SurfaceError> {
    match value {
@@ -412,10 +664,16 @@ fn parse_chips(value: Option<&Value>) -> Result<Vec<Chip>, SurfaceError> {
                   Some(Value::String(hint)) if hint.len() <= 32 => Some(hint.clone()),
                   Some(_) => return Err(SurfaceError::Invalid),
                };
+               let tooltip = match chip.get("tooltip") {
+                  None | Some(Value::Null) => None,
+                  Some(Value::String(tooltip)) if tooltip.len() <= MAX_TEXT => Some(tooltip.clone()),
+                  Some(_) => return Err(SurfaceError::Invalid),
+               };
                Ok(Chip {
                   text: text.to_owned(),
                   kind,
                   hint,
+                  tooltip,
                })
             })
             .collect()
@@ -509,6 +767,18 @@ pub(super) fn upload_pressed(plugin: String, id: &str, upload: u64, clip: bool) 
    send("upload-button", Some(plugin), payload);
 }
 
+/// Whether a plugin wants to know when the GIF picker opens.
+#[cfg(any(x86_desktop, target_os = "macos"))]
+pub fn picker_heard() -> bool {
+   surfaces::any(AREA, "gif-picker")
+}
+
+/// Tells plugins the GIF picker opened or closed.
+#[cfg(any(x86_desktop, target_os = "macos"))]
+pub fn picker_shown(open: bool) {
+   send("gif-picker", None, json!({"open": open}).to_string());
+}
+
 /// Starts `listener`'s events, refusing kinds this build does not hook.
 pub fn listened(listener: &SurfaceListener) -> Result<(), SurfaceError> {
    let hooked = match listener.kind.as_str() {
@@ -519,6 +789,15 @@ pub fn listened(listener: &SurfaceListener) -> Result<(), SurfaceError> {
       "time-mention" => crate::completions::times_hooked(),
       "reply" => cfg!(x86_desktop) && crate::reply_commands::asks(),
       "upload-button" => uploads_hooked(),
+      #[cfg(x86_desktop)]
+      crate::status_form::KIND => {
+         if !crate::status_form::valid(&listener.options) {
+            return Err(SurfaceError::Invalid);
+         }
+         crate::status_form::hooked()
+      },
+      "gif-picker" => crate::gif_picker::tells_open(),
+      "spell-changed" => spelling_hooked(),
       "button-context" => {
          match place_named(&listener.options) {
             None => super::buttons::hooked(),
@@ -527,6 +806,16 @@ pub fn listened(listener: &SurfaceListener) -> Result<(), SurfaceError> {
       },
       _ => false,
    };
+   #[cfg(x86_desktop)]
+   if hooked && matches!(listener.kind.as_str(), "draft-changed" | "key") {
+      let (asks, only) = super::fields::asked(listener);
+      if only && !super::fields::supported() {
+         return Err(unhooked(AREA, "fields"));
+      }
+      if asks {
+         super::fields::listeners_changed(Some(listener));
+      }
+   }
    if hooked {
       Ok(())
    } else {
@@ -540,6 +829,10 @@ pub fn unlistened(listener: &SurfaceListener) {
    #[cfg(x86_desktop)]
    if listener.kind == "upload-button" {
       super::uploads::forget(&listener.plugin, listener.id);
+   }
+   #[cfg(x86_desktop)]
+   if super::fields::asked(listener).0 {
+      super::fields::listeners_changed(None);
    }
    let keeps = ["popup", "hold", "draft-changed", "key"].iter().any(|kind| {
       surfaces::of(AREA, kind)
@@ -915,6 +1208,7 @@ pub fn context_pressed(button: u64, owner: Option<(String, u32)>, press: &Contex
          kind:    "button-context",
          plugin:  Some(plugin),
          place:   Some(press.place),
+         fields:  None,
          payload: payload.clone(),
       });
    }
@@ -990,6 +1284,13 @@ fn holds_of(key: &Key<'_>) -> Vec<Hold> {
       .collect()
 }
 
+/// Whether a `key` listener took the key.
+#[cfg(x86_desktop)]
+fn handled(answer: &str) -> bool {
+   serde_json::from_str::<Value>(answer)
+      .is_ok_and(|answer| answer.get("handled").and_then(Value::as_bool) == Some(true))
+}
+
 /// What the composer does with a key-down `window` dispatches: answers
 /// whether it was taken, so Discord never sees it.
 ///
@@ -1015,7 +1316,14 @@ pub unsafe fn key_down(window: *const std::ffi::c_void, key: &Key<'_>) -> bool {
       }
       // SAFETY: forwarded from the caller.
       let focus = unsafe { super::draft::window_focus(window) };
-      let Some(channel) = super::draft::focused_channel(focus) else {
+      let open = super::draft::focused_channel(focus);
+      let field = if open.is_none() {
+         // SAFETY: on GPUI's thread before any handler of the key leases.
+         unsafe { super::fields::focused(focus) }
+      } else {
+         None
+      };
+      let Some(channel) = open.or(field) else {
          return false;
       };
       let bare = !key.ctrl && !key.shift && !key.alt && !key.meta;
@@ -1036,11 +1344,11 @@ pub unsafe fn key_down(window: *const std::ffi::c_void, key: &Key<'_>) -> bool {
             },
          }
       }
-      if is_paste(key) && surfaces::any(AREA, "paste") && let Some(taken) = paste(channel) {
+      if field.is_none() && is_paste(key) && surfaces::any(AREA, "paste") && let Some(taken) = paste(channel) {
          return taken;
       }
       if surfaces::any(AREA, "key") {
-         let payload = json!({
+         let mut payload = json!({
             "key": key.key,
             "ctrl": key.ctrl,
             "shift": key.shift,
@@ -1049,11 +1357,26 @@ pub unsafe fn key_down(window: *const std::ffi::c_void, key: &Key<'_>) -> bool {
             "text": key.text,
             "repeat": key.repeat,
             "channel": channel.to_string(),
-         })
-         .to_string();
+         });
+         if let Some(field) = field {
+            payload["channel"] = Value::Null;
+            payload["field"] = super::fields::named(field);
+            let payload = payload.to_string();
+            let answer = surfaces::of(AREA, "key")
+               .iter()
+               .filter(|listener| super::fields::hears_keys(&listener.options))
+               .find_map(|listener| surfaces::fire_filter(listener, &payload));
+            // What the listener had changed goes in before the key does more.
+            let app = crate::gpui::known_app();
+            if !app.is_null() {
+               // SAFETY: Discord's live app on its own thread, as above.
+               unsafe { super::fields::put_in(app.cast(), field) };
+            }
+            return answer.is_some_and(|answer| handled(&answer));
+         }
+         let payload = payload.to_string();
          if let Some(answer) = surfaces::filter(AREA, "key", &payload) {
-            return serde_json::from_str::<Value>(&answer)
-               .is_ok_and(|answer| answer.get("handled").and_then(Value::as_bool) == Some(true));
+            return handled(&answer);
          }
       }
       false
@@ -1084,6 +1407,31 @@ pub fn paste(channel: u64) -> Option<bool> {
       .filter(|text| text.len() <= MAX_TEXT)?;
    super::input::push(channel, super::input::Change::Insert(text.to_owned()));
    Some(true)
+}
+
+/// Masks the text picked in a page's text box with the link on the clipboard.
+/// Whether it did, so nothing else pastes it.
+///
+/// # Safety
+///
+/// `window` and `app` are the live ones a key is being dispatched with, on
+/// GPUI's thread.
+#[cfg(all(x86_desktop, windows))]
+pub unsafe fn paste_link(window: *const std::ffi::c_void, app: *mut std::ffi::c_void) -> bool {
+   use crate::modal::field_keys;
+   // SAFETY: forwarded from the caller.
+   let (focus, picked) = unsafe {
+      let focus = super::draft::window_focus(window);
+      (focus, field_keys::picked(focus, app))
+   };
+   picked.is_some_and(|picked| mask_link(focus, &picked))
+}
+
+/// Masks `picked`, what the page text box with the focus `focus` has picked,
+/// with the link on the clipboard, if it holds one.
+#[cfg(all(x86_desktop, windows))]
+pub fn mask_link(focus: u64, picked: &crate::modal::field_keys::Picked) -> bool {
+   clipboard::text().is_some_and(|text| crate::modal::field_keys::paste(focus, picked, &text))
 }
 
 /// The clipboard's text, read with Win32's clipboard calls.
@@ -1225,6 +1573,7 @@ mod tests {
          kind:    "button-context",
          plugin:  Some("a".to_owned()),
          place:   Some(ButtonPlace::Message),
+         fields:  None,
          payload: String::new(),
       };
       let (message, header) = (r#"{"place":"message"}"#, r#"{"place":"header"}"#);

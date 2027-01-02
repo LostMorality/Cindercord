@@ -43,6 +43,10 @@ use sunbird::plugin::{
       Level,
       write,
    },
+   regex::{
+      Pattern,
+      PatternFlags,
+   },
    stores::{
       Cell,
       sql,
@@ -70,6 +74,7 @@ use sunbird_sdk::{
    ComposerKind,
    ComposerOp,
    Event,
+   PluginStoreOp,
    Surface,
    WindowOp,
 };
@@ -89,7 +94,7 @@ const RETRY_MS: u32 = 100;
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Choice)]
 enum Mention {
    #[choice(value = "2", label = "Follow NoReplyMention plugin (if enabled)")]
-   NoReplyMention,
+   Follow,
    #[choice(value = "1", label = "Enabled")]
    Enabled,
    #[choice(value = "0", label = "Disabled")]
@@ -102,7 +107,7 @@ struct Options {
       key = "shouldMention",
       title = "Should Mention",
       description = "Ping reply by default",
-      default = Mention::NoReplyMention
+      default = Mention::Follow
    )]
    should_mention: Mention,
    #[setting(
@@ -130,10 +135,26 @@ enum Hook {
    Opening,
 }
 
+/// What a message is skipped by.
+struct Kept {
+   author:   u64,
+   bot:      bool,
+   /// Who ran the command it answers.
+   asked_by: Option<u64>,
+   /// The message it answers, by channel and id, and who wrote that.
+   answers:  Option<(u64, u64)>,
+   answered: Option<u64>,
+   content:  String,
+   /// The titles and descriptions of its embeds.
+   embeds:   Vec<String>,
+}
+
 #[derive(Default)]
 struct State {
-   /// The author of each message to go through, by channel and then id.
-   kept:      BTreeMap<(u64, u64), u64>,
+   /// The messages to go through, by channel and then id.
+   kept:      BTreeMap<(u64, u64), Kept>,
+   /// BlockKeywords' words as it last shared them, and made to patterns.
+   words:     (String, Vec<Pattern>),
    channel:   Option<u64>,
    replying:  Option<u64>,
    editing:   Option<u64>,
@@ -144,7 +165,8 @@ struct State {
    /// Whether this build tells which reply is open.
    tells:     bool,
    opened:    VecDeque<u64>,
-   /// Counts the presses, so a wait an earlier one started ends.
+   /// Counts the presses and what else gives one up, so a wait an earlier one
+   /// started ends.
    presses:   u64,
    _keys:     Vec<Mounted>,
    _hooks:    Vec<Subscription>,
@@ -168,7 +190,7 @@ fn parsed(cell: &Cell) -> Option<Value> {
 /// NoReplyMention plugin.
 fn pings() -> Option<bool> {
    match Options::load().should_mention {
-      Mention::NoReplyMention => None,
+      Mention::Follow => None,
       Mention::Enabled => Some(true),
       Mention::Disabled => Some(false),
    }
@@ -195,6 +217,33 @@ fn number(json: &Value, key: &str) -> Option<u64> {
    json.get(key)?.unsigned()
 }
 
+fn embed_texts(json: &Value) -> Option<Vec<String>> {
+   let embeds = json.get("embeds")?.items();
+   Some(
+      embeds
+         .iter()
+         .flat_map(|embed| [embed.get("description"), embed.get("title")])
+         .filter_map(|text| text?.text())
+         .collect(),
+   )
+}
+
+/// Takes the text of an edited message, whose payload may lack its author.
+fn reworded(channel: u64, id: u64, json: &Value) {
+   let content = json.get("content").and_then(|content| content.text());
+   let embeds = embed_texts(json);
+   STATE.with_borrow_mut(|state| {
+      if let Some(kept) = state.kept.get_mut(&(channel, id)) {
+         if let Some(content) = content {
+            kept.content = content;
+         }
+         if let Some(embeds) = embeds {
+            kept.embeds = embeds;
+         }
+      }
+   });
+}
+
 fn remember(json: &Value) {
    let (Some(id), Some(channel), Some(author)) = (
       number(json, "id"),
@@ -208,8 +257,32 @@ fn remember(json: &Value) {
    {
       return;
    }
+   let kept = Kept {
+      author,
+      bot: json
+         .get("author")
+         .and_then(|author| author.get("bot")?.boolean())
+         == Some(true),
+      asked_by: ["interaction", "interaction_metadata"]
+         .into_iter()
+         .find_map(|key| number(&json.get(key)?.get("user")?, "id")),
+      answers: json.get("message_reference").and_then(|to| {
+         Some((
+            number(&to, "channel_id").unwrap_or(channel),
+            number(&to, "message_id")?,
+         ))
+      }),
+      answered: json
+         .get("referenced_message")
+         .and_then(|to| number(&to.get("author")?, "id")),
+      content: json
+         .get("content")
+         .and_then(|content| content.text())
+         .unwrap_or_default(),
+      embeds: embed_texts(json).unwrap_or_default(),
+   };
    STATE.with_borrow_mut(|state| {
-      state.kept.insert((channel, id), author);
+      state.kept.insert((channel, id), kept);
       if state.kept.len() > MAX_KEPT {
          let mut ids = state.kept.keys().map(|&(_, id)| id).collect::<Vec<_>>();
          let (_, &mut middle, _) = ids.select_nth_unstable(MAX_KEPT / 2);
@@ -225,7 +298,15 @@ async fn load() -> Result<(), String> {
       "SELECT json_object('id', CAST(json_extract(j, '$.id') AS TEXT), 'channel_id', \
        CAST(json_extract(j, '$.channel_id') AS TEXT), 'type', json_extract(j, '$.type'), 'flags', \
        json_extract(j, '$.flags'), 'author', json_object('id', CAST(json_extract(j, \
-       '$.author.id') AS TEXT))) FROM (SELECT k, CAST(v AS TEXT) AS j FROM messages) WHERE \
+       '$.author.id') AS TEXT), 'bot', json(CASE json_extract(j, '$.author.bot') WHEN 1 THEN \
+       'true' ELSE 'false' END)), 'content', json_extract(j, '$.content'), 'embeds', \
+       json(json_extract(j, '$.embeds')), 'interaction', json_object('user', json_object('id', \
+       CAST(COALESCE(json_extract(j, '$.interaction.user.id'), json_extract(j, \
+       '$.interaction_metadata.user.id')) AS TEXT))), 'message_reference', \
+       json_object('channel_id', CAST(json_extract(j, '$.message_reference.channel_id') AS \
+       TEXT), 'message_id', CAST(json_extract(j, '$.message_reference.message_id') AS TEXT)), \
+       'referenced_message', json_object('author', json_object('id', CAST(json_extract(j, \
+       '$.referenced_message.author.id') AS TEXT)))) FROM (SELECT k, CAST(v AS TEXT) AS j FROM messages) WHERE \
        json_valid(j) AND COALESCE(json_extract(j, '$.deleted'), 0) = 0 ORDER BY substr(k, -20) \
        DESC"
          .to_owned(),
@@ -238,8 +319,14 @@ async fn load() -> Result<(), String> {
    Ok(())
 }
 
-/// The people the account blocked or ignored.
-async fn hidden_people() -> HashSet<u64> {
+/// The people the account blocked, and those it ignored.
+#[derive(Default)]
+struct Hidden {
+   blocked: HashSet<u64>,
+   ignored: HashSet<u64>,
+}
+
+async fn hidden_people() -> Hidden {
    let rows = match sql(
       "SELECT CAST(v AS TEXT) FROM relationships".to_owned(),
       Vec::new(),
@@ -249,23 +336,132 @@ async fn hidden_people() -> HashSet<u64> {
       Ok(rows) => rows,
       Err(err) => {
          write(Level::Warn, &format!("reading relationships: {err}"));
-         return HashSet::new();
+         return Hidden::default();
       },
    };
-   rows
-      .rows
+   let mut hidden = Hidden::default();
+   for person in rows.rows.iter().filter_map(|row| parsed(row.first()?)) {
+      let id = number(&person, "id")
+         .or_else(|| number(&person, "user_id"))
+         .or_else(|| number(&person.get("user")?, "id"));
+      let Some(id) = id else {
+         continue;
+      };
+      if number(&person, "type") == Some(2) {
+         hidden.blocked.insert(id);
+      }
+      if person.get("user_ignored").and_then(|on| on.boolean()) == Some(true) {
+         hidden.ignored.insert(id);
+      }
+   }
+   hidden
+}
+
+/// What `plugin` shares under `key`, `None` while it is off.
+fn shared(plugin: &str, key: &str) -> Option<Option<Value>> {
+   let answer = call(
+      Surface::PluginStore.name(),
+      PluginStoreOp::Shared.name(),
+      &format!("{{\"plugin\":\"{plugin}\",\"key\":\"{key}\"}}"),
+   )
+   .ok()?;
+   let answer = Value::parse(&answer)?;
+   (answer.get("enabled")?.boolean() == Some(true)).then(|| answer.get("value"))
+}
+
+/// The words BlockKeywords blocks, as it matches them.
+fn patterns(shared: &Value) -> Vec<Pattern> {
+   let on = |key: &str| shared.get(key).and_then(|on| on.boolean()) == Some(true);
+   let mut flags = PatternFlags::empty();
+   if on("ignoreCase") {
+      flags |= PatternFlags::IGNORE_CASE;
+   }
+   if on("unicode") {
+      flags |= PatternFlags::UNICODE;
+   }
+   shared
+      .get("sources")
+      .map(|sources| sources.items())
+      .unwrap_or_default()
       .iter()
-      .filter_map(|row| parsed(row.first()?))
-      .filter(|person| {
-         number(person, "type") == Some(2)
-            || person.get("user_ignored").and_then(|on| on.boolean()) == Some(true)
-      })
-      .filter_map(|person| {
-         number(&person, "id")
-            .or_else(|| number(&person, "user_id"))
-            .or_else(|| number(&person.get("user")?, "id"))
-      })
+      .filter_map(|source| Pattern::parse(&source.text()?, flags).ok())
       .collect()
+}
+
+/// Which messages are passed over.
+struct Skips {
+   /// By who wrote them.
+   authors:     HashSet<u64>,
+   /// NoBlockedMessages is on, and these are who it hides.
+   suppressing: Option<HashSet<u64>>,
+}
+
+impl Skips {
+   async fn load() -> Self {
+      let ignore = Options::load().ignore_blocked;
+      let suppressing = shared("no-blocked-messages", "applyToIgnored");
+      let hidden = if ignore || suppressing.is_some() {
+         hidden_people().await
+      } else {
+         Hidden::default()
+      };
+      let suppressing = suppressing.map(|too| {
+         let mut people = hidden.blocked.clone();
+         if too.and_then(|too| too.boolean()).unwrap_or(true) {
+            people.extend(&hidden.ignored);
+         }
+         people
+      });
+      if suppressing.is_some() {
+         let words = shared("block-keywords", "blocked").flatten();
+         let text = words.as_ref().map(Value::to_text).unwrap_or_default();
+         if STATE.with_borrow(|state| state.words.0 != text) {
+            let patterns = words.as_ref().map(patterns).unwrap_or_default();
+            STATE.with_borrow_mut(|state| state.words = (text, patterns));
+         }
+      }
+      let mut authors = HashSet::new();
+      if ignore {
+         authors = hidden.blocked;
+         authors.extend(hidden.ignored);
+      }
+      Self {
+         authors,
+         suppressing,
+      }
+   }
+
+   fn skips(&self, state: &State, message: &Kept, me: u64) -> bool {
+      if self.authors.contains(&message.author) {
+         return true;
+      }
+      let Some(people) = &self.suppressing else {
+         return false;
+      };
+      let answered = message
+         .bot
+         .then(|| {
+            message.answered.or_else(|| {
+               let answers = message.answers?;
+               state.kept.get(&answers).map(|kept| kept.author)
+            })
+         })
+         .flatten();
+      if [Some(message.author), message.asked_by, answered]
+         .iter()
+         .flatten()
+         .any(|person| people.contains(person))
+      {
+         return true;
+      }
+      // BlockKeywords leaves the account's own messages alone here.
+      message.author != me
+         && state.words.1.iter().any(|word| {
+            std::iter::once(&message.content)
+               .chain(&message.embeds)
+               .any(|text| !word.find(text).is_empty())
+         })
+   }
 }
 
 /// Forgets the edit once another channel's message box is on screen.
@@ -275,6 +471,7 @@ fn left(draft: &str) {
       if shown.is_some() && state.channel.is_some() && state.channel != shown {
          state.channel = None;
          state.editing = None;
+         state.presses += 1;
       }
    });
 }
@@ -340,11 +537,7 @@ async fn go(up: bool, gesture: Gesture) {
    {
       return;
    }
-   let hidden = if Options::load().ignore_blocked {
-      hidden_people().await
-   } else {
-      HashSet::new()
-   };
+   let skips = Skips::load().await;
    if let Ok(draft) = call(Surface::Composer.name(), ComposerOp::GetDraft.name(), "{}") {
       follow(&draft);
    }
@@ -360,13 +553,12 @@ async fn go(up: bool, gesture: Gesture) {
       let messages = state
          .kept
          .range((channel, 0)..=(channel, u64::MAX))
-         .filter(|(_, author)| (reply || **author == me) && !hidden.contains(author))
+         .filter(|(_, kept)| (reply || kept.author == me) && !skips.skips(state, kept, me))
          .map(|(&(_, id), _)| id)
          .collect::<Vec<_>>();
       let current = if reply { state.replying } else { state.editing };
       let Some(id) = step(&messages, current, up) else {
-         // Nothing here closes an edit, so past the ends it stays.
-         return reply.then_some(None);
+         return Some(None);
       };
       if reply {
          state.replying = Some(id);
@@ -384,6 +576,17 @@ async fn go(up: bool, gesture: Gesture) {
    });
    match wanted {
       Some(Some((id, press))) => open(guild, channel, id, gesture, press).await,
+      Some(None) if !reply => {
+         match call(Surface::Composer.name(), ComposerOp::EndEdit.name(), "{}") {
+            Ok(_) => {
+               STATE.with_borrow_mut(|state| {
+                  state.editing = None;
+                  state.presses += 1;
+               });
+            },
+            Err(err) => write(Level::Info, &format!("the edit stays: {}", err.name())),
+         }
+      },
       Some(None) if set_reply(r#"{"open":false}"#) => {
          STATE.with_borrow_mut(|state| {
             state.replying = None;
@@ -395,23 +598,78 @@ async fn go(up: bool, gesture: Gesture) {
    }
 }
 
+/// Whether the text of `message` is within 150px of the top or the bottom of
+/// the window, or past them. `None` where this build can't tell.
+async fn off_screen(message: u64) -> Option<bool> {
+   const EDGE: f64 = 150.0;
+   const LOOK_MS: u32 = 8;
+   let args = format!("{{\"message\":\"{message}\"}}");
+   let until = now() + OPENING_MS;
+   let answer = loop {
+      let answer = call(Surface::Window.name(), WindowOp::MessageBounds.name(), &args).ok()?;
+      let answer = Value::parse(&answer)?;
+      if answer.get("waiting").is_none() {
+         break answer;
+      }
+      if now() > until {
+         return None;
+      }
+      sleep(LOOK_MS).await;
+   };
+   let edge = |key: &str| answer.get(key)?.number();
+   let (Some(top), Some(bottom), Some(height)) = (edge("top"), edge("bottom"), edge("height")) else {
+      // None of it is in sight. One without any text has no place to tell.
+      return STATE.with_borrow(|state| {
+         let written = state.kept.iter().find(|((_, id), _)| *id == message);
+         Some(written.is_some_and(|(_, kept)| !kept.content.trim().is_empty()))
+      });
+   };
+   Some(bottom < EDGE || top - height >= -EDGE)
+}
+
+/// Has Discord scroll to `message` without flashing it.
+fn jump(guild: Option<u64>, channel: u64, message: u64) -> Result<(), UiError> {
+   let _ = call(Surface::Window.name(), WindowOp::NoFlash.name(), "{}");
+   let server = guild.map_or_else(|| "@me".to_owned(), |guild| guild.to_string());
+   open_url(&format!(
+      "discord://-/channels/{server}/{channel}/{message}"
+   ))
+}
+
 /// Starts `gesture` on `message`, scrolled to first when Discord hasn't drawn
-/// it.
+/// it, and after when it is near or past the edge of the window.
 async fn open(guild: Option<u64>, channel: u64, message: u64, gesture: Gesture, press: u64) {
    let refused = |err: UiError| {
       write(Level::Warn, &format!("opening a message: {}", err.name()));
    };
+   // An edit puts its box in place of the text, so that is measured first.
+   let edited = if gesture == Gesture::Edit {
+      off_screen(message).await
+   } else {
+      None
+   };
+   if STATE.with_borrow(|state| state.presses) != press {
+      return;
+   }
    match start_gesture(message, gesture) {
       Err(UiError::Failed) => {},
       Err(err) => return refused(err),
-      Ok(()) => return,
+      Ok(()) => {
+         let off = if gesture == Gesture::Edit {
+            edited
+         } else {
+            off_screen(message).await
+         };
+         if off == Some(true)
+            && STATE.with_borrow(|state| state.presses) == press
+            && let Err(err) = jump(guild, channel, message)
+         {
+            refused(err);
+         }
+         return;
+      },
    }
-   // Without it the message flashes.
-   let _ = call(Surface::Window.name(), WindowOp::NoFlash.name(), "{}");
-   let server = guild.map_or_else(|| "@me".to_owned(), |guild| guild.to_string());
-   if let Err(err) = open_url(&format!(
-      "discord://-/channels/{server}/{channel}/{message}"
-   )) {
+   if let Err(err) = jump(guild, channel, message) {
       return refused(err);
    }
    let until = now() + OPENING_MS;
@@ -545,6 +803,9 @@ impl Plugin for QuickReply {
          Hook::Added => remember(&json),
          // Discord closes the edit of a message once it is saved.
          Hook::Edited => {
+            if let (Some(channel), Some(id)) = (number(&json, "channel_id"), payload.id()) {
+               reworded(channel, id, &json);
+            }
             let saved = json
                .get("edited_timestamp")
                .is_some_and(|at| at.text().is_some());
@@ -610,7 +871,10 @@ impl Plugin for QuickReply {
          return answer(&payload);
       }
       if tag == Hook::Key && payload.contains(r#""key":"escape""#) {
-         STATE.with_borrow_mut(|state| state.editing = None);
+         STATE.with_borrow_mut(|state| {
+            state.editing = None;
+            state.presses += 1;
+         });
       }
       None
    }

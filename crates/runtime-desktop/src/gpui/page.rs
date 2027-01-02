@@ -23,6 +23,7 @@ use super::{
    UiState,
    W_FULL,
    catalog,
+   changelog,
    chrome,
    equicord_tab,
    general,
@@ -92,6 +93,7 @@ pub(super) fn render(
       },
       Tab::General => general::render_tab(b, column),
       Tab::Updater => b.push_div(column, general::updater_card(b)),
+      Tab::Changelog => changelog::render_tab(b, column),
    };
 
    page = b.push_div(page, column);

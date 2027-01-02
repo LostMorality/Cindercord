@@ -174,7 +174,7 @@ fn listen_menu() -> Option<Vec<Listener>> {
          hook.into(),
          Surface::Menus.name(),
          kind.name(),
-         r#"{"target":"message"}"#,
+         r#"{"target":"message","modifiers":true}"#,
       )
       .ok()
    })

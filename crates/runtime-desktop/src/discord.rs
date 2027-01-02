@@ -1729,10 +1729,18 @@ fn observe(
    let channel = path
       .filter(|_| method.eq_ignore_ascii_case("POST"))
       .and_then(send_channel_id);
+   #[cfg(all(x86_desktop, windows))]
+   if let Some(path) = path.filter(|_| method.eq_ignore_ascii_case("POST")) {
+      crate::sent_files::uploading(path, body);
+   }
    let sent = channel.map_or(RequestAction::Pass, |channel| {
       let engine = phoenix_runtime::engine();
       crate::js::ui::intercept_send_body(engine.as_deref(), channel, body)
    });
+   #[cfg(all(x86_desktop, windows))]
+   if let Some(channel) = channel.and_then(|channel| channel.parse().ok()) {
+      crate::sent_files::sent(channel, body);
+   }
    let sent = match sent {
       RequestAction::Pass => {
          path.and_then(|path| phoenix_runtime::volume_sync::cap_request(method, path, body))

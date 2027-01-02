@@ -1174,6 +1174,43 @@ impl Clock {
    }
 }
 
+impl Clock {
+   /// The day and time of day `secs` is on: the year, month, day and weekday,
+   /// then the seconds since midnight.
+   fn parts(&self, secs: i64) -> (i64, usize, i64, usize, i64) {
+      let local = secs.saturating_add((self.offset)(secs));
+      let days = local.div_euclid(86_400);
+      let (year, month, day) = civil(days);
+      #[expect(clippy::cast_possible_truncation, reason = "0 to 6")]
+      let weekday = days.rem_euclid(7) as usize;
+      (year, month, day, weekday, local.rem_euclid(86_400))
+   }
+
+   /// Like 12/8/2026.
+   #[must_use]
+   pub fn numeric_date(&self, secs: i64) -> String {
+      let (year, month, day, ..) = self.parts(secs);
+      format!("{month}/{day}/{year}")
+   }
+
+   /// JavaScript's `Date.toDateString`, like Tue Dec 08 2026.
+   #[must_use]
+   pub fn date_string(&self, secs: i64) -> String {
+      let (year, month, day, weekday, _) = self.parts(secs);
+      let (weekday, month) = (&DAYS[weekday][..3], &MONTHS[month - 1][..3]);
+      format!("{weekday} {month} {day:02} {year}")
+   }
+
+   /// moment.js's `LLLL`, like Tuesday, December 8, 2026 4:20 PM.
+   #[must_use]
+   pub fn long_date(&self, secs: i64) -> String {
+      let (year, month, day, weekday, of_day) = self.parts(secs);
+      let mut out = format!("{}, {} {day}, {year} ", DAYS[weekday], MONTHS[month - 1]);
+      self.time(of_day / 3600, of_day / 60 % 60, None, &mut out);
+      out
+   }
+}
+
 /// Set while the `floor-relative-time` tweak is held, so relative timestamps
 /// drawn here round down like Discord's own.
 pub static FLOOR_RELATIVE: AtomicBool = AtomicBool::new(false);
@@ -1629,6 +1666,10 @@ mod tests {
       assert_eq!(show("<t:1764996400:R>"), "an hour ago");
       assert_eq!(show("<t:1765172800:R>"), "in 2 days");
       assert_eq!(show("<t:1:x> <t:> <t:99999999999999999>"), "<t:1:x> <t:> <t:99999999999999999>");
+      let clock = Clock::utc(true);
+      assert_eq!(clock.numeric_date(1_765_000_000), "12/6/2025");
+      assert_eq!(clock.date_string(1_765_000_000), "Sat Dec 06 2025");
+      assert_eq!(clock.long_date(1_765_000_000), "Saturday, December 6, 2025 5:46 AM");
       let clock = Clock::utc(false);
       assert_eq!(clock.format(1_765_000_000, TimeStyle::ShortTime, NOW), "05:46");
       assert_eq!(clock.format(1_765_043_200, TimeStyle::LongTime, NOW), "17:46:40");

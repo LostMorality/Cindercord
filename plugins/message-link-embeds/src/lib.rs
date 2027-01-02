@@ -1,3 +1,5 @@
+mod tree;
+
 use std::{
    cell::RefCell,
    collections::{
@@ -7,6 +9,7 @@ use std::{
    },
 };
 
+use exports::sunbird::plugin::ui_handler::Event as Pressed;
 use sunbird::plugin::{
    discord::{
       RequestError,
@@ -37,7 +40,12 @@ use sunbird::plugin::{
       find_message,
       sql,
    },
-   surfaces::call,
+   surfaces::{
+      Listener,
+      call,
+      listen,
+   },
+   types::Place as Spot,
    ui::{
       Decorator,
       Piece,
@@ -50,6 +58,7 @@ use sunbird_sdk::{
    Decoration,
    DecorationPart,
    DecorationParts,
+   DecorationsKind,
    DecorationsOp,
    Detail,
    Event,
@@ -125,7 +134,7 @@ struct Options {
    id_list:    String,
 }
 
-#[derive(Clone, Copy, sunbird_sdk::Tag)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Hook {
    Preview,
    Second,
@@ -134,6 +143,56 @@ enum Hook {
    Fifth,
    MessageCreate,
    MessageUpdate,
+   Still,
+   /// The box of a message's text came on screen.
+   Text,
+   Draw,
+   /// A picture or a file of a preview.
+   Open(u32),
+}
+
+impl Hook {
+   const PLAIN: [Self; 10] = [
+      Self::Preview,
+      Self::Second,
+      Self::Third,
+      Self::Fourth,
+      Self::Fifth,
+      Self::MessageCreate,
+      Self::MessageUpdate,
+      Self::Still,
+      Self::Text,
+      Self::Draw,
+   ];
+}
+
+impl From<Hook> for u32 {
+   fn from(hook: Hook) -> Self {
+      match hook {
+         Hook::Preview => 0,
+         Hook::Second => 1,
+         Hook::Third => 2,
+         Hook::Fourth => 3,
+         Hook::Fifth => 4,
+         Hook::MessageCreate => 5,
+         Hook::MessageUpdate => 6,
+         Hook::Still => 7,
+         Hook::Text => 8,
+         Hook::Draw => 9,
+         Hook::Open(at) => 10 + at,
+      }
+   }
+}
+
+impl TryFrom<u32> for Hook {
+   type Error = ();
+
+   fn try_from(tag: u32) -> Result<Self, ()> {
+      Ok(match tag.checked_sub(10) {
+         Some(at) => Self::Open(at),
+         None => Self::PLAIN[tag as usize],
+      })
+   }
 }
 
 /// One place under a message for each link, so every preview has its own bar.
@@ -148,7 +207,7 @@ impl Hook {
          Self::Third => Some(2),
          Self::Fourth => Some(3),
          Self::Fifth => Some(4),
-         Self::MessageCreate | Self::MessageUpdate => None,
+         _ => None,
       }
    }
 }
@@ -205,17 +264,34 @@ struct Place {
    icon: Option<String>,
 }
 
+#[derive(Clone)]
 struct Picture {
    label: &'static str,
    url:   String,
+   /// How wide and high it is, where Discord says.
+   sides: Option<(u32, u32)>,
 }
 
+#[derive(Clone)]
 struct File {
+   /// As a link in markup.
    name:  String,
    image: bool,
+   title: String,
+   url:   String,
+   bytes: Option<u64>,
+   sides: Option<(u32, u32)>,
+}
+
+#[derive(Clone)]
+struct Sticker {
+   name: String,
+   /// Its picture, for one that isn't a vector animation.
+   url:  Option<String>,
 }
 
 /// A linked message, as its preview shows it.
+#[derive(Clone)]
 struct Preview {
    place:    Place,
    author:   Option<u64>,
@@ -228,7 +304,9 @@ struct Preview {
    /// Its embeds with text, as markup.
    cards:    Vec<String>,
    images:   Vec<Picture>,
-   stickers: Vec<String>,
+   stickers: Vec<Sticker>,
+   /// Its embeds that aren't just a picture's or a GIF's address, as JSON.
+   own_embeds: Vec<String>,
    /// Some of it only a rich embed shows.
    rich:     bool,
    links:    Vec<Link>,
@@ -245,6 +323,8 @@ struct Shown {
    parts: Vec<Part>,
    /// Drawn with all of the message, not as an automod embed.
    rich:  bool,
+   /// What it was made of, for clients that draw it in a box of its own.
+   drawn: Option<tree::Drawn>,
 }
 
 impl Shown {
@@ -271,6 +351,10 @@ struct State {
    markup:     bool,
    /// Whether a preview can have a box of its own around it.
    boxes:      bool,
+   /// Messages whose text has a box previews can go after.
+   seen:       HashSet<u64>,
+   /// The client took no nodes there after all.
+   refused:    bool,
 }
 
 impl State {
@@ -317,6 +401,7 @@ impl State {
 thread_local! {
    static STATE: RefCell<State> = RefCell::new(State::default());
    static DECORATORS: RefCell<Vec<Decorator>> = const { RefCell::new(Vec::new()) };
+   static TEXTS: RefCell<Option<Listener>> = const { RefCell::new(None) };
    static SUBSCRIPTIONS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -495,6 +580,31 @@ fn card(embed: &Value) -> Option<String> {
    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
+/// The sides of the picture `value` describes.
+fn sides(value: &Value) -> Option<(u32, u32)> {
+   let side = |key: &str| {
+      value
+         .get(key)
+         .and_then(|side| side.unsigned())
+         .and_then(|side| u32::try_from(side).ok())
+         .filter(|side| *side > 0)
+   };
+   Some((side("width")?, side("height")?))
+}
+
+fn sticker_of(value: &Value) -> Option<Sticker> {
+   const LOTTIE: u64 = 3;
+   const GIF: u64 = 4;
+   let id = value.get("id")?.unsigned()?;
+   let format = value.get("format_type").and_then(|format| format.unsigned());
+   let end = if format == Some(GIF) { "gif" } else { "png" };
+   Some(Sticker {
+      name: field(value, &["name"])?,
+      url:  (format != Some(LOTTIE))
+         .then(|| format!("https://media.discordapp.net/stickers/{id}.{end}?size=320")),
+   })
+}
+
 fn preview_of(message: &Message, place: Place, nick: Option<String>) -> Preview {
    let name = nick
       .or_else(|| {
@@ -518,19 +628,26 @@ fn preview_of(message: &Message, place: Place, nick: Option<String>) -> Preview 
       if image {
          images.push(Picture {
             label: "Image",
-            url: url.clone(),
+            url: field(attachment, &["proxy_url"]).unwrap_or_else(|| url.clone()),
+            sides: sides(attachment),
          });
       }
       files.push(File {
          name: masked(&name, &url),
          image,
+         title: name,
+         url,
+         bytes: attachment.get("size").and_then(|size| size.unsigned()),
+         sides: sides(attachment),
       });
    }
    let mut cards = Vec::new();
+   let mut own_embeds = Vec::new();
    let mut rich = !message.components.is_empty() || files.iter().any(|file| !file.image);
    for embed in &message.embeds {
       let kind = field(embed, &["type"]).unwrap_or_default();
       let url = field(embed, &["url"]);
+      own_embeds.push(embed.to_text());
       match kind.as_str() {
          "image" => {
             images.extend(
@@ -541,6 +658,10 @@ fn preview_of(message: &Message, place: Place, nick: Option<String>) -> Preview 
                      Picture {
                         label: "Image",
                         url,
+                        sides: embed
+                           .get("image")
+                           .or_else(|| embed.get("thumbnail"))
+                           .and_then(|held| sides(&held)),
                      }
                   }),
             );
@@ -550,6 +671,7 @@ fn preview_of(message: &Message, place: Place, nick: Option<String>) -> Preview 
                Picture {
                   label: "GIF",
                   url,
+                  sides: embed.get("thumbnail").and_then(|held| sides(&held)),
                }
             }));
          },
@@ -575,8 +697,9 @@ fn preview_of(message: &Message, place: Place, nick: Option<String>) -> Preview 
       stickers: message
          .sticker_items
          .iter()
-         .filter_map(|sticker| field(sticker, &["name"]))
+         .filter_map(sticker_of)
          .collect(),
+      own_embeds,
       rich,
       links: find_links(&message.content),
    }
@@ -627,7 +750,7 @@ fn rich_embed(link: &Link, preview: &Preview, nested: Vec<Shown>) -> Shown {
    if !preview.content.is_empty() {
       lines.push(preview.content.clone());
    }
-   lines.extend(preview.stickers.iter().map(|name| escape_markup(name)));
+   lines.extend(preview.stickers.iter().map(|sticker| escape_markup(&sticker.name)));
    lines.extend(preview.files.iter().map(|file| file.name.clone()));
    lines.extend(preview.cards.iter().cloned());
    if !lines.is_empty() {
@@ -636,9 +759,19 @@ fn rich_embed(link: &Link, preview: &Preview, nested: Vec<Shown>) -> Shown {
          image: None,
       });
    }
+   let drawn = tree::Drawn {
+      link:    *link,
+      preview: preview.clone(),
+      automod: false,
+      nested:  nested
+         .iter()
+         .filter_map(|nested| nested.drawn.clone())
+         .collect(),
+   };
    Shown {
       parts: on_lines(parts, nested),
       rich:  true,
+      drawn: Some(drawn),
    }
 }
 
@@ -694,6 +827,12 @@ fn automod_embed(link: &Link, preview: &Preview) -> Shown {
    Shown {
       parts: on_lines(parts, Vec::new()),
       rich:  false,
+      drawn: Some(tree::Drawn {
+         link:    *link,
+         preview: preview.clone(),
+         automod: true,
+         nested:  Vec::new(),
+      }),
    }
 }
 
@@ -757,6 +896,7 @@ impl Walk<'_> {
                   image: None,
                }],
                rich:  false,
+               drawn: None,
             }
          } else if automod {
             automod_embed(link, preview)
@@ -790,6 +930,28 @@ fn previews(state: &State, id: u64) -> (Vec<Shown>, Vec<Link>) {
    };
    let out = walk.previews(state, id, host.author, &host.links, &[]);
    (out, walk.wanted)
+}
+
+/// Draws the previews under message `id` after its text, or has them drawn as
+/// pieces from now on where the client doesn't.
+fn draw_tree(id: u64) {
+   let drawn = STATE.with_borrow(|state| {
+      let (shown, _) = previews(state, id);
+      shown
+         .into_iter()
+         .take(MAX_LINKS)
+         .filter_map(|shown| shown.drawn)
+         .collect::<Vec<_>>()
+   });
+   let shown = tree::show(id, &drawn, Options::load().background, |old| {
+      STATE.with_borrow_mut(|state| state.seen.remove(&old));
+      redraw(Some(old));
+   });
+   if let Err(err) = shown {
+      write(Level::Warn, &format!("previews are drawn as text: {err:?}"));
+      STATE.with_borrow_mut(|state| state.refused = true);
+      redraw(None);
+   }
 }
 
 fn redraw(id: Option<u64>) {
@@ -1108,6 +1270,23 @@ impl Plugin for MessageLinkEmbeds {
       )
       .map(DecorationParts::new)
       .unwrap_or_default();
+      if markup && parts.has(DecorationPart::Boxes) {
+         let texts = listen(
+            Hook::Text.into(),
+            Surface::Decorations.name(),
+            DecorationsKind::Box.name(),
+            r#"{"on":"message-content-*"}"#,
+         );
+         match texts {
+            Ok(texts) => TEXTS.set(Some(texts)),
+            Err(err) => {
+               write(
+                  Level::Info,
+                  &format!("previews are drawn as text: {}", err.name()),
+               );
+            },
+         }
+      }
       STATE.with_borrow_mut(|state| {
          state.markup = markup;
          state.boxes = parts.has(DecorationPart::ContentPieces);
@@ -1138,6 +1317,12 @@ impl Plugin for MessageLinkEmbeds {
 
    fn render(tag: Hook, id: u64) -> Option<Rendered> {
       let place = tag.place()?;
+      let in_tree = STATE.with_borrow(|state| {
+         !state.refused && state.seen.contains(&id) && state.hosts.contains_key(&id)
+      });
+      if in_tree && place == 0 {
+         defer(Hook::Draw.into(), id);
+      }
       let (shown, ask) = STATE.with_borrow_mut(|state| {
          if !state.hosts.contains_key(&id) {
             return (None, place == 0 && state.asked.insert(id));
@@ -1147,6 +1332,9 @@ impl Plugin for MessageLinkEmbeds {
       });
       if ask {
          defer(Hook::Preview.into(), id);
+      }
+      if in_tree {
+         return None;
       }
       let shown = shown?;
       let markup = STATE.with_borrow(|state| state.markup);
@@ -1207,7 +1395,36 @@ impl Plugin for MessageLinkEmbeds {
       Some(Rendered { pieces, tint: None })
    }
 
-   async fn deferred(_tag: Hook, id: u64) {
-      resolve(id).await;
+   async fn deferred(tag: Hook, id: u64) {
+      if tag == Hook::Draw {
+         draw_tree(id);
+      } else {
+         resolve(id).await;
+      }
+   }
+
+   async fn surface_event(_tag: Hook, _area: String, _kind: String, payload: String) {
+      let ids = Value::parse(&payload)
+         .and_then(|said| said.get("ids"))
+         .map(|ids| ids.items().iter().filter_map(Value::unsigned).collect::<Vec<_>>())
+         .unwrap_or_default();
+      for id in ids {
+         let new = STATE.with_borrow_mut(|state| {
+            state.seen.insert(id)
+               && state
+                  .hosts
+                  .get(&id)
+                  .is_some_and(|host| !host.links.is_empty())
+         });
+         if new {
+            redraw(Some(id));
+         }
+      }
+   }
+
+   async fn ui_event(tag: Hook, event: Pressed, _spot: Spot) {
+      if let (Hook::Open(at), Pressed::Press) = (tag, event) {
+         tree::pressed(at);
+      }
    }
 }

@@ -204,6 +204,7 @@ pub unsafe fn building<R>(message_id: u64, config: *mut c_void, build: impl FnOn
       || config.is_null()
       || !installed()
       || !phoenix_runtime::wasm_decorates(Decoration::MessageEdits)
+      || crate::bodies::has_versions(message_id)
    {
       return build();
    }

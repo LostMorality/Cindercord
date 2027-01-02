@@ -28,11 +28,12 @@ use crate::{
    },
 };
 
-/// How much of a draft its preview shows, and in how many lines of about how
-/// many letters.
+/// How much of a draft its preview shows, in how many lines, how tall one is
+/// by its text's size, and how wide it is beside the Jump button.
 const MOST: usize = 500;
-const LINES: usize = 3;
-const LINE: usize = 56;
+const LINES: u32 = 3;
+const LINE_HEIGHT: f32 = 1.4;
+const WIDTH: u32 = 440;
 /// How tall the list gets before it scrolls.
 const HEIGHT: u32 = 400;
 
@@ -100,30 +101,17 @@ fn button(tag: u32, label: &str, style: ButtonStyle, disabled: bool) -> Result<N
    )
 }
 
-/// The start of `text` that fits the preview.
+/// The start of `text` its preview shows, of which three lines are drawn.
 pub fn preview(text: &str) -> String {
-   let mut out = String::new();
-   let (mut line, mut column, mut units) = (1, 0, 0);
-   for letter in text.chars() {
+   let mut units = 0;
+   let end = text.char_indices().find_map(|(at, letter)| {
       units += letter.len_utf16();
-      if units > MOST {
-         out.push('\u{2026}');
-         break;
-      }
-      if letter == '\n' || column == LINE {
-         if line == LINES {
-            out.push('\u{2026}');
-            break;
-         }
-         line += 1;
-         column = 0;
-      }
-      if letter != '\n' {
-         column += 1;
-      }
-      out.push(letter);
-   }
-   out
+      (units > MOST).then_some(at)
+   });
+   end.map_or_else(
+      || text.to_owned(),
+      |end| format!("{}\u{2026}", &text[..end]),
+   )
 }
 
 fn row(index: u32, entry: &Entry) -> Result<Node, UiError> {
@@ -151,10 +139,9 @@ fn row(index: u32, entry: &Entry) -> Result<Node, UiError> {
       margin: (8, 0),
       ..COLUMN
    })?;
-   text.insert(
-      &label(&preview(&entry.content), 16, 400, "text-default")?,
-      None,
-   );
+   let content = label(&preview(&entry.content), 16, 400, "text-default")?;
+   content.set_label_lines(LINES, LINE_HEIGHT, WIDTH)?;
+   text.insert(&content, None);
    details.insert(&text, None);
    row.insert(&details, None);
    row.insert(

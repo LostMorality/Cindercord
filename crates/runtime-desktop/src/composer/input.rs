@@ -209,8 +209,12 @@ unsafe extern "C" fn field_detour(
    let previous_list = LIST_DRAWN.replace(false);
    // SAFETY: the render's own pane and Context, before it runs.
    let drawing = super::room::DRAWING.replace(unsafe { make_room(a0, a4) });
+   #[cfg(x86_desktop)]
+   let channel = super::mark::CHANNEL.replace(a1 as u64);
    // SAFETY: forwards every argument to the render.
    let mut out = unsafe { orig(a0, a1, a2, a3, a4) };
+   #[cfg(x86_desktop)]
+   super::mark::CHANNEL.set(channel);
    super::room::DRAWING.set(drawing);
    IN_FIELD.set(in_field);
    if FIELD_DRAWN.replace(previous_field) {
@@ -683,6 +687,90 @@ pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize
    let _ = focus;
 }
 
+/// Inserts `text` into the editor `entity` in place of `picked`, even when
+/// something else is picked by now. Once `picked` is gone it goes to the text
+/// cursor.
+///
+/// # Safety
+///
+/// `entity` is a live `Entity<RichTextState>` nothing leases and `app` its
+/// App, on GPUI's thread.
+#[cfg(all(x86_desktop, windows))]
+pub unsafe fn insert_over(
+   entity: *const u8,
+   app: *mut c_void,
+   text: &str,
+   picked: &crate::modal::field_keys::Picked,
+) -> bool {
+   use super::draft;
+   // SAFETY: forwarded from the caller. The offsets are where a `str` in the
+   // live state's text starts and ends, so char boundaries of it.
+   unsafe {
+      let state = draft::editor_state_of(entity, app.cast());
+      if !state.is_null()
+         && !draft::composing(state)
+         && draft::text_of(state).is_some_and(|(now, ..)| picked.is_in(&now))
+      {
+         draft::select(state, picked.at.start, picked.at.end);
+      }
+   }
+   INPUT
+      .get()
+      // SAFETY: forwarded from the caller.
+      .is_some_and(|input| unsafe { insert_text(input.insert, entity, app, text) })
+}
+
+/// The words of an `Entity<RichTextState>` or its `WeakEntity`: its id, then
+/// GPUI's weak count of its entities and the type.
+#[cfg(x86_desktop)]
+pub type EditorEntity = [u64; phoenix_sigs::layout::ENTITY / 8];
+
+/// What every editor's `Entity` holds beside its id, the same for all of them
+/// and live as long as the App.
+#[cfg(x86_desktop)]
+static EDITOR_KIND: OnceLock<EditorEntity> = OnceLock::new();
+
+/// Keeps what the live `editor` has in common with the others.
+#[cfg(x86_desktop)]
+pub fn met_editor(editor: EditorEntity) {
+   let _ = EDITOR_KIND.set(editor);
+}
+
+/// The `Entity` of the editor `id`, `None` before any editor was met.
+#[cfg(x86_desktop)]
+fn editor_entity(id: u64) -> Option<EditorEntity> {
+   let mut entity = *EDITOR_KIND.get()?;
+   entity[0] = id;
+   Some(entity)
+}
+
+/// Runs `change` on the editor whose entity id is `id`, one of a field beside
+/// the message box.
+///
+/// # Safety
+///
+/// `app` is the App that had `id`, on GPUI's thread, and nothing leases it.
+#[cfg(x86_desktop)]
+pub(super) unsafe fn change_editor(change: &Change, id: u64, app: *mut c_void) -> bool {
+   let Some(input) = INPUT.get() else { return false };
+   // The insertion clones the entity, weak count and all, not only its id.
+   let Some(entity) = editor_entity(id) else {
+      return false;
+   };
+   let entity = &raw const entity;
+   // `run` finds the state through the editor's address.
+   let _ = entity.expose_provenance();
+   // SAFETY: a whole `Entity` with the weak count the App keeps alive. The
+   // state is looked up before anything is inserted, so an id that is gone
+   // changes nothing.
+   unsafe {
+      if super::draft::editor_state_of(entity.cast(), app.cast()).is_null() {
+         return false;
+      }
+      run(change, entity.cast(), app, input.insert)
+   }
+}
+
 /// Runs `change` on the pane's editor, answering whether it did.
 ///
 /// # Safety
@@ -755,7 +843,18 @@ unsafe fn run(change: &Change, editor: *const u8, app: *mut c_void, insert: Inse
 
 #[cfg(all(test, x86_desktop))]
 mod tests {
-   use super::record_pane;
+   use super::{
+      editor_entity,
+      met_editor,
+      record_pane,
+   };
+
+   #[test]
+   fn an_editor_is_made_whole_from_another() {
+      assert_eq!(editor_entity(9), None);
+      met_editor([7, 1, 2, 3]);
+      assert_eq!(editor_entity(9), Some([9, 1, 2, 3]));
+   }
 
    #[test]
    fn each_pane_keeps_its_own_channel() {

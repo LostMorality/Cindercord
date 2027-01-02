@@ -41,22 +41,18 @@ use sunbird::plugin::{
       Cell,
       sql,
    },
-   surfaces::call,
-   types::{
-      Icon,
-      Place,
+   surfaces::{
+      Listener,
+      call,
+      listen,
    },
-   ui::{
-      Action,
-      Choice,
-      MenuAction,
-      MenuTarget,
-      add_status_action,
-      toast,
-   },
+   types::Place,
+   ui::toast,
 };
 use sunbird_sdk::{
    Event,
+   ComposerKind,
+   MenusKind,
    NoticesOp,
    Surface,
    ToastKind,
@@ -76,15 +72,15 @@ const DAY_MS: u64 = 86_400_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
-   Row,
+   Menu,
    Dialog,
    Text,
    ClearAfter,
    Cancel,
    Keep,
    Save,
-   /// Presses on a preset's Delete Preset carry its place past this.
-   Delete,
+   /// Keep in Discord's own dialog.
+   KeepOwn,
 }
 
 #[derive(Clone, sunbird_sdk::FromJson, sunbird_sdk::ToJson)]
@@ -163,23 +159,90 @@ impl Preset {
       }
    }
 
-   /// A menu row draws only a custom emoji, as its icon, so one that is text
-   /// goes before the text, and a custom one alone shows its name too.
-   fn label(&self) -> String {
-      match &self.emoji {
-         Some(emoji) if emoji.id.is_none() => {
-            format!("{} {}", emoji.name, self.text)
-               .trim_end()
-               .to_owned()
-         },
+   /// Its row and the Delete Preset in that one's submenu. A menu has no row
+   /// without a text, so an emoji alone shows its name too.
+   fn row(&self, lacks_nitro: bool) -> Child {
+      let label = match &self.emoji {
          Some(emoji) if self.text.trim().is_empty() => format!(":{}:", emoji.name),
          _ => self.text.clone(),
+      };
+      Child {
+         id: self.id(),
+         label,
+         icon: self.emoji.as_ref().map(RowIcon::from),
+         disabled: lacks_nitro && self.emoji.as_ref().is_some_and(|emoji| emoji.id.is_some()),
+         children: vec![Leaf {
+            id:    DELETE.to_owned(),
+            label: "Delete Preset".to_owned(),
+         }],
+      }
+   }
+
+   /// The row's id: presets are told apart by their text, as they are kept.
+   fn id(&self) -> String {
+      format!("preset {}", self.text)
+   }
+}
+
+/// The id of a preset's Delete Preset.
+const DELETE: &str = "delete";
+
+/// An icon of a menu row: a custom emoji's picture or a Unicode emoji.
+enum RowIcon {
+   Url(String),
+   Emoji(String),
+}
+
+impl From<&Emoji> for RowIcon {
+   fn from(emoji: &Emoji) -> Self {
+      match &emoji.id {
+         Some(id) => Self::Url(emoji_url(id)),
+         None => Self::Emoji(emoji.name.clone()),
       }
    }
 }
 
+impl ToJson for RowIcon {
+   fn write_json(&self, out: &mut String) {
+      match self {
+         Self::Url(url) => url.write_json(out),
+         Self::Emoji(emoji) => {
+            out.push_str("{\"emoji\":");
+            emoji.write_json(out);
+            out.push('}');
+         },
+      }
+   }
+}
+
+#[derive(sunbird_sdk::ToJson)]
+struct Row {
+   id:       String,
+   label:    String,
+   icon:     Option<RowIcon>,
+   children: Vec<Child>,
+}
+
+#[derive(sunbird_sdk::ToJson)]
+struct Child {
+   id:       String,
+   label:    String,
+   icon:     Option<RowIcon>,
+   disabled: bool,
+   children: Vec<Leaf>,
+}
+
+#[derive(sunbird_sdk::ToJson)]
+struct Leaf {
+   id:    String,
+   label: String,
+}
+
 thread_local! {
-   static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
+   static MENU: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
+   static KEEP: RefCell<Option<Listener>> = const { RefCell::new(None) };
+   /// Whether the account is known to have no Nitro.
+   static LACKS_NITRO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
    static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
    static SAVED: RefCell<Vec<Preset>> = const { RefCell::new(Vec::new()) };
    /// The custom status the account has.
@@ -195,12 +258,46 @@ fn stored() -> Vec<Preset> {
       .unwrap_or_default()
 }
 
+/// Puts Keep beside Save in Discord's own dialog, on builds that take it.
+fn add_keep() {
+   match listen(
+      Hook::KeepOwn.into(),
+      Surface::Composer.name(),
+      ComposerKind::CustomStatus.name(),
+      r#"{"label":"Keep","margin":20}"#,
+   ) {
+      Ok(keep) => KEEP.set(Some(keep)),
+      Err(err) => {
+         write(
+            Level::Info,
+            &format!("no Keep in Discord's own dialog: {}", err.name()),
+         );
+      },
+   }
+}
+
+/// The preset Discord's own dialog holds, as its press tells.
+fn held(payload: &str) -> Option<Preset> {
+   let held = Value::parse(payload)?;
+   let emoji = held.get("emoji").and_then(|emoji| {
+      Some(Emoji {
+         animated: false,
+         id:       emoji.get("id").and_then(|id| id.text()),
+         name:     emoji.get("name")?.text()?,
+      })
+   });
+   Some(Preset {
+      emoji,
+      text: held.get("text")?.text()?,
+      clear_after: ClearAfter::from_json(held.get("clearAfter")?)?,
+   })
+}
+
 fn store() {
    let json = SAVED.with_borrow(ToJson::to_json);
    if let Err(err) = storage::set(PRESETS, &json) {
       write(Level::Error, &format!("saving the presets: {}", err.name()));
    }
-   draw_row();
 }
 
 fn remember(preset: Preset) {
@@ -223,13 +320,11 @@ fn remember(preset: Preset) {
    }
 }
 
-fn delete(at: usize) {
+fn delete(id: &str) {
    let known = SAVED.with_borrow_mut(|presets| {
-      let known = at < presets.len();
-      if known {
-         presets.remove(at);
-      }
-      known
+      let before = presets.len();
+      presets.retain(|preset| preset.id() != id);
+      presets.len() < before
    });
    if known {
       store();
@@ -241,53 +336,49 @@ fn emoji_url(id: &str) -> String {
    format!("https://cdn.discordapp.com/emojis/{id}.webp?size=48")
 }
 
-fn draw_row() {
-   let choice = |label: String, emoji: Option<&str>| {
-      Choice {
-         label,
-         icon: emoji.map(|id| Icon::Url(emoji_url(id))),
-         danger: false,
-      }
-   };
-   let row = CURRENT.with_borrow(|current| {
+/// The row in the status menu and the presets in its submenu.
+fn rows() -> String {
+   let (label, icon) = CURRENT.with_borrow(|current| {
       match current {
-         Some(custom) if custom.emoji_id != 0 => {
-            choice(
-               "Edit Custom Status".to_owned(),
-               Some(&custom.emoji_id.to_string()),
-            )
-         },
          Some(custom) => {
-            choice(
-               format!("{} Edit Custom Status", custom.emoji_name)
-                  .trim_start()
-                  .to_owned(),
-               None,
-            )
+            let icon = if custom.emoji_id != 0 {
+               Some(RowIcon::Url(emoji_url(&custom.emoji_id.to_string())))
+            } else {
+               (!custom.emoji_name.is_empty()).then(|| RowIcon::Emoji(custom.emoji_name.clone()))
+            };
+            ("Edit Custom Status", icon)
          },
-         None => choice("Set Custom Status".to_owned(), None),
+         None => ("Set Custom Status", None),
       }
    });
-   let children = SAVED.with_borrow(|presets| {
-      presets
-         .iter()
-         .map(|preset| {
-            let emoji = preset.emoji.as_ref();
-            choice(
-               preset.label(),
-               emoji.and_then(|emoji| emoji.id.as_deref()),
-            )
-         })
-         .collect()
-   });
-   ACTION.take();
-   match add_status_action(Hook::Row.into(), &MenuAction {
-      row,
-      priority: 0,
-      conditional: false,
-      children,
-   }) {
-      Ok(action) => ACTION.set(Some(action)),
+   let row = Row {
+      id: "custom-status".to_owned(),
+      label: label.to_owned(),
+      icon,
+      children: SAVED.with_borrow(|presets| {
+         presets
+            .iter()
+            .map(|preset| preset.row(LACKS_NITRO.get()))
+            .collect()
+      }),
+   };
+   vec![row].to_json()
+}
+
+fn add_row() {
+   let menu = [MenusKind::Rows, MenusKind::Pressed]
+      .into_iter()
+      .map(|kind| {
+         listen(
+            Hook::Menu.into(),
+            Surface::Menus.name(),
+            kind.name(),
+            r#"{"target":"status"}"#,
+         )
+      })
+      .collect::<Result<Vec<_>, _>>();
+   match menu {
+      Ok(menu) => MENU.set(menu),
       Err(err) => {
          write(
             Level::Warn,
@@ -299,16 +390,13 @@ fn draw_row() {
 
 fn set_current(current: Option<Custom>) {
    READS.set(READS.get() + 1);
-   let before = CURRENT.replace(current);
-   let emoji = |custom: &Custom| (custom.emoji_id, custom.emoji_name.clone());
-   if before.as_ref().map(emoji) != CURRENT.with_borrow(|current| current.as_ref().map(emoji)) {
-      draw_row();
-   }
+   CURRENT.set(current);
 }
 
 async fn read_current() {
    let turn = READS.get() + 1;
    READS.set(turn);
+   LACKS_NITRO.set(lacks_nitro().await);
    let found = match sql(USER_SETTINGS.to_owned(), Vec::new()).await {
       Ok(found) => found.rows,
       Err(err) => {
@@ -394,6 +482,21 @@ async fn set(preset: &Preset) {
    }
 }
 
+/// Sets the preset whose row has `id`.
+async fn pick(id: &str) {
+   let picked = |preset: &&Preset| preset.id() == id;
+   let Some(preset) = SAVED.with_borrow(|presets| presets.iter().find(picked).cloned()) else {
+      return;
+   };
+   let custom = preset
+      .emoji
+      .as_ref()
+      .is_some_and(|emoji| emoji.id.is_some());
+   if !custom || !lacks_nitro().await {
+      set(&preset).await;
+   }
+}
+
 struct StatusPresets;
 
 #[sunbird_sdk::plugin(
@@ -407,7 +510,8 @@ struct StatusPresets;
 impl Plugin for StatusPresets {
    async fn init() -> Result<(), String> {
       SAVED.set(stored());
-      draw_row();
+      add_row();
+      add_keep();
       let all = Filter {
          channel: None,
          guild:   None,
@@ -444,31 +548,32 @@ impl Plugin for StatusPresets {
       read_current().await;
    }
 
-   async fn menu_action(_tag: u32, child: Option<u32>, _target: MenuTarget, _id: u64) {
-      let Some(child) = child else {
-         dialog::open(CURRENT.with_borrow(Clone::clone));
+   fn surface_filter(_tag: u32, _area: String, _kind: String, _payload: String) -> Option<String> {
+      Some(rows())
+   }
+
+   async fn surface_event(tag: u32, _area: String, _kind: String, payload: String) {
+      if tag == u32::from(Hook::KeepOwn) {
+         if let Some(preset) = held(&payload) {
+            remember(preset);
+         }
+         return;
+      }
+      let Some(press) = Value::parse(&payload) else {
          return;
       };
-      let Some(preset) = SAVED.with_borrow(|presets| presets.get(child as usize).cloned()) else {
-         return;
-      };
-      let custom = preset
-         .emoji
-         .as_ref()
-         .is_some_and(|emoji| emoji.id.is_some());
-      if !custom || !lacks_nitro().await {
-         set(&preset).await;
+      let child = press.get("child").and_then(|child| child.text());
+      let preset = press
+         .get("path")
+         .and_then(|path| path.items().first()?.text());
+      match (child.as_deref(), preset) {
+         (Some(DELETE), Some(preset)) => delete(&preset),
+         (Some(preset), _) => pick(preset).await,
+         (None, _) => dialog::open(CURRENT.with_borrow(Clone::clone)),
       }
    }
 
    async fn ui_event(tag: u32, event: UiEvent, _place: Place) {
-      if let Some(at) = tag.checked_sub(Hook::Delete.into()) {
-         if matches!(event, UiEvent::Press) {
-            delete(at as usize);
-            dialog::draw_presets();
-         }
-         return;
-      }
       let Ok(tag) = Hook::try_from(tag) else {
          return;
       };
@@ -478,7 +583,6 @@ impl Plugin for StatusPresets {
          (Hook::Keep, UiEvent::Press) => {
             if let Some(preset) = dialog::preset() {
                remember(preset);
-               dialog::draw_presets();
             }
          },
          (Hook::Save, UiEvent::Press) | (Hook::Text, UiEvent::Submit(_)) => {

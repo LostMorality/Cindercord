@@ -11,6 +11,10 @@ use std::{
    fs,
    num::NonZero,
    ops::Deref,
+   panic::{
+      self,
+      AssertUnwindSafe,
+   },
    path::{
       Path,
       PathBuf,
@@ -257,9 +261,13 @@ impl<T: Serialize + DeserializeOwned> Locator<T> {
       Self { name, locate }
    }
 
-   /// [`get`] for this locator.
+   /// [`get`] for this locator. One that panics on code it did not expect
+   /// costs only what it is for, like one that finds nothing.
    pub fn get(&self, ix: &LazyIndex<'_>) -> Found<T> {
-      get(self.name, || (self.locate)(ix))
+      get(self.name, || {
+         panic::catch_unwind(AssertUnwindSafe(|| (self.locate)(ix)))
+            .unwrap_or_else(|_| Err("panicked".to_owned()))
+      })
    }
 }
 
@@ -303,6 +311,11 @@ pub static COMPOSER_DRAFT: Locator<phoenix_sigs::locate::composer::ComposerDraft
 #[cfg(any(x86_desktop, target_os = "macos"))]
 pub static RICH_TEXT_FOCUS: Locator<gpui::composer_input::RichTextFocus> =
    Locator::new("gpui::composer_input::focus", |ix| gpui::composer_input::focus(ix));
+#[cfg(x86_desktop)]
+pub static FOLLOWED_FOCUS: Locator<gpui::composer_input::FollowedFocus> =
+   Locator::new("gpui::composer_input::followed", |ix| {
+      gpui::composer_input::followed(ix, RICH_TEXT_FOCUS.get(ix)?.focused)
+   });
 pub static GPUI_LAYOUTS: Locator<GpuiLayout> = Locator::new("gpui_layout::gpui_layouts", |ix| {
    gpui_layout::gpui_layouts(ix, &GPUI.get(ix)?)
 });
@@ -310,6 +323,14 @@ pub static MODAL: Locator<Modal> = Locator::new("modal::modal", |ix| {
    let layout = GPUI_LAYOUTS.get(ix)?;
    modal::modal(ix, GPUI.get(ix)?.div_into_any, &layout.div)
 });
+#[cfg(x86_desktop)]
+pub static STATUS_FORM: Locator<gpui::custom_status::StatusForm> =
+   Locator::new("gpui::custom_status::status_form", |ix| {
+      gpui::custom_status::status_form(ix, MODAL.get(ix)?.modal_footer_button)
+   });
+#[cfg(all(windows, x86_desktop))]
+pub static FORWARD_DIALOG: Locator<locate::forward_dialog::Opener> =
+   Locator::new("forward_dialog::opener", |ix| locate::forward_dialog::opener(ix));
 #[cfg(any(x86_desktop, target_os = "macos"))]
 pub static VIEW_NOTIFY: Locator<gpui::ViewNotify> =
    Locator::new("gpui::view_notify", |ix| gpui::view_notify(ix));
@@ -356,6 +377,35 @@ pub static RETURNED_MENUS: Locator<ReturnedMenus> =
 pub static VIEWER_MENU: Locator<ViewerMenu> = Locator::new("menu_places::viewer_menu", |ix| {
    menu_places::viewer_menu(ix, MESSAGE_CONTEXT_MENU.get(ix)?.vec_push)
 });
+/// The server menu's items, which other menus are made of too.
+#[cfg(x86_desktop)]
+fn server_items(ix: &LazyIndex<'_>) -> Result<menu::ItemMenu, String> {
+   TARGET_MENUS
+      .get(ix)?
+      .guild?
+      .items
+      .ok_or_else(|| "the server menu is made of message menu items".to_owned())
+}
+#[cfg(x86_desktop)]
+pub static BADGE_WINDOW: Locator<locate::badge_window::BadgeWindow> =
+   Locator::new("badge_window::badge_window", |ix| {
+      locate::badge_window::badge_window(ix)
+   });
+#[cfg(x86_desktop)]
+pub static ROLE_MENU: Locator<locate::more_menus::RoleMenu> =
+   Locator::new("more_menus::role_menu", |ix| {
+      locate::more_menus::role_menu(ix, &server_items(ix)?)
+   });
+#[cfg(x86_desktop)]
+pub static EMOJI_ITEMS: Locator<locate::more_menus::EmojiItems> =
+   Locator::new("more_menus::emoji_items", |ix| {
+      locate::more_menus::emoji_items(ix, &server_items(ix)?)
+   });
+#[cfg(x86_desktop)]
+pub static HOSTED_MENUS: Locator<locate::more_menus::HostedMenus> =
+   Locator::new("more_menus::hosted_menus", |ix| {
+      locate::more_menus::hosted_menus(ix, &GIF_MENU.get(ix)?)
+   });
 pub static MENU_ROW: Locator<MenuRow> = Locator::new("menu_row::menu_row", |ix| {
    let icon = TARGET_MENUS
       .get(ix)?
@@ -508,6 +558,11 @@ pub static USER_SETTINGS_STATUS: Locator<usize> =
    Locator::new("settings::user_settings_status", |ix| {
       phoenix_sigs::locate::settings::user_settings_status(ix, USER_SETTINGS_SET.get(ix)?)
    });
+/// Where that setter takes `appearance.theme`, the account's theme.
+pub static USER_SETTINGS_THEME: Locator<usize> =
+   Locator::new("settings::user_settings_theme", |ix| {
+      phoenix_sigs::locate::settings::user_settings_theme(ix, USER_SETTINGS_SET.get(ix)?)
+   });
 pub static RUNNING_GAMES: Locator<locate::games::RunningGames> =
    Locator::new("games::running_games", |ix| locate::games::running_games(ix));
 pub static BUILTIN_TABLE: Locator<BuiltinTable> =
@@ -571,6 +626,11 @@ pub static VIEWER_OPENER: Locator<media_viewer::Opener> =
 #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
 pub static VIEWER_ZOOM: Locator<usize> =
    Locator::new("media_viewer::set_zoom", |ix| media_viewer::set_zoom(ix));
+#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+pub static LENS_SOURCE: Locator<media_viewer::LensSource> =
+   Locator::new("media_viewer::lens_source", |ix| {
+      media_viewer::lens_source(ix)
+   });
 pub static FAVORITE_MEDIA: Locator<FavoriteMedia> =
    Locator::new("favorite_media::favorite_media", |ix| {
       favorite_media::favorite_media(ix)
@@ -739,6 +799,16 @@ pub static MEMBER_ARGS: Locator<locate::names::MemberArgs> =
 pub static ZOOM: Locator<locate::header::Zoom> = Locator::new("header::zoom", |ix| {
    locate::header::zoom(ix, NAME_STYLE.get(ix)?.scale)
 });
+#[cfg(all(windows, x86_desktop))]
+pub static FILE_CARD: Locator<locate::file_card::FileCard> =
+   Locator::new("file_card::file_card", |ix| {
+      locate::file_card::file_card(ix, HEADER.get(ix)?.child_node)
+   });
+#[cfg(all(windows, x86_desktop))]
+pub static FORWARD_FOOTER: Locator<locate::forward_footer::ForwardFooter> =
+   Locator::new("forward_footer::rows", |ix| {
+      locate::forward_footer::forward_footer(ix, HEADER.get(ix)?.child_node)
+   });
 pub static MESSAGE_ROW: Locator<MessageRow> =
    Locator::new("message::message_row", |ix| message::message_row(ix));
 pub static DEFERRED: Locator<locate::deferred::Deferred> =
@@ -801,6 +871,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &COMPOSER_DRAFT,
       #[cfg(any(x86_desktop, target_os = "macos"))]
       &RICH_TEXT_FOCUS,
+      #[cfg(x86_desktop)]
+      &FOLLOWED_FOCUS,
       &TEXT_FIELDS,
       &ANIMATION_FRAME,
       #[cfg(any(x86_desktop, target_os = "macos"))]
@@ -823,6 +895,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
       &VIEWER_ZOOM,
       #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+      &LENS_SOURCE,
+      #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
       &HIDDEN_CURSOR,
       #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
       &PICTURE,
@@ -839,6 +913,14 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &RETURNED_MENUS,
       #[cfg(x86_desktop)]
       &VIEWER_MENU,
+      #[cfg(x86_desktop)]
+      &BADGE_WINDOW,
+      #[cfg(x86_desktop)]
+      &ROLE_MENU,
+      #[cfg(x86_desktop)]
+      &EMOJI_ITEMS,
+      #[cfg(x86_desktop)]
+      &HOSTED_MENUS,
       &ICON_TABLE,
       &ICON_NAME_PRINTER,
       #[cfg(x86_desktop)]
@@ -853,6 +935,14 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &PROFILE_NAME,
       #[cfg(x86_desktop)]
       &MODAL,
+      #[cfg(x86_desktop)]
+      &STATUS_FORM,
+      #[cfg(all(windows, x86_desktop))]
+      &FORWARD_DIALOG,
+      #[cfg(all(windows, x86_desktop))]
+      &FILE_CARD,
+      #[cfg(all(windows, x86_desktop))]
+      &FORWARD_FOOTER,
       #[cfg(target_os = "linux")]
       &PRIMARY_DISPLAY,
       #[cfg(target_os = "linux")]

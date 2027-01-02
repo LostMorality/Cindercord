@@ -13,7 +13,7 @@
 //!
 //! | op | args | answer |
 //! |---|---|---|
-//! | `list` | `{}` | `[{name, title, enabled, kind, state, description, version, author, has_settings}]` |
+//! | `list` | `{}` | `[{name, title, enabled, kind, state, description, version, author, restart, has_settings}]` |
 //! | `get-settings` | `{plugin}` | `{key: value}` |
 //! | `set-settings` | `{plugin, settings}` | `null` (wasm: `{applied, skipped}`) |
 //! | `set-enabled` | `{plugin, enabled}` | `null` |
@@ -37,13 +37,20 @@
 //! | `whats-new` | `{}` | `{version, loader, plugins, busy, status, failure, changelog}` |
 //! | `check-updates` | `{}` | `null` |
 //! | `apply-updates` | `{}` | `null` |
-//! | `themes` | `{}` | `[{name, title, enabled, description, author, has_settings}]` |
+//! | `themes` | `{}` | `[{name, title, enabled, description, author, has_settings, online}]` |
 //! | `set-theme` | `{name, enabled}` | `null` |
 //! | `notice-log` | `{}` | `[{id, at, title, body, icon}]`, the newest first |
 //! | `clear-notice-log` | `{id?}` | `null` |
+//! | `share` | `{key, value}` | `null` |
+//! | `shared` | `{plugin, key}` | `{enabled, value}` |
+//! | `set-toolbox` | `{items}` | `null` |
+//! | `toolbox` | `{}` | `[{plugin, title, items}]` |
+//! | `press-toolbox` | `{plugin, id}` | `null` |
 //!
 //! Events: `plugin-toggled` `{plugin, enabled}` for each switch that changed
 //! and `plugins-changed` `{}` once per change to the list or any switch.
+//! `shared-changed` `{plugin, key, value}` and `toolbox-press` `{id}` come
+//! from [`crate::plugin_links`].
 
 use std::{
    collections::{
@@ -91,9 +98,11 @@ use serde_json::{
 
 use crate::{
    gpui::plugin_page::open_from_store,
+   plugin_links,
    surfaces::{
       any,
       emit,
+      of,
       unhooked,
    },
 };
@@ -132,14 +141,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Shows `plugin`'s own settings page, for the settings-pages surface. It
 /// needs no `hooks`, unlike opening another plugin's page.
-pub fn open_own(plugin: &str) {
+pub fn open_own(plugin: &str) -> Result<(), SurfaceError> {
    let plugin = plugin.to_owned();
    // A call holds the plugin's engine, and the page reads its settings.
-   std::thread::spawn(move || {
+   crate::settings_pages::open_later(move || {
       if !open_from_store(&plugin) {
          log::warn!("settings pages: {plugin}'s settings did not open");
       }
-   });
+   })
 }
 
 /// Who called: a wasm plugin can wait, a JS one holds the engine.
@@ -222,6 +231,11 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
          crate::notice_log::clear(id);
          Ok(Value::Null)
       },
+      "share" => plugin_links::share(&caller.name, &args),
+      "shared" => shared(&caller, &args),
+      "set-toolbox" => plugin_links::set_toolbox(&caller.name, &args),
+      "toolbox" => toolbox(&caller),
+      "press-toolbox" => press_toolbox(&caller, &args),
       other => return Err(unhooked(Surface::PluginStore, other)),
    }?;
    Ok(answer.to_string())
@@ -244,19 +258,29 @@ pub fn listened(listener: &SurfaceListener) -> Result<(), SurfaceError> {
          }
          Ok(())
       },
+      plugin_links::SHARED_CHANGED | plugin_links::TOOLBOX_PRESS => Ok(()),
       other => Err(unhooked(Surface::PluginStore, other)),
    }
 }
 
-/// Stops what [`listened`] started.
-pub const fn unlistened(_listener: &SurfaceListener) {}
-
-/// Tells the listeners what changed since the last round: call it whenever
-/// the plugin list or a switch may have changed. Cheap when nothing listens.
-pub fn plugins_changed() {
-   if listening() {
-      submit(Box::new(announce));
+/// Stops what [`listened`] started. Plugins have no unload hook, so the last
+/// `toolbox-press` listener of one going away takes its toolbox entries along.
+pub fn unlistened(listener: &SurfaceListener) {
+   let presses = plugin_links::TOOLBOX_PRESS;
+   if listener.kind == presses
+      && !of(Surface::PluginStore, presses)
+         .iter()
+         .any(|held| held.plugin == listener.plugin)
+   {
+      plugin_links::clear_toolbox(&listener.plugin);
    }
+}
+
+/// Lists the plugins anew for [`JS_SEEN`] and tells the listeners what changed
+/// since the last round: call it whenever the plugin list or a switch may have
+/// changed.
+pub fn plugins_changed() {
+   submit(Box::new(announce));
 }
 
 fn listening() -> bool {
@@ -266,10 +290,11 @@ fn listening() -> bool {
 /// Compares the plugins now with the last round and fires the events. Runs
 /// on the worker.
 fn announce() {
+   let plugins = all_blocking();
    if !listening() {
       return;
    }
-   let now = switches_of(&all_blocking());
+   let now = switches_of(&plugins);
    let before = lock(&SWITCHES).replace(now.clone());
    let (toggled, changed) = before.map_or_else(
       || (Vec::new(), true),
@@ -467,6 +492,7 @@ fn describe(plugin: &PluginInfo) -> Value {
       "description": plugin.header.description,
       "version": plugin.header.version,
       "author": plugin.header.author,
+      "restart": plugin.header.restart,
       "has_settings": plugin.settings.iter().any(|setting| chosen_of(&setting.control).is_some()),
    })
 }
@@ -1437,6 +1463,7 @@ fn whats_new() -> Value {
 
 fn themes() -> Value {
    let active = crate::looks::active_file();
+   let links = crate::theme_links::files(&crate::looks::themes_dir());
    Value::Array(
       crate::gpui_theme::list(&crate::looks::themes_dir())
          .into_iter()
@@ -1448,6 +1475,7 @@ fn themes() -> Value {
                "description": theme.description,
                "author": theme.author,
                "has_settings": theme.settings,
+               "online": links.contains(&theme.file),
             })
          })
          .collect(),
@@ -1569,6 +1597,57 @@ fn press_setting(caller: &Caller, args: &Value) -> Result<Value, SurfaceError> {
    Ok(Value::Null)
 }
 
+/// What `args.plugin` shares under `args.key`, and whether that plugin is on.
+/// One that isn't installed any more is off and keeps what it shared.
+fn shared(caller: &Caller, args: &Value) -> Result<Value, SurfaceError> {
+   let name = text_arg(args, "plugin")?;
+   let key = text_arg(args, "key")?;
+   // Often asked while Discord draws or answers, so the JS engine is only
+   // waited for when a plugin that isn't a wasm one shares something.
+   let mut plugins = with_wasm(Vec::new());
+   if !plugins.iter().any(|plugin| plugin.name == name) {
+      plugins = if plugin_links::shared(name, key)?.is_null() {
+         with_wasm(lock(&JS_SEEN).clone())
+      } else {
+         installed(caller)?
+      };
+   }
+   let plugin = named(&plugins, name);
+   Ok(json!({
+      "enabled": plugin.is_some_and(|plugin| plugin.state.is_on()),
+      "value": plugin_links::shared(plugin.map_or(name, |plugin| plugin.name.as_str()), key)?,
+   }))
+}
+
+/// The entries the plugins that are on add to the toolbox.
+fn toolbox(caller: &Caller) -> Result<Value, SurfaceError> {
+   let plugins = installed(caller)?;
+   let on = |name: &str| {
+      plugins
+         .iter()
+         .find(|plugin| plugin.name == name && plugin.state.is_on())
+   };
+   let mut listed = plugin_links::toolbox(|name| on(name).is_some());
+   for entry in listed.as_array_mut().into_iter().flatten() {
+      let title = entry["plugin"].as_str().and_then(on).map(PluginInfo::shown);
+      entry["title"] = json!(title);
+   }
+   Ok(listed)
+}
+
+/// Args `{plugin, id}`: presses entry `id` that `plugin`, which must be on,
+/// added to the toolbox.
+fn press_toolbox(caller: &Caller, args: &Value) -> Result<Value, SurfaceError> {
+   let name = text_arg(args, "plugin")?;
+   let id = text_arg(args, "id")?;
+   let plugins = installed(caller)?;
+   let plugin = named(&plugins, name).ok_or(SurfaceError::Invalid)?;
+   if !plugin.state.is_on() {
+      return Err(SurfaceError::Refused);
+   }
+   plugin_links::press_toolbox(&plugin.name, id)
+}
+
 /// Args `{css?: string, enabled?: bool}`: saves quick CSS and whether it is
 /// applied. Saving writes `themes.json`, so it runs on the worker.
 fn set_quick_css(args: &Value) -> Result<Value, SurfaceError> {
@@ -1603,6 +1682,26 @@ mod tests {
    };
 
    use super::*;
+
+   #[test]
+   fn a_plugin_that_stops_takes_its_toolbox_entries_along() {
+      let items = json!({ "items": [{ "id": "open", "label": "Open" }] });
+      plugin_links::set_toolbox("store-test-toolbox", &items).unwrap();
+      let listed = || plugin_links::toolbox(|plugin| plugin == "store-test-toolbox");
+      let mut listener = SurfaceListener {
+         id:      phoenix_runtime::next_surface_id(),
+         plugin:  "store-test-toolbox".to_owned(),
+         area:    Surface::PluginStore,
+         kind:    plugin_links::SHARED_CHANGED.to_owned(),
+         options: "null".to_owned(),
+         owner:   phoenix_runtime::SurfaceOwner::Js,
+      };
+      unlistened(&listener);
+      assert_eq!(listed().as_array().unwrap().len(), 1);
+      plugin_links::TOOLBOX_PRESS.clone_into(&mut listener.kind);
+      unlistened(&listener);
+      assert_eq!(listed(), json!([]));
+   }
 
    fn setting(key: &str, control: Control) -> Setting {
       Setting {

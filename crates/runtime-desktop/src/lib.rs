@@ -63,8 +63,10 @@ mod elements;
 #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
 mod embed_script;
 mod emoji;
+mod emoji_press;
 mod equicord_import;
 #[cfg(x86_desktop)] mod favorite_media;
+#[cfg(all(windows, x86_desktop))] mod file_cards;
 mod file_download;
 mod fix_codeblock_gap;
 #[cfg(x86_desktop)] mod media_actions;
@@ -77,13 +79,17 @@ mod media_actions {
 
    pub const fn note_row(_message: u64, _event: *const std::ffi::c_void) {}
 }
+#[cfg(x86_desktop)] mod badge_window;
 #[cfg(x86_desktop)] mod blocked_users;
 mod bodies;
+mod box_trees;
 #[cfg(windows)] mod bridge;
 #[cfg(windows)]
 #[path = "../../inject/src/channel.rs"]
 mod channel;
 #[cfg(all(x86_desktop, windows))] mod chat_files;
+#[cfg(all(x86_desktop, windows))] mod sent_files;
+#[cfg(all(x86_desktop, windows))] mod spell_words;
 #[cfg(x86_desktop)] mod chat_selection;
 #[cfg(all(x86_desktop, windows))] mod clipboard_paste;
 #[cfg(all(windows, x86_desktop))] mod downloads;
@@ -95,12 +101,15 @@ mod folder_icons;
 mod folder_toggle;
 #[cfg(x86_desktop)] mod folds;
 mod forward;
+#[cfg(all(windows, x86_desktop))] mod forward_dialog;
+#[cfg(all(windows, x86_desktop))] mod forward_footer;
 mod forward_to_self;
 mod frames;
 #[cfg(x86_desktop)] mod friend_requests;
 mod games;
 mod gateway_requests;
 mod gateway_send;
+mod connection_links;
 mod gif_favorites;
 mod gif_menu;
 #[cfg(any(x86_desktop, arm64_desktop))] mod gif_paste;
@@ -138,6 +147,7 @@ mod media_viewer;
 mod member_list;
 mod members;
 mod message;
+mod message_bounds;
 #[cfg(all(windows, x86_desktop))] mod message_alerts;
 #[cfg(x86_desktop)] mod message_fade;
 #[cfg(x86_desktop)] mod message_toolbar;
@@ -258,12 +268,15 @@ mod pins;
 mod plain_status_icons;
 mod plain_typing_dots;
 mod plugin_menu;
+mod plugin_links;
 mod plugin_store;
 mod presence;
 #[cfg(windows)] mod presence_refresh;
 mod profile;
 #[cfg(x86_desktop)] mod profile_badges;
 #[cfg(all(windows, x86_desktop))] mod profile_tabs;
+mod own_activity_buttons;
+mod user_panel_roll;
 mod remove_activity_section;
 mod remove_channel_suggestions;
 mod settings_pages;
@@ -272,6 +285,9 @@ mod show_poll_vote_counts;
 mod show_resource_channels;
 mod skip_blocked_profile_prompt;
 mod spotify_premium;
+#[cfg(x86_desktop)]
+mod status_form;
+mod still;
 mod still_typing_dots;
 mod support_servers;
 mod surfaces;
@@ -300,6 +316,7 @@ use std::{
 use phoenix_hook::image::Image;
 use phoenix_runtime::{
    AccountStatus,
+   BoxPlace,
    ButtonSpec,
    ButtonStyle,
    ChoiceSpec,
@@ -424,6 +441,7 @@ const fn panel_chrome(look: &FloatingPanelLook) -> floating_panels::Chrome {
       min_width:     look.min_width,
       max_width:     look.max_width,
       overlay:       look.overlay,
+      dim:           look.dim,
    }
 }
 
@@ -743,6 +761,10 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("window_clicks", || window_clicks::install(&ix));
    #[cfg(any(x86_desktop, target_os = "macos"))]
    feature("ctrl_enter", || ctrl_enter::install(&image, &ix));
+   #[cfg(x86_desktop)]
+   feature("text_fields", || composer::fields::install(&image, &ix));
+   #[cfg(x86_desktop)]
+   feature("status_form", || status_form::install(&image, &ix));
    feature("modal_dismiss", || modal::install_dismiss(&ix));
    feature("windows_over_chat", || deferred::install(&image, &ix));
    if X86_CODE {
@@ -769,6 +791,10 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    }
    #[cfg(x86_desktop)]
    feature("menu_places", || context_menu::places::install(&image, &ix));
+   #[cfg(x86_desktop)]
+   feature("more_menus", || context_menu::more::install(&image, &ix));
+   #[cfg(x86_desktop)]
+   feature("badge_window", || badge_window::install(&image, &ix));
    feature("gif_menu", || gif_menu::install(&image, &ix));
    feature("completions", || completions::install(&image, &ix));
    #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
@@ -777,6 +803,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("clients", || clients::install(&image, &ix));
    feature("user_settings", || user_settings::install(&ix));
    feature("account_status", || user_settings::install_status(&ix));
+   feature("account_theme", || user_settings::install_theme(&ix));
    feature("running_games", || games::install(&image, &ix));
    #[cfg(any(x86_desktop, target_os = "macos"))]
    feature("voice", || voice::install(&ix));
@@ -855,6 +882,9 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    #[cfg(x86_desktop)]
    feature("message_toolbar_context", || message_toolbar::install_context(&ix));
    // Reads the handlers `gif_picker` hooks.
+   feature("connection_links", || connection_links::install(&image, &ix));
+   #[cfg(all(x86_desktop, windows))]
+   feature("spell_words", || spell_words::install(&ix));
    feature("gif_favorites", || gif_favorites::install(&image, &ix));
    feature("gif_picker", || gif_picker::install(&image, &ix));
    #[cfg(all(windows, x86_desktop))]
@@ -918,6 +948,12 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("wheel", || wheel::install(&image, &ix));
    #[cfg(all(windows, x86_desktop))]
    feature("message_alerts", || message_alerts::install(&image, &ix));
+   #[cfg(all(windows, x86_desktop))]
+   feature("forward_dialog", || forward_dialog::install(&image, &ix));
+   #[cfg(all(windows, x86_desktop))]
+   feature("file_cards", || file_cards::install(&image, &ix));
+   #[cfg(all(windows, x86_desktop))]
+   feature("forward_footer", || forward_footer::install(&image, &ix));
    #[cfg(x86_desktop)]
    feature("autocomplete_floor", || autocomplete_floor::install(&image, &ix));
    #[cfg(x86_desktop)]
@@ -1424,9 +1460,12 @@ impl Platform for Desktop {
       stream_source::cursor_screen()
    }
 
-   #[cfg(all(x86_desktop, windows))]
    fn account_switched(&self) {
+      #[cfg(any(x86_desktop, all(target_os = "macos", target_arch = "aarch64")))]
+      role_colors::account_switched();
+      #[cfg(all(x86_desktop, windows))]
       unread_badge::active::sync_front();
+      account_standing::account_switched();
    }
 
    fn front_account(&self) -> FrontAccount {
@@ -1440,8 +1479,10 @@ impl Platform for Desktop {
       let front = phoenix_runtime::store::front_account(&state.files_dir())
          .and_then(|id| id.parse().ok())
          .map_or(FrontAccount::Untracked, FrontAccount::User);
-      #[cfg(all(x86_desktop, windows))]
+      #[cfg(any(x86_desktop, all(target_os = "macos", target_arch = "aarch64")))]
       if let FrontAccount::User(user) = front {
+         role_colors::front_observed(&state.files_dir(), user);
+         #[cfg(all(x86_desktop, windows))]
          unread_badge::active::front_ready(user);
       }
       front
@@ -1576,6 +1617,7 @@ impl Platform for Desktop {
                   place,
                   icon,
                   art: button.icon.as_ref().and_then(icons::path),
+                  hover: None,
                   label,
                   priority,
                });
@@ -1853,9 +1895,25 @@ impl Platform for Desktop {
       Ok(())
    }
 
+   fn mount_user_panel(&self, id: u64, page: &PageSpec) -> Result<(), UiRefusal> {
+      if !user_panel::hooked() || !modal::draws_nodes() || !gpui::supports_push_any() {
+         return Err(UiRefusal::NotFoundInThisBuild);
+      }
+      user_panel::nodes::mount(id, page.root.clone());
+      Ok(())
+   }
+
+   fn mount_in_box(&self, id: u64, place: &BoxPlace, page: &PageSpec) -> Result<(), UiRefusal> {
+      box_trees::mount(id, place, &page.root)
+   }
+
    fn update_page(&self, id: u64, page: &PageSpec) {
       if crate::settings_pages::update_nodes(id, &page.root) {
          // Its settings page is built again on the page worker.
+      } else if user_panel::nodes::update(id, &page.root) {
+         // The panel draws them on its next frame.
+      } else if box_trees::update(id, &page.root) {
+         // The box is laid out again with the new nodes.
       } else if crate::settings_pages::update(id, || page_modal(id, page, false)) {
          // The settings pane draws the new page on its next frame.
       } else if plugin_menu::update(id, &page.root) {
@@ -1882,7 +1940,9 @@ impl Platform for Desktop {
    }
 
    fn close_page(&self, id: u64) {
-      if crate::settings_pages::unmount_nodes(id)
+      if box_trees::close(id)
+         || crate::settings_pages::unmount_nodes(id)
+         || user_panel::nodes::unmount(id)
          || crate::settings_pages::close(id)
          || floating_panels::close(id)
          || plugin_menu::close_page(id)
@@ -1934,6 +1994,7 @@ impl Platform for Desktop {
          Tweak::CtrlEnterSend => Hold::CtrlEnterSend,
          Tweak::GifPaste => Hold::GifPaste,
          Tweak::GifPickerFavorites => Hold::Patch(Patch::GifFavorites),
+         Tweak::ConnectionLinks => Hold::Patch(Patch::ConnectionLinks),
          Tweak::ActiveAccountBadge => Hold::ActiveAccountBadge,
          Tweak::ExpandedMessageToolbar => Hold::ExpandedMessageToolbar,
          Tweak::PlainFolderIcons => Hold::PlainFolders,
@@ -1989,6 +2050,9 @@ impl Platform for Desktop {
          Tweak::PlainStatusIcons => Hold::Patch(Patch::PlainStatusIcons),
          Tweak::ColorMobileStatus => Hold::Patch(Patch::ColorMobileStatus),
          Tweak::RemoveActivitySection => Hold::Patch(Patch::RemoveActivitySection),
+         Tweak::OwnActivityButtons => Hold::Patch(Patch::OwnActivityButtons),
+         Tweak::AlwaysShowUsername => Hold::Patch(Patch::AlwaysShowUsername),
+         Tweak::PlainMemberNames => Hold::Patch(Patch::PlainMemberNames),
          Tweak::RemoveChannelSuggestions => Hold::Patch(Patch::RemoveChannelSuggestions),
          Tweak::NeverPausePreviews => Hold::Patch(Patch::NeverPausePreviews),
          Tweak::HideCollapsedChannels => Hold::Patch(Patch::HideCollapsedChannels),
@@ -1999,6 +2063,7 @@ impl Platform for Desktop {
          Tweak::ForceRoleIcon => Hold::Patch(Patch::ForceRoleIcon),
          Tweak::FixCodeblockGap => Hold::Patch(Patch::FixCodeblockGap),
          Tweak::HideSimplifiedPermissions => Hold::HiddenSimplePermissions,
+         Tweak::CollapseSimplifiedPermissions { closed } => Hold::FoldedSimplePermissions { closed },
          Tweak::SortFriendRequests => Hold::SortedFriendRequests,
          Tweak::FriendRequestDates => Hold::FriendRequestDates,
          Tweak::BlockedUserTools => Hold::BlockedUserTools,
@@ -2457,9 +2522,6 @@ impl Platform for Desktop {
 
    fn started(&self, _first_run: bool, plugins: &[String]) {
       early_holds::settle(plugins);
-      // The start thread usually gets here before Discord's first frame, so a
-      // hidden saved theme doesn't flash.
-      looks::follow_theme_plugins();
       backdrop::started();
       let Some(state) = phoenix_runtime::state() else {
          return;
@@ -2504,6 +2566,7 @@ impl Platform for Desktop {
          }
       }
       std::thread::spawn(discord_version::check);
+      plugin_store::plugins_changed();
       app_icon::start();
       // An Equicord build whose start() failed is stopped for this run, not left
       // half running; its failure shows once plugins had time to report.
@@ -2548,7 +2611,6 @@ impl Platform for Desktop {
 
    fn plugins_changed(&self) {
       early_holds::plugins_changed();
-      looks::follow_theme_plugins();
       backdrop::check_soon();
       plugin_store::plugins_changed();
       notices::plugins_changed();
@@ -2886,6 +2948,16 @@ impl Platform for Desktop {
          #[cfg(not(x86_desktop))]
          PageControl::HoverRow => return Err(UiRefusal::NotOnThisPlatform),
          PageControl::ServerIcon => server_icon::ready(),
+         PageControl::Tooltip => composer::buttons::has_tooltips(),
+         PageControl::HoverUnderline => gpui::supports_hover_style(),
+         PageControl::InputKeys => modal::field_keys::ready(),
+         PageControl::LinkPaste => modal::field_keys::masks_links(),
+         PageControl::Layer
+         | PageControl::Floating
+         | PageControl::HoverShown
+         | PageControl::Motion
+         | PageControl::SliderBar
+         | PageControl::ScrollEnd => modal::draws_extra(control),
       };
       if drawn && modal::hooked() && gpui::supports_push_any() {
          Ok(())
@@ -3058,6 +3130,7 @@ impl Platform for Desktop {
          Decoration::ChannelStart | Decoration::ChannelEnd => channels::hooked(),
          #[cfg(x86_desktop)]
          Decoration::IncomingCall => voice_places::takes_call(),
+         Decoration::AuthorName => headers::marks() && elements::supported(),
          _ => false,
       };
       draws && modal::can_listen()
@@ -3118,6 +3191,9 @@ fn redecorate(decoration: Decoration, id: Option<u64>) {
       | Decoration::VoiceCard
       | Decoration::IncomingCall
       | Decoration::MemberListTop => {
+         if decoration == Decoration::AuthorName {
+            double_click::set_name_presses(phoenix_runtime::wasm_pressable(decoration));
+         }
          if let Some(place) = members::Place::of(decoration) {
             place.decorations().redecorate(id);
          }
@@ -3660,9 +3736,73 @@ fn install_update(
    })
 }
 
+/// Where Discord's Home button leads.
+#[cfg(x86_desktop)]
+const DIRECT_MESSAGES: &str = "discord://-/channels/@me";
+
+/// Goes from a server to Direct Messages with Discord's own shortcut, since the
+/// system may hand the link to another client or a browser. False outside
+/// servers, where the shortcut goes back to one, and when the last try went
+/// nowhere.
+#[cfg(x86_desktop)]
+fn leave_server() -> bool {
+   use std::sync::atomic::{
+      AtomicBool,
+      Ordering,
+   };
+
+   const SHORTCUT: &str = "nav::TogglePreviousGuild";
+   /// Longer than Discord takes to draw the other page.
+   const LEAVING: Duration = Duration::from_secs(1);
+   static TRIED: std::sync::Mutex<Option<(u64, std::time::Instant)>> = std::sync::Mutex::new(None);
+   /// A press waits for the window to take it, and a second one would come
+   /// back.
+   static PRESSING: AtomicBool = AtomicBool::new(false);
+
+   // Held until the press is noted, as two threads may ask at once.
+   let mut tried = TRIED
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+   if PRESSING.load(Ordering::Acquire) {
+      return true;
+   }
+   let Some(server) = folder_toggle::selected_server() else {
+      *tried = None;
+      return false;
+   };
+   if let Some((last, at)) = *tried
+      && last == server
+      && at.elapsed() < LEAVING * 4
+   {
+      // Within the first second it may still be drawing the other page.
+      return at.elapsed() < LEAVING;
+   }
+   if !gpui_actions::names().contains(&SHORTCUT) {
+      return false;
+   }
+   PRESSING.store(true, Ordering::Release);
+   drop(tried);
+   // Off this thread, which may be the one the window draws on.
+   std::thread::spawn(move || {
+      let pressed = gpui_actions::dispatch(SHORTCUT);
+      *TRIED
+         .lock()
+         .unwrap_or_else(std::sync::PoisonError::into_inner) =
+         Some((server, std::time::Instant::now()));
+      PRESSING.store(false, Ordering::Release);
+      if pressed.is_err() {
+         let _ = open_link(DIRECT_MESSAGES);
+      }
+   });
+   true
+}
+
 fn open_url(url: &str) -> Result<(), UiRefusal> {
    #[cfg(x86_desktop)]
    {
+      if url == DIRECT_MESSAGES && leave_server() {
+         return Ok(());
+      }
       let link = url.to_owned();
       let instead = move || {
          let _ = open_link(&link);

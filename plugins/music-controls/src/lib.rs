@@ -6,8 +6,11 @@ mod install;
 mod languages;
 mod lyrics;
 mod options;
+mod player;
 mod spotify;
+mod strip;
 mod tidal;
+mod view;
 mod web;
 
 use std::cell::{
@@ -19,6 +22,11 @@ use exports::sunbird::plugin::ui_handler::Event as UiEvent;
 use lyrics::{
    Line,
    Missing,
+};
+use player::{
+   Name,
+   Playing,
+   Song,
 };
 use sunbird::plugin::{
    gateway::{
@@ -45,10 +53,18 @@ use sunbird::plugin::{
       Panel,
       PanelButton,
       PanelProgress,
+      UiError,
       UserPanel,
       add_user_panel,
+      copy,
+      open_image,
+      open_url,
       toast,
    },
+};
+use view::{
+   Act,
+   View,
 };
 
 const SESSIONS_REPLACE: &str = "SESSIONS_REPLACE";
@@ -56,6 +72,10 @@ const CONNECTIONS_UPDATE: &str = "USER_CONNECTIONS_UPDATE";
 const TICK_MS: u32 = 1_000;
 /// A player paused for this long is taken down.
 const HIDE_MS: u64 = 5 * 60 * 1000;
+/// How long a drag of a slider rests before the player is told.
+const REST_MS: u32 = 300;
+/// What Discord says once something is copied.
+const COPIED: &str = "Copied to clipboard!";
 /// How many letters of a lyric fit in the panel.
 const WIDTH: usize = 30;
 const NOTE: &str = "\u{266a}";
@@ -102,9 +122,32 @@ enum Hook {
    TidalPlay,
    TidalNext,
    TidalRepeat,
+   SpotifySeek,
+   TidalSeek,
+   SpotifyVolume,
+   TidalVolume,
    Sessions,
    Connections,
    Install,
+}
+
+/// What handlers are told of: their own business, or something in the nodes of
+/// a player.
+#[derive(Clone, Copy)]
+enum Told {
+   Hook(Hook),
+   View(bool, View),
+}
+
+impl TryFrom<u32> for Told {
+   type Error = u32;
+
+   fn try_from(tag: u32) -> Result<Self, u32> {
+      match view::of(tag) {
+         Some((tidal, view)) => Ok(Self::View(tidal, view)),
+         None => Hook::try_from(tag).map(Self::Hook),
+      }
+   }
 }
 
 /// What a panel shows, to draw it only when that changes.
@@ -135,8 +178,15 @@ enum Repeat {
 
 struct Slot {
    kind:  Kind,
-   panel: UserPanel,
-   shown: Option<Shown>,
+   drawn: Drawn,
+}
+
+/// How a slot is drawn: as the original draws it, or on a client that can't in
+/// a plain panel.
+enum Drawn {
+   Player(player::Player),
+   Strip(strip::Strip),
+   Panel(UserPanel, Option<Shown>),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -151,7 +201,25 @@ enum Kind {
 #[derive(Default)]
 struct Sung {
    lines: Option<Vec<Line>>,
+   /// Which version they are, and which are saved.
+   using: Option<&'static str>,
+   saved: Vec<&'static str>,
    turn:  u64,
+}
+
+impl Sung {
+   fn now(&self, position: f64, fades: bool) -> strip::Sung<'_> {
+      let lines = self.lines.as_deref();
+      let (current, next) =
+         lines.map_or((None, None), |lines| lyrics::indexes(lines, position, fades));
+      strip::Sung {
+         lines,
+         current,
+         next,
+         using: self.using.unwrap_or(lyrics::ORIGINAL),
+         saved: &self.saved,
+      }
+   }
 }
 
 #[derive(Default)]
@@ -160,6 +228,11 @@ struct State {
    spotify: Sung,
    tidal:   Sung,
    missing: Missing,
+   /// The dialog with all the lyrics.
+   dialog:  Option<strip::Lyrics>,
+   /// Where each slider was last dragged to: Spotify's and TIDAL's place in the
+   /// song, then their volume.
+   dragged: [u64; 4],
    /// Since when each player, Spotify's and TIDAL's, has been paused.
    paused:  [Option<u64>; 2],
    _hooks:  Vec<Subscription>,
@@ -204,14 +277,16 @@ fn lay_out() {
    STATE.with_borrow_mut(|state| {
       state.slots.clear();
       for (kind, _) in order.into_iter().filter(|(_, wanted)| *wanted) {
-         match add_user_panel(None) {
-            Ok(panel) => {
-               state.slots.push(Slot {
-                  kind,
-                  panel,
-                  shown: None,
-               });
+         let nodes = match kind {
+            Kind::Spotify | Kind::Tidal => {
+               player::Player::new(kind == Kind::Tidal).map(Drawn::Player)
             },
+            Kind::SpotifyLyrics | Kind::TidalLyrics => {
+               strip::Strip::new(kind == Kind::TidalLyrics).map(Drawn::Strip)
+            },
+         };
+         match nodes.or_else(|_| add_user_panel(None).map(|panel| Drawn::Panel(panel, None))) {
+            Ok(drawn) => state.slots.push(Slot { kind, drawn }),
             Err(err) => write(Level::Warn, &format!("no panel: {}", err.name())),
          }
       }
@@ -336,12 +411,69 @@ fn progress(at: f64, length: f64) -> Option<(u64, u64)> {
    Some((at.clamp(0.0, length) as u64 / 1000 * 1000, length as u64))
 }
 
+fn artists(track: &spotify::Track) -> String {
+   track
+      .artists
+      .iter()
+      .map(|artist| artist.name.as_str())
+      .collect::<Vec<_>>()
+      .join(", ")
+}
+
+/// Something of Spotify's, which files of the user's own have no page for.
+fn spotify_name(kind: &'static str, id: &str, name: &str) -> Name {
+   Name {
+      name: name.to_owned(),
+      kind,
+      url: (!id.is_empty())
+         .then(|| format!("https://open.spotify.com/{}/{id}", if kind == "Song" { "track" } else { kind }.to_lowercase())),
+   }
+}
+
+fn spotify_song(track: &spotify::Track) -> Song {
+   Song {
+      cover:   track.cover.clone(),
+      title:   spotify_name("Song", &track.id, &track.name),
+      artists: track
+         .artists
+         .iter()
+         .map(|artist| spotify_name("Artist", &artist.id, &artist.name))
+         .collect(),
+      album:   (!track.album.is_empty())
+         .then(|| spotify_name("Album", &track.album_id, &track.album)),
+   }
+}
+
+fn tidal_song(track: &tidal::Track) -> Song {
+   let plain = |kind, name: &str| {
+      Name {
+         name: name.to_owned(),
+         kind,
+         url: None,
+      }
+   };
+   Song {
+      cover:   track.cover.clone(),
+      title:   Name {
+         url: (track.id != "0").then(|| {
+            track
+               .url
+               .clone()
+               .unwrap_or_else(|| format!("https://tidal.com/track/{}", track.id))
+         }),
+         ..plain("Song", &track.name)
+      },
+      artists: vec![plain("Artist", &track.artist)],
+      album:   track.album.as_deref().map(|album| plain("Album", album)),
+   }
+}
+
 fn spotify_shown(player: &spotify::Player) -> Option<Shown> {
    let track = player.track.as_ref()?;
    Some(Shown {
       cover:    track.cover.clone(),
       title:    track.name.clone(),
-      subtitle: credits(&track.artists.join(", "), &track.album, false),
+      subtitle: credits(&artists(track), &track.album, false),
       progress: progress(player.position(), track.duration),
       controls: Some(Controls {
          tidal:   false,
@@ -432,12 +564,75 @@ fn seen(paused: &mut Option<u64>, playing: bool) -> bool {
    now().saturating_sub(*paused.get_or_insert_with(now)) < HIDE_MS
 }
 
+fn logged(what: &str, drawn: Result<(), UiError>) {
+   if let Err(err) = drawn {
+      write(Level::Warn, &format!("drawing {what}: {}", err.name()));
+   }
+}
+
 fn draw() {
    let (spotify, tidal) = (spotify::player(), tidal::player());
    STATE.with_borrow_mut(|state| {
       let spotify_seen = seen(&mut state.paused[0], spotify.playing) && spotify.active;
       let tidal_seen = seen(&mut state.paused[1], tidal.playing);
+      let state = &mut *state;
+      // What a player of nodes shows, from what a plain panel does.
+      let playing = |tidal_player: bool| {
+         if tidal_player {
+            let track = tidal.track.as_ref().filter(|_| tidal_seen)?;
+            Some(Playing {
+               song:     tidal_song(track),
+               position: tidal.position(),
+               length:   track.duration * 1000.0,
+               controls: tidal_shown(&tidal)?.controls?,
+               volume:   tidal.volume.unwrap_or(100.0),
+            })
+         } else {
+            let track = spotify.track.as_ref().filter(|_| spotify_seen)?;
+            Some(Playing {
+               song:     spotify_song(track),
+               position: spotify.position(),
+               length:   track.duration,
+               controls: spotify_shown(&spotify)?.controls?,
+               volume:   spotify.volume,
+            })
+         }
+      };
+      let songs = [
+         spotify.track.as_ref().map(spotify_song),
+         tidal.track.as_ref().map(tidal_song),
+      ];
+      let sung = |tidal_lyrics: bool| {
+         if tidal_lyrics {
+            state.tidal.now(tidal.position(), false)
+         } else {
+            state.spotify.now(spotify.position(), true)
+         }
+      };
+      if let Some(dialog) = &mut state.dialog {
+         let tidal_dialog = dialog.tidal;
+         let song = songs[usize::from(tidal_dialog)].clone();
+         logged("the lyrics", dialog.follow(song, &sung(tidal_dialog)));
+      }
       for slot in &mut state.slots {
+         let (panel, old) = match &mut slot.drawn {
+            Drawn::Player(player) => {
+               logged("the player", player.show(playing(slot.kind == Kind::Tidal)));
+               continue;
+            },
+            Drawn::Strip(strip) => {
+               let tidal_strip = slot.kind == Kind::TidalLyrics;
+               let seen = if tidal_strip {
+                  tidal_seen && tidal.track.is_some()
+               } else {
+                  spotify_seen && spotify.track.is_some()
+               };
+               let sung = sung(tidal_strip);
+               logged("the lyrics", strip.show(seen.then_some(&sung)));
+               continue;
+            },
+            Drawn::Panel(panel, old) => (panel, old),
+         };
          let shown = match slot.kind {
             Kind::Spotify if spotify_seen => spotify_shown(&spotify),
             Kind::Tidal if tidal_seen => tidal_shown(&tidal),
@@ -449,9 +644,9 @@ fn draw() {
             },
             _ => None,
          };
-         if slot.shown != shown {
-            slot.panel.update(shown.as_ref().map(Shown::panel).as_ref());
-            slot.shown = shown;
+         if *old != shown {
+            panel.update(shown.as_ref().map(Shown::panel).as_ref());
+            *old = shown;
          }
       }
    });
@@ -474,17 +669,12 @@ async fn tick() {
 async fn sing_spotify() {
    let turn = STATE.with_borrow_mut(|state| {
       state.spotify.lines = None;
+      state.spotify.using = None;
+      state.spotify.saved.clear();
       state.spotify.turn += 1;
       state.spotify.turn
    });
    let current = || STATE.with_borrow(|state| state.spotify.turn == turn);
-   let put = |lines: Option<Vec<Line>>| {
-      STATE.with_borrow_mut(|state| {
-         if state.spotify.turn == turn {
-            state.spotify.lines = lines;
-         }
-      });
-   };
    let Some(track) = spotify::player()
       .track
       .filter(|track| !track.id.is_empty() && options::on(options::SPOTIFY_LYRICS))
@@ -492,7 +682,7 @@ async fn sing_spotify() {
       return;
    };
    let missing = STATE.with_borrow(|state| state.missing.has(&track.id));
-   let artist = track.artists.first().map_or("", String::as_str);
+   let artist = track.artists.first().map_or("", |artist| artist.name.as_str());
    let lines = if missing {
       None
    } else {
@@ -512,13 +702,194 @@ async fn sing_spotify() {
    if !current() {
       return;
    }
-   put(lines.clone());
-   if let Some(to) = options::conversion()
-      && let Some(lines) = lyrics::converted(&track.id, lines.as_deref(), &to, current).await
+   put(turn, &track.id, lines.clone(), lyrics::ORIGINAL);
+   let conversion = options::conversion()
+      .and_then(|to| lyrics::VERSIONS.into_iter().find(|version| *version == to));
+   if let Some(to) = conversion
+      && let Some(lines) = lyrics::converted(&track.id, lines.as_deref(), to, current).await
    {
-      put(Some(lines));
+      put(turn, &track.id, Some(lines), to);
    }
    draw();
+}
+
+/// Has Spotify's lyrics be `lines`, unless those of turn `turn` are no longer
+/// wanted.
+fn put(turn: u64, song: &str, lines: Option<Vec<Line>>, version: &'static str) {
+   STATE.with_borrow_mut(|state| {
+      if state.spotify.turn == turn {
+         state.spotify.using = lines.is_some().then_some(version);
+         state.spotify.lines = lines;
+         state.spotify.saved = lyrics::versions(song);
+      }
+   });
+}
+
+/// Shows the lyrics of the song in the version `to`, as its menu row asks.
+async fn switch_lyrics(to: &'static str) {
+   let Some(track) = spotify::player().track.filter(|track| !track.id.is_empty()) else {
+      return;
+   };
+   let (turn, using) = STATE.with_borrow_mut(|state| (state.spotify.turn, state.spotify.using));
+   if using == Some(to) {
+      return;
+   }
+   let current = || STATE.with_borrow(|state| state.spotify.turn == turn);
+   if let Some(lines) = lyrics::saved(&track.id, to) {
+      put(turn, &track.id, Some(lines), to);
+      draw();
+      return;
+   }
+   if to == lyrics::ORIGINAL {
+      let artist = track.artists.first().map_or("", |artist| artist.name.as_str());
+      match lyrics::original(&track.id, artist, &track.name).await {
+         Ok(Some(lines)) => put(turn, &track.id, Some(lines), to),
+         _ => lyrics::failed("Lyrics fetch failed", &format!("Failed to fetch {to} lyrics")),
+      }
+   } else {
+      let original = lyrics::saved(&track.id, lyrics::ORIGINAL);
+      let made = lyrics::converted(&track.id, original.as_deref(), to, current).await;
+      if made.is_some() {
+         put(turn, &track.id, made, to);
+      } else if to != lyrics::VERSIONS[1] && original.as_deref().is_some_and(lyrics::is_plain) {
+         // Lyrics that need no romanization stay as they are.
+         put(turn, &track.id, original, lyrics::ORIGINAL);
+      }
+   }
+   draw();
+}
+
+/// Tells a player where a slider was left, once it rests.
+fn drag(tidal: bool, volume: bool, value: &str) {
+   let Some(value) = value.parse::<f64>().ok().filter(|value| *value >= 0.0) else {
+      return;
+   };
+   let (value, slider) = (value.round() as u64, usize::from(volume) * 2 + usize::from(tidal));
+   if !volume {
+      if tidal {
+         tidal::show_at(value);
+      } else {
+         spotify::show_at(value);
+      }
+      draw();
+   }
+   STATE.with_borrow_mut(|state| state.dragged[slider] = value);
+   let hook = [
+      Hook::SpotifySeek,
+      Hook::TidalSeek,
+      Hook::SpotifyVolume,
+      Hook::TidalVolume,
+   ][slider];
+   defer(hook.into(), value);
+}
+
+/// Whether the slider `at` still is where it was left as `value`.
+async fn rests(at: usize, value: u64) -> bool {
+   sleep(REST_MS).await;
+   STATE.with_borrow(|state| state.dragged[at] == value)
+}
+
+fn copied(text: &str, says: &str) {
+   copy(text);
+   toast(says);
+}
+
+/// Does what a press on `view` does.
+async fn pressed(tidal: bool, view: View) {
+   let songs = || {
+      if tidal {
+         tidal::player().track.as_ref().map(tidal_song)
+      } else {
+         spotify::player().track.as_ref().map(spotify_song)
+      }
+   };
+   let opens = |url: &str| {
+      if let Err(err) = open_url(url) {
+         write(Level::Warn, &format!("opening {url}: {}", err.name()));
+      }
+   };
+   match view {
+      View::Cover => {
+         STATE.with_borrow_mut(|state| {
+            for slot in &mut state.slots {
+               if (slot.kind == Kind::Tidal) == tidal
+                  && let Drawn::Player(player) = &mut slot.drawn
+               {
+                  logged("the cover", player.expand());
+               }
+            }
+         });
+      },
+      View::Picture => {
+         if let Some(url) = songs().and_then(|song| song.cover)
+            && let Err(err) = open_image(&url)
+         {
+            write(Level::Warn, &format!("opening the cover: {}", err.name()));
+         }
+      },
+      View::OpenAlbum => {
+         if let Some(url) = songs().and_then(|song| song.album?.url) {
+            opens(&url);
+         }
+      },
+      View::Link(at, act) => {
+         let Some(song) = songs() else {
+            return;
+         };
+         let Some(name) = song.names().get(at).copied() else {
+            return;
+         };
+         let url = name.url.as_deref().unwrap_or_default();
+         match act {
+            Act::Open => opens(url),
+            Act::CopyName => copied(&name.name, COPIED),
+            Act::CopyLink => copied(&url.replacen("http://", "https://", 1), COPIED),
+         }
+      },
+      View::Strip => {
+         let song = songs();
+         let opened = STATE.with_borrow_mut(|state| {
+            drop(state.dialog.take());
+            let sung = if tidal {
+               state.tidal.now(tidal::player().position(), false)
+            } else {
+               state.spotify.now(spotify::player().position(), true)
+            };
+            let dialog = strip::Lyrics::open(tidal, song, &sung)?;
+            state.dialog = Some(dialog);
+            Ok(())
+         });
+         logged("the lyrics", opened);
+      },
+      View::CopyLyric => {
+         let text = STATE.with_borrow(|state| {
+            let sung = if tidal {
+               state.tidal.now(tidal::player().position(), false)
+            } else {
+               state.spotify.now(spotify::player().position(), true)
+            };
+            sung.text().map(str::to_owned)
+         });
+         if let Some(text) = text {
+            copied(&text, "Lyric copied!");
+         }
+      },
+      View::Line(at) => {
+         let time = STATE.with_borrow(|state| state.dialog.as_ref()?.time(at));
+         if let Some(time) = time {
+            let ms = (time.max(0.0) * 1000.0).round() as u64;
+            if tidal {
+               tidal::show_at(ms);
+               tidal::seek(ms).await;
+            } else {
+               spotify::show_at(ms);
+               spotify::seek(ms).await;
+            }
+            draw();
+         }
+      },
+      View::Seek | View::Volume | View::Provider | View::Dialog => {},
+   }
 }
 
 async fn sing_tidal() {
@@ -569,8 +940,8 @@ struct MusicControls;
 
 #[sunbird_sdk::plugin(
    platform: "desktop",
-   tags: Hook,
-   grants: [gateway, discord_read, http, local_sockets],
+   tags: Told,
+   grants: [gateway, discord_read, surfaces, http, local_sockets],
    description: "Music Controls and Lyrics for multiple services",
    version: "1.0.1",
    min_sunbird: "2026.12.23.1730",
@@ -639,7 +1010,7 @@ impl Plugin for MusicControls {
                sing_tidal().await;
             }
          },
-         options::POSITION => {
+         options::POSITION | options::HOVER => {
             lay_out();
             draw();
          },
@@ -662,8 +1033,19 @@ impl Plugin for MusicControls {
       }
    }
 
-   async fn deferred(tag: Hook, id: u64) {
+   async fn deferred(tag: Told, id: u64) {
+      let Told::Hook(tag) = tag else {
+         return;
+      };
       match tag {
+         Hook::SpotifySeek if rests(0, id).await => spotify::seek(id).await,
+         Hook::TidalSeek if rests(1, id).await => tidal::seek(id).await,
+         Hook::SpotifyVolume if rests(2, id).await => {
+            spotify::set_volume(u32::try_from(id).unwrap_or(100).min(100)).await;
+         },
+         Hook::TidalVolume if rests(3, id).await => {
+            tidal::set_volume(u32::try_from(id).unwrap_or(100)).await;
+         },
          Hook::Tick => tick().await,
          Hook::SpotifyRead => {
             if spotify::read().await {
@@ -680,7 +1062,30 @@ impl Plugin for MusicControls {
       }
    }
 
-   async fn ui_event(tag: Hook, event: UiEvent, _place: Place) {
+   async fn ui_event(tag: Told, event: UiEvent, _place: Place) {
+      let tag = match (tag, &event) {
+         (Told::Hook(tag), _) => tag,
+         (Told::View(tidal, view), UiEvent::Press) => {
+            pressed(tidal, view).await;
+            return;
+         },
+         (Told::View(tidal, view @ (View::Seek | View::Volume)), UiEvent::Input(value)) => {
+            drag(tidal, view == View::Volume, value);
+            return;
+         },
+         (Told::View(false, View::Provider), UiEvent::Input(value)) => {
+            if let Some(to) = lyrics::VERSIONS.into_iter().find(|version| version == value) {
+               switch_lyrics(to).await;
+            }
+            return;
+         },
+         (Told::View(_, View::Dialog), UiEvent::Dismissed) => {
+            let closed = STATE.with_borrow_mut(|state| state.dialog.take());
+            drop(closed);
+            return;
+         },
+         (Told::View(..), _) => return,
+      };
       if !matches!(event, UiEvent::Press) {
          return;
       }
@@ -705,8 +1110,8 @@ impl Plugin for MusicControls {
       draw();
    }
 
-   async fn gateway_event(tag: Hook, _payload: &Payload) {
-      if tag == Hook::Connections {
+   async fn gateway_event(tag: Told, _payload: &Payload) {
+      if matches!(tag, Told::Hook(Hook::Connections)) {
          spotify::linked();
       } else if uses_spotify() {
          spotify::changed();

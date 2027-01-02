@@ -1472,6 +1472,7 @@ fn header_items<'js>(
          key: u32::try_from(at).unwrap_or(u32::MAX),
          kind,
          children: Vec::new(),
+         extras: phoenix_runtime::NodeExtras::NONE,
       });
    }
    if children.is_empty() {
@@ -1488,6 +1489,7 @@ fn header_items<'js>(
             wrap:  false,
          },
          children,
+         extras: phoenix_runtime::NodeExtras::NONE,
       },
       on_event: Arc::new(move |event| {
          if let PageEvent::Pressed(key) = event {
@@ -1677,6 +1679,7 @@ fn page_sections<'js>(
                   description: sec.get::<_, Option<String>>("description")?,
                   keep_text:   value.is_none(),
                   initial:     value.unwrap_or_default(),
+                  placeholder: String::new(),
                   multiline:   sec.get::<_, Option<bool>>("multiline")?.unwrap_or(false),
                   on_change:   Arc::new(move |text| {
                      invoke_page_control(owner, at, Control::Typed(text));
@@ -1841,6 +1844,7 @@ impl AskedChrome {
          min_width:     self.min_width.or(was.min_width),
          max_width:     self.max_width.or(was.max_width),
          overlay:       was.overlay,
+         dim:           was.dim,
       }
    }
 }
@@ -2767,6 +2771,7 @@ fn add_header_button<'js>(
       place,
       icon,
       art,
+      hover: None,
       label,
       priority,
    });

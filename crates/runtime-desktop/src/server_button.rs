@@ -243,6 +243,10 @@ pub struct Row {
    /// Whether a line parts it from the row above.
    #[serde(default)]
    pub line:     bool,
+   /// The rows of its submenu, which opens beside it under the pointer. Their
+   /// own `children` are left out.
+   #[serde(default)]
+   pub children: Vec<Self>,
 }
 
 fn buttons() -> MutexGuard<'static, [Option<Button>; MAX]> {

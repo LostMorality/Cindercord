@@ -124,6 +124,8 @@ pub enum Act {
    Mute,
    Deafen,
    Status(usize),
+   Home,
+   Theme,
    QuickCss,
    Restart,
    TogglePlugin(String),
@@ -313,42 +315,79 @@ pub const KINDS: [(Kind, &str, Glyph); 3] = [
 pub struct Route {
    pub route: &'static str,
    pub label: &'static str,
-   /// The tab of Cindercord's settings it is.
-   pub tab:   &'static str,
+   /// The tab of Cindercord's settings it is, or `None` for a page of
+   /// Discord's own.
+   pub tab:   Option<&'static str>,
    words:     &'static [&'static str],
 }
 
-/// Discord's own pages can't be opened from here, so these are the ones the
-/// client mod adds.
-pub const ROUTES: [Route; 4] = [
+const fn discord(
+   route: &'static str,
+   label: &'static str,
+   words: &'static [&'static str],
+) -> Route {
+   Route {
+      route,
+      label,
+      tab: None,
+      words,
+   }
+}
+
+/// Discord's own pages, then the ones the client mod adds.
+pub const ROUTES: [Route; 20] = [
+   discord("my_account", "My Account", &["account", "profile"]),
+   discord("profiles", "Profiles", &["profile", "avatar", "bio"]),
+   discord("data_and_privacy", "Data & Privacy", &["privacy", "safety"]),
+   discord("devices", "Devices", &["sessions"]),
+   discord("connections", "Connections", &["integrations"]),
+   discord("appearance", "Appearance", &["theme", "dark", "light"]),
+   discord("accessibility", "Accessibility", &[]),
+   discord("voice_and_video", "Voice & Video", &[
+      "audio", "mic", "camera",
+   ]),
+   discord("chat", "Chat", &["messages"]),
+   discord("text_and_images", "Text & Images", &["text", "images"]),
+   discord("notifications", "Notifications", &[]),
+   discord("keybinds", "Keybinds", &["shortcuts"]),
+   discord("authorized_apps", "Authorized Apps", &["oauth", "apps"]),
+   discord("family_center", "Family Center", &["family", "safety"]),
+   discord("advanced", "Advanced", &["developer"]),
    Route {
       route: "equicord_main",
       label: "Equicord",
-      tab:   "settings",
+      tab:   Some("settings"),
       words: &["vencord"],
    },
    Route {
       route: "equicord_plugins",
       label: "Equicord Plugins",
-      tab:   "plugins",
+      tab:   Some("plugins"),
       words: &["plugins"],
    },
    Route {
       route: "equicord_themes",
       label: "Equicord Themes",
-      tab:   "themes",
+      tab:   Some("themes"),
       words: &["themes", "css"],
    },
    Route {
       route: "equicord_updater",
       label: "Equicord Updater",
-      tab:   "updater",
+      tab:   Some("updater"),
       words: &["update"],
+   },
+   Route {
+      route: "equicord_changelog",
+      label: "Equicord Changelog",
+      tab:   Some("changelog"),
+      words: &["changelog", "news"],
    },
 ];
 
-const MAIN: usize = 0;
-const UPDATER: usize = 3;
+const MAIN: usize = 15;
+const UPDATER: usize = 18;
+const CHANGELOG: usize = 19;
 
 pub const STATUSES: [(&str, &str); 4] = [
    ("online", "Online"),
@@ -357,18 +396,37 @@ pub const STATUSES: [(&str, &str); 4] = [
    ("invisible", "Invisible"),
 ];
 
+/// Discord's themes in the order Toggle Theme goes through them, by the name
+/// the host has for each.
+pub const THEMES: [(&str, &str); 4] = [
+   ("light", "Light"),
+   ("darker", "Ash"),
+   ("dark", "Dark"),
+   ("midnight", "Onyx"),
+];
+
 /// Every command that can run now, in the order of the original's sections.
 pub fn commands(store: &Store) -> Vec<Command> {
    const NAVIGATION: &str = "Navigation";
    const DISCORD: &str = "Discord";
    const EQUICORD: &str = "Equicord";
-   let mut all = vec![Command::page(
-      "navigation.server",
-      "Go to Server",
-      NAVIGATION,
-      &["guild", "server", "jump"],
-      Page::Servers,
-   )];
+   let mut all = vec![
+      Command::run(
+         "navigation.home",
+         "Go Home",
+         NAVIGATION,
+         &["friends", "dms", "home"],
+         Glyph::Home,
+         Act::Home,
+      ),
+      Command::page(
+         "navigation.server",
+         "Go to Server",
+         NAVIGATION,
+         &["guild", "server", "jump"],
+         Page::Servers,
+      ),
+   ];
    if current_place().guild.is_some() {
       all.push(Command::page(
          "navigation.channel",
@@ -416,6 +474,14 @@ pub fn commands(store: &Store) -> Vec<Command> {
          &["status", "online", "idle", "dnd", "invisible", "presence"],
          Page::Statuses,
       ),
+      Command::run(
+         "discord.toggleTheme",
+         "Toggle Theme",
+         DISCORD,
+         &["theme", "light", "ash", "dark", "onyx", "appearance"],
+         Glyph::Moon,
+         Act::Theme,
+      ),
       Command::page(
          "plugins.manage",
          "Manage Plugins",
@@ -446,6 +512,14 @@ pub fn commands(store: &Store) -> Vec<Command> {
          &["update", "updater", "version"],
          Glyph::Bolt,
          Act::Route(UPDATER),
+      ),
+      Command::run(
+         "equicord.changelog",
+         "Open Changelog",
+         EQUICORD,
+         &["changelog", "news", "whats new"],
+         Glyph::Bolt,
+         Act::Route(CHANGELOG),
       ),
       Command::run(
          "equicord.restart",

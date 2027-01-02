@@ -12,6 +12,7 @@ use std::{
    },
 };
 
+use exports::sunbird::plugin::ui_handler::Event as UiEvent;
 use icons::Look;
 use rooms::{
    Room,
@@ -49,6 +50,7 @@ use sunbird::plugin::{
       Glyph,
       GlyphArt,
       Piece,
+      Place,
       Rendered,
       decorate,
       open_url,
@@ -353,6 +355,14 @@ impl State {
          Hook::Messages,
          Decoration::AuthorName,
       );
+      if let Some(headers) = &self.headers
+         && let Err(err) = headers.set_pressable(true)
+      {
+         write(
+            Level::Debug,
+            &format!("icons in messages take no clicks: {}", err.name()),
+         );
+      }
       if !options.profile {
          self.profile.clear();
       } else if self.profile.is_empty() {
@@ -785,22 +795,21 @@ impl Plugin for UserVoiceShow {
          state.remember_drawn(id);
          Some((state.shown(id)?, state.tooltips))
       })?;
-      if tooltips {
-         let piece = PieceDetail {
-            tooltip: Some(&shown.tooltip),
-            color: Some("interactive-icon-default"),
-            ..PieceDetail::default()
-         };
-         let detail = Detail {
-            pieces: &[piece],
-            ..Detail::default()
-         };
-         let _ = call(
-            Surface::Decorations.name(),
-            DecorationsOp::Detail.name(),
-            &detail.json(),
-         );
-      }
+      let piece = PieceDetail {
+         tooltip: tooltips.then_some(&*shown.tooltip),
+         color: Some("interactive-icon-default"),
+         ..PieceDetail::default()
+      };
+      let detail = Detail {
+         pieces: &[piece],
+         ..Detail::default()
+      };
+      let themed = call(
+         Surface::Decorations.name(),
+         DecorationsOp::Detail.name(),
+         &detail.json(),
+      )
+      .is_ok();
       let side = if tag == Hook::Messages {
          HEADER_BOX
       } else {
@@ -809,12 +818,11 @@ impl Plugin for UserVoiceShow {
       Some(Rendered {
          pieces: vec![Piece {
             text:  String::new(),
-            color: Some(MUTED),
+            // Only hosts that take no theme color need one.
+            color: (!themed).then_some(MUTED),
             icons: vec![Glyph {
                art:   GlyphArt::Svg(shown.look.svg(side)),
-               // Members' rows give icons the piece's color, which is the
-               // theme's own. Headers need one said.
-               color: (tag == Hook::Messages).then_some(MUTED),
+               color: (tag == Hook::Messages && !themed).then_some(MUTED),
                uri:   None,
             }],
          }],
@@ -867,6 +875,18 @@ impl Plugin for UserVoiceShow {
          };
          users.iter().find_map(call).map(|call| call.channel)
       });
+      if let Some(channel) = channel {
+         click(channel).await;
+      }
+   }
+
+   async fn ui_event(tag: Hook, event: UiEvent, place: Place) {
+      if tag != Hook::Messages || !matches!(event, UiEvent::Press) {
+         return;
+      }
+      let channel = place
+         .channel
+         .and_then(|user| STATE.with_borrow(|state| Some(state.calls.get(&user)?.channel)));
       if let Some(channel) = channel {
          click(channel).await;
       }

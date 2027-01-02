@@ -80,6 +80,17 @@ pub fn note(id: u64, at: usize, json: Option<Arc<str>>) {
    }
 }
 
+/// Has the kept JSON of message `id` say anew whether it is deleted.
+pub fn flag(id: u64) {
+   let mut live = LIVE.write().unwrap_or_else(PoisonError::into_inner);
+   if let Some((at, Some(json))) = live.get(id).cloned() {
+      let json = crate::bodies::flagged(json.to_string(), id);
+      live.insert(id, (at, Some(json.into())));
+   }
+   drop(live);
+   crate::context_menu::forget_message(id);
+}
+
 /// The channel of message `id`, whose row renders or did.
 #[cfg(x86_desktop)]
 pub fn channel(id: u64) -> Option<u64> {

@@ -8,6 +8,7 @@ mod act;
 mod mute;
 mod options;
 mod permissions;
+mod picker;
 
 use std::cell::RefCell;
 
@@ -493,7 +494,7 @@ async fn double(press: Press, at: u64, spot: Option<(f64, f64)>, room: Room, opt
    let Some(action) = bound.action else {
       return;
    };
-   if press.started || !quick || !options.doubles(own, keys) || !room.allows(SEND_MESSAGES) {
+   if press.clicked.deleted || press.started || !quick || !options.doubles(own, keys) || !room.allows(SEND_MESSAGES) {
       return;
    }
    if defers {
@@ -639,6 +640,7 @@ impl Plugin for MessageClickActions {
    async fn setting_changed(key: OptionsKey, options: Options) {
       match key {
          OptionsKey::AddAdditionalReacts => options.show(),
+         OptionsKey::ReactEmoji => _ = picker::show_boxes(&options),
          OptionsKey::SingleClickModifier | OptionsKey::SingleClickOthersModifier => {
             watch_delete_key(&options);
          },
@@ -683,7 +685,8 @@ impl Plugin for MessageClickActions {
       let keys = press(clicked.clone(), &options, true);
       let room = permissions::room(ROOM, clicked.channel)?;
       let own = clicked.own;
-      if off_limits(room, &options)
+      if clicked.deleted
+         || off_limits(room, &options)
          || !options.doubles(own, keys)
          || options.defers(own, keys)
          || !room.allows(SEND_MESSAGES)
@@ -739,7 +742,7 @@ impl Plugin for MessageClickActions {
    }
 
    async fn ui_event(tag: u32, event: Event, _place: Place) {
-      if tag != DELETE_KEY {
+      if picker::event(tag, &event).await || tag != DELETE_KEY {
          return;
       }
       with(|state| {

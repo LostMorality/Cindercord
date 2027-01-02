@@ -219,7 +219,7 @@ fn screen() -> (u32, u32, f32) {
 /// Whether Windows is set to show animations, which a page asks as
 /// `prefers-reduced-motion`.
 #[cfg(windows)]
-fn moves() -> bool {
+pub fn moves() -> bool {
    /// `SPI_GETCLIENTAREAANIMATION`.
    const CLIENT_AREA_ANIMATION: u32 = 0x1042;
    #[link(name = "user32")]
@@ -233,7 +233,7 @@ fn moves() -> bool {
 }
 
 #[cfg(not(windows))]
-const fn moves() -> bool {
+pub const fn moves() -> bool {
    true
 }
 

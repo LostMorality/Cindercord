@@ -69,6 +69,18 @@ scenario!(
 );
 
 scenario!(
+   a_name_says_when_it_was_updated,
+   storage = Some(SAVED),
+   |app| {
+      open(app);
+      let page = app.page();
+      let tips = page.tooltips();
+      assert_eq!(tips.len(), 3);
+      assert!(tips[0].starts_with("bob, updated at "), "{tips:?}");
+   }
+);
+
+scenario!(
    finds_people_by_tag_and_username,
    storage = Some(SAVED),
    |app| {

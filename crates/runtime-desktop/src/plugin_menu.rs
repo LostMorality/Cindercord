@@ -99,6 +99,9 @@ struct Open {
    over:   Option<(usize, usize)>,
    /// What was typed in the search field of each level.
    typed:  [String; MAX_DEPTH],
+   /// The node of the page whose menu it is, on a page that stays when the
+   /// menu closes.
+   node:   Option<u32>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -313,12 +316,64 @@ pub fn open(page: u64, button: u64, root: &PageNode) -> bool {
       path: Vec::new(),
       over: None,
       typed: Default::default(),
+      node: None,
    });
    if let Some(old) = old {
-      closed(old.page);
+      closed(&old);
    }
    modal::refresh_overlays();
    true
+}
+
+/// Opens the menu of context menu `node` of wasm page `page` where the pointer
+/// was pressed.
+pub fn open_at(page: u64, node: &PageNode, (x, y): (f32, f32)) {
+   if !popout::ready() {
+      return;
+   }
+   let old = open_menu().replace(Open {
+      page,
+      button: 0,
+      under: [x, y, 0.0, 0.0],
+      rows: menu_rows(node),
+      path: Vec::new(),
+      over: None,
+      typed: Default::default(),
+      node: Some(node.key),
+   });
+   if let Some(old) = old {
+      closed(&old);
+   }
+   modal::refresh_overlays();
+}
+
+/// The rows of context menu `node`, whose first child is what has the menu.
+fn menu_rows(node: &PageNode) -> Arc<Vec<Row>> {
+   Arc::new(rows(node.children.get(1..).unwrap_or_default(), 0))
+}
+
+/// Draws the menu [`open_at`] opened on page `page` as `root` has it now, or
+/// closes it when that no longer does.
+pub fn update_from(page: u64, root: Option<&PageNode>) {
+   fn find(node: &PageNode, key: u32) -> Option<&PageNode> {
+      if node.key == key {
+         return Some(node);
+      }
+      node.children.iter().find_map(|child| find(child, key))
+   }
+   let mut menu = open_menu();
+   let Some(open) = menu.as_mut().filter(|open| open.page == page) else {
+      return;
+   };
+   let Some(key) = open.node else {
+      return;
+   };
+   match root.and_then(|root| find(root, key)) {
+      Some(node) => open.rows = menu_rows(node),
+      None => *menu = None,
+   }
+   drop(menu);
+   modal::refresh_overlays();
 }
 
 /// Draws page `page` from `root` when it is the open menu. False when it isn't.
@@ -326,7 +381,7 @@ pub fn update(page: u64, root: &PageNode) -> bool {
    let rows = root_rows(root);
    let found = open_menu()
       .as_mut()
-      .filter(|open| open.page == page)
+      .filter(|open| open.page == page && open.node.is_none())
       .map(|open| open.rows = rows)
       .is_some();
    if found {
@@ -337,7 +392,7 @@ pub fn update(page: u64, root: &PageNode) -> bool {
 
 /// Closes page `page` for its plugin. False when it isn't the open menu.
 pub fn close_page(page: u64) -> bool {
-   let found = open_menu().take_if(|open| open.page == page).is_some();
+   let found = open_menu().take_if(|open| open.page == page && open.node.is_none()).is_some();
    if found {
       modal::recycle_page_later(None, &[page]);
       modal::refresh_overlays();
@@ -351,12 +406,16 @@ pub fn close() -> bool {
    let Some(old) = old else {
       return false;
    };
-   closed(old.page);
+   closed(&old);
    modal::refresh_overlays();
    true
 }
 
-fn closed(page: u64) {
+fn closed(old: &Open) {
+   if old.node.is_some() {
+      return;
+   }
+   let page = old.page;
    modal::recycle_page_later(None, &[page]);
    modal::page_work(move || phoenix_runtime::wasm_page_event(page, PageEvent::Dismissed));
 }
@@ -414,6 +473,9 @@ fn levels(open: &Open, window: (f32, f32)) -> Vec<Level> {
             if under + height + EDGE > window.1 && top - height >= EDGE {
                // Over a button at the foot of the window, from its left edge.
                (left, top - height)
+            } else if across <= 0.0 {
+               // At the pointer.
+               (left, under)
             } else {
                ((across - width).mul_add(0.5, left), under)
             }
@@ -676,7 +738,7 @@ fn line(
    );
    match row {
       Row::Check { on, .. } => line = gpui::push_div(line, popout::checkbox(*on, colors)?),
-      Row::Pick { on, .. } => line = gpui::push_div(line, radio(*on, colors)?),
+      Row::Pick { on, .. } => line = gpui::push_div(line, radio(*on, colors, gpui_px)?),
       Row::Item { rows, .. } if !rows.is_empty() => {
          if let Some(mut arrow) = crate::tab_bar::registered(ARROW)
             .and_then(|path| gpui::svg_any(path, gpui_px(18.0), color))
@@ -689,8 +751,9 @@ fn line(
    Some(line)
 }
 
-/// Discord's radio button, a ring that a dot fills once picked.
-fn radio(on: bool, colors: &Colors) -> Option<RawDiv> {
+/// Discord's radio button, a ring that a dot fills once picked,
+/// with `px` for its lengths.
+pub fn radio(on: bool, colors: &Colors, px: fn(f32) -> u64) -> Option<RawDiv> {
    const CENTER: u8 = 4;
    let brand = token(
       "radio-background-selected-default",
@@ -698,15 +761,15 @@ fn radio(on: bool, colors: &Colors) -> Option<RawDiv> {
    );
    let mut ring = gpui::h_row(0.0, false)?;
    gpui::style_div(&mut ring, |s| {
-      s.lengths(&s.at.size, gpui_px(18.0));
-      s.lengths(&s.at.corner_radii, gpui_px(9.0));
+      s.lengths(&s.at.size, px(18.0));
+      s.lengths(&s.at.corner_radii, px(9.0));
       s.float(s.at.flex_shrink, 0.0);
       s.set(s.at.justify_content, CENTER);
       s.set(s.at.align_items, CENTER);
       if on {
          s.solid_background(brand);
       } else {
-         s.lengths(&s.at.border_widths, gpui_px(1.0));
+         s.lengths(&s.at.border_widths, px(1.0));
          s.hsla(s.at.border_color, colors.icon);
       }
    });
@@ -715,8 +778,8 @@ fn radio(on: bool, colors: &Colors) -> Option<RawDiv> {
    }
    let mut dot = gpui::raw_div()?;
    gpui::style_div(&mut dot, |s| {
-      s.lengths(&s.at.size, gpui_px(8.0));
-      s.lengths(&s.at.corner_radii, gpui_px(4.0));
+      s.lengths(&s.at.size, px(8.0));
+      s.lengths(&s.at.corner_radii, px(4.0));
       s.float(s.at.flex_shrink, 0.0);
       s.solid_background([0.0, 0.0, 1.0, 1.0]);
    });
@@ -1005,6 +1068,7 @@ mod tests {
          path:   Vec::new(),
          over:   None,
          typed:  Default::default(),
+         node:   None,
       }
    }
 

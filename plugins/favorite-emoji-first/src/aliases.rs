@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 
 use sunbird_sdk::{
+   ComposerOp,
    NoticesOp,
    Surface,
    ToastKind,
@@ -21,7 +22,10 @@ use crate::{
       wrong,
    },
    sunbird::plugin::{
-      json::Value,
+      json::{
+         Kind as JsonKind,
+         Value,
+      },
       log::{
          Level,
          write,
@@ -621,6 +625,49 @@ fn tell(opened: Result<(), UiError>) {
    }
 }
 
+/// The emoji `on` of a menu's `context`, named as it is in the message, on it
+/// or in the message box. `None` when Discord did not say which it is.
+fn pressed_emoji(on: &Value, context: &Value, all: &[Emoji]) -> Option<Emoji> {
+   let text = |json: &Value, key: &str| json.get(key).and_then(|value| value.text());
+   if let Some(written) = text(on, "text") {
+      return emojis(&written).pop().map(Emoji::known);
+   }
+   let id = text(on, "id")?.parse::<u64>().ok()?;
+   let is = |emoji: &Emoji| emoji.id == Some(id);
+   if let Some(emoji) = all.iter().find(|emoji| is(emoji)) {
+      return Some(emoji.clone());
+   }
+   let reactions = context.get("message").and_then(|message| message.get("reactions"));
+   let reacted = reactions.and_then(|list| {
+      list
+         .items()
+         .iter()
+         .filter_map(|reaction| reaction.get("emoji"))
+         .find(|emoji| emoji.get("id").and_then(|own| own.unsigned()) == Some(id))
+   });
+   if let Some(emoji) = reacted {
+      return Some(Emoji {
+         id:         Some(id),
+         name:       text(&emoji, "name")?,
+         surrogates: None,
+         animated:   emoji.get("animated").and_then(|on| on.boolean()) == Some(true),
+      });
+   }
+   let draft = call(Surface::Composer.name(), ComposerOp::GetDraft.name(), "{}")
+      .ok()
+      .and_then(|draft| text(&Value::parse(&draft)?, "text"))
+      .unwrap_or_default();
+   if let Some(emoji) = emojis(&draft).into_iter().find(is) {
+      return Some(emoji);
+   }
+   Some(Emoji {
+      id: Some(id),
+      name: text(on, "name")?,
+      animated: on.get("animated").and_then(|on| on.boolean()) == Some(true),
+      ..Emoji::default()
+   })
+}
+
 /// The emojis a message's menu is for, by the menu's `context`: the one the
 /// pointer was on when Discord says so, else all in the message.
 fn menu_emojis(context: &Value) -> Vec<Emoji> {
@@ -629,6 +676,16 @@ fn menu_emojis(context: &Value) -> Vec<Emoji> {
       .and_then(|message| message.get("content")?.text())
       .unwrap_or_default();
    let mut all = emojis(&content);
+   match context.get("emoji").map(|on| (on.kind(), on)) {
+      // The host tells, and it was no emoji.
+      Some((JsonKind::Null, _)) => return Vec::new(),
+      Some((_, on)) => {
+         if let Some(emoji) = pressed_emoji(&on, context, &all) {
+            return vec![emoji];
+         }
+      },
+      None => {},
+   }
    let on = ["src", "url"].into_iter().find_map(|key| {
       let link = context.get(key)?.text()?;
       let (_, file) = link.split_once("/emojis/")?;

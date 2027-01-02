@@ -11,10 +11,11 @@
 //! the render's last call, which wraps the finished stack: [`wrap_detour`]
 //! appends them there, laid over their spacers.
 //!
-//! [`activity`] has the panels that go under Discord's row with your game or
-//! stream.
+//! [`nodes`] has the trees of nodes plugins mount among them, and [`activity`]
+//! the panels that go under Discord's row with your game or stream.
 
 pub mod activity;
+pub mod nodes;
 
 use std::{
    cell::{
@@ -159,6 +160,7 @@ const POSITION_ABSOLUTE: u8 = 1;
 const OVERFLOW_HIDDEN: u8 = 2;
 const DISPLAY_NONE: u8 = 3;
 const WHITE_SPACE_NOWRAP: u8 = 1;
+const WHITE_SPACE_NORMAL: u8 = 0;
 /// A panel's padding and line, its title over its subtitle, and the gap before
 /// each part after them. Spacers hold this much room, so the parts have fixed
 /// heights. All of them are px at 100% zoom, drawn through [`scaled`].
@@ -194,6 +196,23 @@ const CARD_RADIUS_PX: f32 = 8.0;
 /// `px` at Discord's zoom, as its own account row is drawn.
 fn scaled(px: f32) -> u64 {
    gpui_px(chrome_px(px))
+}
+
+/// What is on a card.
+enum Shows<'a> {
+   Panel(&'a Panel),
+   Nodes(&'a nodes::Shown),
+}
+
+/// The lines over and under the nodes on a card.
+const NODES_FRAME_PX: f32 = 2.0;
+
+/// A card with the nodes of `tree`, which fill it to its frame.
+fn nodes_card(tree: &nodes::Shown, top: f32, px: f32) -> Option<RawDiv> {
+   let mut card = v_stack(0.0)?;
+   frame(&mut card, top, px);
+   style_div(&mut card, |s| s.set(s.at.white_space, WHITE_SPACE_NORMAL));
+   Some(push_div(card, nodes::draw(tree, crate::gpui::known_app())?))
 }
 
 /// How tall `panel` draws.
@@ -395,15 +414,27 @@ pub fn remove(ids: &[u64]) {
 pub fn join(stack: *mut RawDiv) {
    let _ = panic::catch_unwind(AssertUnwindSafe(|| {
       let panels = PANELS.lock().unwrap_or_else(PoisonError::into_inner);
+      let trees = nodes::shown();
+      let mut all = panels
+         .iter()
+         .filter(|panel| panel.place == PanelPlace::Card)
+         .map(|panel| (panel.id, height(panel), Shows::Panel(panel)))
+         .chain(
+            trees
+               .iter()
+               .map(|tree| (tree.id, tree.height + NODES_FRAME_PX, Shows::Nodes(tree))),
+         )
+         .collect::<Vec<_>>();
+      all.sort_by_key(|(id, ..)| *id);
       let mut top = 0.0;
       let mut room = Vec::new();
       let mut cards = Vec::new();
-      for panel in panels
-         .iter()
-         .filter(|panel| panel.place == PanelPlace::Card)
-      {
-         let px = height(panel);
-         if let Some(card) = card(panel, top, px) {
+      for (_, px, shows) in all {
+         let card = match shows {
+            Shows::Panel(panel) => card(panel, top, px),
+            Shows::Nodes(tree) => nodes_card(tree, top, px),
+         };
+         if let Some(card) = card {
             let px = if floating() { px + CARD_GAP_PX } else { px };
             room.push(px);
             cards.push(card);
@@ -434,7 +465,9 @@ pub fn clear_under(id: &[u8], div: *mut RawDiv) {
       let room: f32 = panels
          .iter()
          .filter(|panel| panel.place == PanelPlace::Card)
-         .map(|panel| height(panel) + CARD_GAP_PX)
+         .map(height)
+         .chain(nodes::heights().into_iter().map(|height| height + NODES_FRAME_PX))
+         .map(|height| height + CARD_GAP_PX)
          .sum();
       drop(panels);
       if room > 0.0 {
@@ -471,38 +504,12 @@ fn spacer(px: f32) -> Option<RawDiv> {
 /// see-through, the server icons and their badges show through its text.
 fn card(panel: &Panel, top: f32, px: f32) -> Option<RawDiv> {
    let palette = mana_theme::sunbird_palette();
-   // Near opaque, as the composer's floating strip, so a see-through theme
-   // can't wash it out.
-   let surface = {
-      let [h, s, l, a] = mana_theme::color_to_hsla(palette.bg_surface, None);
-      [h, s, l, a.max(0.92)]
-   };
    let line = mana_theme::color_to_hsla(palette.border, None);
    let accent = mana_theme::color_to_hsla(palette.accent, None);
    let muted = mana_theme::color_to_hsla(palette.text_muted, None);
    let mut card = v_stack(chrome_px(GAP_PX))?;
-   style_div(&mut card, |s| {
-      s.set(s.at.position, POSITION_ABSOLUTE);
-      s.length(s.at.inset[0], scaled(top));
-      s.length(s.at.inset[1], gpui_px(0.0));
-      s.length(s.at.inset[3], gpui_px(0.0));
-      s.length(s.at.size[1], scaled(px));
-      s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
-      s.set(s.at.white_space, WHITE_SPACE_NOWRAP);
-      s.lengths(&s.at.padding, scaled(8.0));
-      if floating() {
-         s.solid_background(mana_theme::color_to_hsla(
-            mana_theme::gradient_tinted(palette.bg_surface),
-            None,
-         ));
-         s.lengths(&s.at.corner_radii, gpui_px(CARD_RADIUS_PX));
-         s.lengths(&s.at.border_widths, gpui_px(1.0));
-      } else {
-         s.length(s.at.border_widths[2], gpui_px(1.0));
-         s.solid_background(surface);
-      }
-      s.hsla(s.at.border_color, line);
-   });
+   frame(&mut card, top, px);
+   style_div(&mut card, |s| s.lengths(&s.at.padding, scaled(8.0)));
    card = push_div(card, heading(panel)?);
    if let Some(progress) = &panel.progress {
       card = push_div(card, progress_bar(progress, line, accent, muted)?);
@@ -558,6 +565,39 @@ fn button_row(buttons: &[Button]) -> Option<RawDiv> {
       }
    }
    Some(row)
+}
+
+/// Lays `card`, `px` high, over its room, `top` from the top of the stack.
+fn frame(card: &mut RawDiv, top: f32, px: f32) {
+   let palette = mana_theme::sunbird_palette();
+   // Near opaque, as the composer's floating strip, so a see-through theme
+   // can't wash it out.
+   let surface = {
+      let [h, s, l, a] = mana_theme::color_to_hsla(palette.bg_surface, None);
+      [h, s, l, a.max(0.92)]
+   };
+   let line = mana_theme::color_to_hsla(palette.border, None);
+   style_div(card, |s| {
+      s.set(s.at.position, POSITION_ABSOLUTE);
+      s.length(s.at.inset[0], scaled(top));
+      s.length(s.at.inset[1], gpui_px(0.0));
+      s.length(s.at.inset[3], gpui_px(0.0));
+      s.length(s.at.size[1], scaled(px));
+      s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
+      s.set(s.at.white_space, WHITE_SPACE_NOWRAP);
+      if floating() {
+         s.solid_background(mana_theme::color_to_hsla(
+            mana_theme::gradient_tinted(palette.bg_surface),
+            None,
+         ));
+         s.lengths(&s.at.corner_radii, gpui_px(CARD_RADIUS_PX));
+         s.lengths(&s.at.border_widths, gpui_px(1.0));
+      } else {
+         s.length(s.at.border_widths[2], gpui_px(1.0));
+         s.solid_background(surface);
+      }
+      s.hsla(s.at.border_color, line);
+   });
 }
 
 /// The panel's title over its subtitle, after its image when it has one.
@@ -647,11 +687,6 @@ fn progress_bar(
    Some(push_div(part, times))
 }
 
-/// Discord's theme color `name`, or `fallback` when the theme can't be read.
-fn token(name: &str, fallback: [f32; 4]) -> [f32; 4] {
-   mana_theme::read_token(name).map_or(fallback, |color| mana_theme::color_to_hsla(color, None))
-}
-
 /// How many more people there are than the pictures before it.
 fn more_cell(button: &Button, color: [f32; 4]) -> Option<RawDiv> {
    let palette = mana_theme::sunbird_palette();
@@ -663,7 +698,7 @@ fn more_cell(button: &Button, color: [f32; 4]) -> Option<RawDiv> {
       s.length(s.at.padding[1], scaled(MORE_PAD_PX));
       s.length(s.at.padding[3], scaled(MORE_PAD_PX));
       s.lengths(&s.at.corner_radii, scaled(AVATAR_PX / 2.0));
-      s.solid_background(token("background-mod-strong", border));
+      s.solid_background(crate::popout::token("background-mod-strong", border));
    });
    pill = push_div(
       pill,

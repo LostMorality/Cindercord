@@ -348,6 +348,16 @@ fn snowflake(text: &str) -> Option<u64> {
    text.parse().ok()
 }
 
+/// How long the mention, emoji, timestamp or command `text` starts with is.
+pub fn token_len(text: &str) -> Option<usize> {
+   if !text.starts_with('<') {
+      return None;
+   }
+   token(text)
+      .filter(|(_, token)| !matches!(token, Token::Link(_)))
+      .map(|(len, _)| len)
+}
+
 /// The `<...>` token `text` opens with, and its length.
 fn token(text: &str) -> Option<(usize, Token<'_>)> {
    let end = text.find('>')?;

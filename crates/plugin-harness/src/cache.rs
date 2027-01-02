@@ -31,10 +31,11 @@ pub enum Table {
    GuildSettings,
    Relationships,
    Settings,
+   Drafts,
 }
 
 impl Table {
-   pub const ALL: [Self; 12] = [
+   pub const ALL: [Self; 13] = [
       Self::Meta,
       Self::Guilds,
       Self::GuildEmojis,
@@ -47,6 +48,7 @@ impl Table {
       Self::GuildSettings,
       Self::Relationships,
       Self::Settings,
+      Self::Drafts,
    ];
 
    pub const fn name(self) -> &'static str {
@@ -63,6 +65,7 @@ impl Table {
          Self::GuildSettings => "user_guild_settings",
          Self::Relationships => "relationships",
          Self::Settings => "user_settings_proto",
+         Self::Drafts => "drafts",
       }
    }
 
@@ -124,6 +127,7 @@ impl Table {
          Self::Meta
          | Self::Messages
          | Self::Settings
+         | Self::Drafts
          | Self::GuildEmojis
          | Self::GuildStickers => {},
       }

@@ -1737,6 +1737,44 @@ pub fn linux_arm64(ix: &Index<'_>) -> bool {
    ix.isa == crate::index::Isa::Aarch64 && ix.image.format == phoenix_hook::image::Format::Elf
 }
 
+/// The drop of the message menu's items, from any menu made of them.
+#[cfg(desktop_locators)]
+pub fn message_item_drop(ix: &Index<'_>, menus: &TargetMenus) -> Found<usize> {
+   [&menus.user, &menus.channel, &menus.group_dm, &menus.guild]
+      .into_iter()
+      .filter_map(|menu| menu.as_ref().ok())
+      .filter(|menu| menu.items.is_none())
+      .find_map(|menu| item_drop(ix, menu.rows))
+      .ok_or_else(|| "message menu: no drop for its items".to_owned())
+}
+
+/// The drop of the items the step `rows` walks, which it calls on a separator
+/// after another:
+///
+/// ```text
+/// cmp [previous], separator; jne keep; lea arg0, [item]; call drop
+/// ```
+#[cfg(desktop_locators)]
+fn item_drop(ix: &Index<'_>, rows: usize) -> Option<usize> {
+   let steps = ix.func(rows).ok()?.flat_steps();
+   let item = ix.isa.arg(0)?;
+   let doubled = steps
+      .windows(4)
+      .filter_map(|window| {
+         match [window[0].op, window[1].op, window[2].op, window[3].op] {
+            [
+               Op::Cmp { value: 1..0x10, .. } | Op::CmpMem { value: 1..0x10, .. },
+               Op::Branch(_),
+               Op::Offset { reg, .. } | Op::Move { dst: reg, .. },
+               Op::Call(drop),
+            ] if reg == item => Some(drop),
+            _ => None,
+         }
+      })
+      .collect();
+   only(doubled, "the menu item drop").ok()
+}
+
 /// The server menu since 101056: rows of another item type, pushed one call
 /// at a time and found by the ids Discord's own rows use.
 #[cfg(desktop_locators)]

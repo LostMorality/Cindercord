@@ -143,7 +143,7 @@ interface commands {
    }
 
    /// A file an option was given. Desktop asks for it with a file picker once the command runs,
-   /// and nothing is uploaded.
+   /// for an optional one only when the user gave the option a value, and nothing is uploaded.
    record file {
       filename: string,
       content-type: string,

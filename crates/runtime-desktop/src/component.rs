@@ -100,6 +100,13 @@ impl Components {
       })
    }
 
+   /// A new node with nothing in it. Call it on the render thread.
+   #[cfg(all(windows, x86_desktop))]
+   pub fn node(&self) -> usize {
+      // SAFETY: the locator checked that the constructor takes nothing.
+      unsafe { (self.node_new)() }
+   }
+
    /// `node` with a component keyed `key` added last, drawn by `vtbl`'s
    /// closure holding `payload`. `node` comes back as it was when there is no
    /// memory for it.

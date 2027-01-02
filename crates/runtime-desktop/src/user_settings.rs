@@ -21,6 +21,12 @@ pub const GAME_ACTIVITY: &str = "status.show_current_game";
 /// `invisible`.
 const STATUS: &str = "status.status";
 
+/// The account theme's dotted key.
+const THEME: &str = "appearance.theme";
+
+/// The themes that key takes, by the number `ManaTheme` holds each under.
+const THEMES: [&str; 4] = ["dark", "light", "darker", "midnight"];
+
 /// The tagged value Discord's settings handler takes for a bool setting.
 const BOOL_TAG: u64 = 0x8000_0000_0000_0001;
 
@@ -51,6 +57,8 @@ struct TextValue {
 static SETTER: OnceLock<usize> = OnceLock::new();
 /// Set once the setter is known to take the status as a [`TextValue`].
 static TAKES_STATUS: OnceLock<()> = OnceLock::new();
+/// Set once the setter is known to take the theme as a [`TextValue`].
+static TAKES_THEME: OnceLock<()> = OnceLock::new();
 
 type SetFn = unsafe extern "C" fn(
    out: *mut u8,
@@ -85,21 +93,65 @@ pub fn install_status(ix: &crate::located::LazyIndex<'_>) {
    }
 }
 
+/// Checks that the setter takes the account's theme, apart from the others as
+/// [`install_status`] is.
+pub fn install_theme(ix: &crate::located::LazyIndex<'_>) {
+   match crate::located::USER_SETTINGS_THEME.get(ix) {
+      Ok(_) => {
+         let _ = TAKES_THEME.set(());
+      },
+      Err(err) => log::warn!("account theme: {err}"),
+   }
+}
+
+/// The name of the theme `ManaTheme` holds under `base`.
+pub fn theme_name(base: u8) -> Option<&'static str> {
+   THEMES.get(usize::from(base)).copied()
+}
+
+/// Sets the theme of the account in front, as picking it in Discord's
+/// Appearance page does. A name Discord doesn't have is refused.
+pub fn set_theme(name: &str) -> Result<(), DiscordError> {
+   let text = THEMES
+      .into_iter()
+      .find(|&theme| theme == name)
+      .ok_or_else(|| {
+         DiscordError::SettingRefused {
+            setting: THEME.to_owned(),
+         }
+      })?;
+   TAKES_THEME.get().ok_or(DiscordError::NotInBuild {
+      what: "Discord's account theme setter",
+   })?;
+   // SAFETY: the locator saw the handler read this key's value as a
+   // `TextValue`.
+   unsafe { set_text(THEME, text) }
+}
+
 /// Sets the status of the account in front, as picking it in Discord does.
 pub fn set_status(status: AccountStatus) -> Result<(), DiscordError> {
    TAKES_STATUS.get().ok_or(DiscordError::NotInBuild {
       what: "Discord's account status setter",
    })?;
-   let text = status.name();
+   // SAFETY: the locator saw the handler read this key's value as a
+   // `TextValue`.
+   unsafe { set_text(STATUS, status.name()) }
+}
+
+/// Hands setting `key` the text `text`.
+///
+/// # Safety
+///
+/// The handler reads the value of `key` as a [`TextValue`].
+unsafe fn set_text(key: &str, text: &'static str) -> Result<(), DiscordError> {
    let value = TextValue {
       tag:      SETTING_TEXT,
       capacity: 0,
       text:     text.as_ptr(),
       len:      text.len(),
    };
-   // SAFETY: the locator saw the handler read this key's value as a
-   // `TextValue`.
-   unsafe { set(STATUS, (&raw const value).cast()) }
+   // SAFETY: the caller vouches that the handler reads a text for `key`.
+   unsafe { set(key, (&raw const value).cast()) }
 }
 
 /// Turns switch `key` on or off for the account in front through Discord's
@@ -155,6 +207,17 @@ mod tests {
    use std::mem::offset_of;
 
    use super::*;
+
+   #[test]
+   fn names_the_theme_mana_holds() {
+      assert_eq!(theme_name(0), Some("dark"));
+      assert_eq!(theme_name(2), Some("darker"));
+      assert_eq!(theme_name(4), None);
+      assert!(matches!(
+         set_theme("ash"),
+         Err(DiscordError::SettingRefused { .. })
+      ));
+   }
 
    /// Where `user_settings_status` checks that the handler reads the text.
    #[test]

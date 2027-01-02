@@ -1,6 +1,10 @@
 use std::time::Duration;
 
-use phoenix_runtime::Gesture;
+use phoenix_runtime::{
+   Control,
+   Gesture,
+   Surface,
+};
 use plugin_harness::{
    Api,
    App,
@@ -219,4 +223,47 @@ scenario!(opens_the_thread_window, |app| {
    app.setting("singleClickOthersAction").pick("OPEN_THREAD");
    click(app, &theirs(room(app)), BACKSPACE);
    assert_eq!(app.threaded(), [MESSAGE]);
+});
+
+scenario!(a_deleted_message_is_only_taken_out_of_the_chat, |app| {
+   let channel = room(app);
+   assert_eq!(double_click(app, &theirs(channel).kept()), None);
+   assert_eq!(double_click(app, &theirs(channel).by(app.me()).kept()), None);
+   if tells(app) {
+      click(app, &theirs(channel).kept(), BACKSPACE);
+      assert!(app.requests().is_empty(), "Discord has it no more");
+   }
+});
+
+scenario!(the_emoji_is_picked_from_a_window, offers = Surface::SettingsPages, |app| {
+   let react = || app.settings_card(Some("reactEmojiBox")).expect("a box");
+   assert_eq!(react().texts(), ["Select Emoji For Reactions", "\u{1F480}"]);
+   react().press_box(0);
+   let window = app.page();
+   window.type_text(0, "grinning face");
+   assert_eq!(app.page().texts()[1], "\u{1F600}");
+   app.page().press_box(0);
+   assert_eq!(react().texts()[1], "\u{1F600}");
+
+   app.setting("reactEmoji").text("<a:wave:55>");
+   assert_eq!(react().images(), [
+      "https://cdn.discordapp.com/emojis/55.webp?size=48&animated=true"
+   ]);
+   app.setting("reactEmoji").text("");
+   assert_eq!(react().texts()[1], "Pick Emoji");
+
+   assert!(app.settings_card(Some("additionalReactEmojisBox")).is_none());
+   app.setting("addAdditionalReacts").switch(true);
+   let more = || app.settings_card(Some("additionalReactEmojisBox")).expect("a box");
+   for name in ["skull", "smiley", "skull"] {
+      more().press_box(0);
+      app.page().type_text(0, name);
+      app.page().press_box(0);
+   }
+   let list = phoenix_runtime::plugins()
+      .into_iter()
+      .flat_map(|plugin| plugin.settings)
+      .find(|setting| setting.key == "additionalReactEmojis")
+      .map(|setting| setting.control);
+   assert_eq!(list, Some(Control::Text("\u{1F480}, \u{1F603}".to_owned())));
 });

@@ -825,6 +825,12 @@ impl Edges {
    }
 }
 
+/// Whether `prop` is a filter for what GPUI paints itself, which can be blurred
+/// and darkened but keeps its colors.
+const fn is_veil(prop: &Prop) -> bool {
+   matches!(prop, Prop::PictureFilter(filter) if filter.saturate.to_bits() == 1.0_f32.to_bits())
+}
+
 /// Whether `prop`, in `block` of a rule whose selector ends in `target`, can
 /// do anything. The loader leaves out the rest.
 #[expect(clippy::too_many_lines, reason = "one arm for each target")]
@@ -906,10 +912,15 @@ pub(crate) const fn accepts(target: Target, block: Block, prop: &Prop) -> bool {
          )
       },
       (Target::Text, Block::Set) => {
-         matches!(prop, TextColor(_) | LetterSpacing(_) | Uppercase(_) | FontWeight(_))
+         matches!(
+            prop,
+            TextColor(_) | LetterSpacing(_) | Uppercase(_) | FontWeight(_)
+         ) || is_veil(prop)
       },
       (Target::Icon, Block::Set) => matches!(prop, TextColor(_) | BrandColor(_)),
-      (Target::Image, Block::Set) => matches!(prop, Edge(Edges::Radius, ..) | Hidden),
+      (Target::Image, Block::Set) => {
+         matches!(prop, Edge(Edges::Radius, ..) | Hidden) || is_veil(prop)
+      },
       (Target::Box, Block::Set) => {
          rectangle
             || matches!(
@@ -1172,17 +1183,18 @@ mod tests {
          ('L', "filter", "brightness(0.5) blur(3px)"),
          ('P', "background-position", "77% 42%"),
          ('A', "app-region", "drag"),
+         ('V', "filter", "blur(3px) saturate(0)"),
       ];
       for (target, set, hover) in [
          (Target::Div, "bTckwrpmigsnoaxvdGWRX2lufFA", "bTckwrpmigsnoaxvdGWRX2F"),
          (Target::Svg, "csod", ""),
          (Target::Node, "pmigsnadR", ""),
-         (Target::Text, "cluf", ""),
+         (Target::Text, "clufL", ""),
          (Target::Icon, "cB", ""),
-         (Target::Image, "rd", ""),
+         (Target::Image, "rdL", ""),
          (Target::Box, "bTOkwrs23S", ""),
-         (Target::Before, "bOckwrpmisoavftG2hlufFLP", ""),
-         (Target::After, "bOckwrpmisoavftG2hlufFLP", ""),
+         (Target::Before, "bOckwrpmisoavftG2hlufFLPV", ""),
+         (Target::After, "bOckwrpmisoavftG2hlufFLPV", ""),
       ] {
          for (block, want) in [(Block::Set, set), (Block::Hover, hover)] {
             let taken = said

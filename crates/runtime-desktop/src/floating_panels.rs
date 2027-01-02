@@ -230,6 +230,8 @@ pub struct Chrome {
    /// Only the body, in the middle of the window over a dimmed backdrop, which
    /// a press closes.
    pub overlay:       bool,
+   /// How dark that backdrop is, in percent.
+   pub dim:           u8,
 }
 
 /// What a panel opens with before its options are read.
@@ -245,6 +247,7 @@ impl Default for Chrome {
          min_width:     None,
          max_width:     None,
          overlay:       false,
+         dim:           0,
       }
    }
 }
@@ -651,6 +654,8 @@ pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
       .iter()
       .map(|panel| panel.id)
       .chain(crate::settings_pages::inside_id())
+      .chain(crate::user_panel::nodes::ids())
+      .chain(crate::box_trees::pages())
       .collect();
    crate::modal::retain_panel_actions(&open);
    // Plugins and the server row can need this stack's bounds without a panel.
@@ -736,14 +741,12 @@ fn place(card: RawDiv, at: (f32, f32)) -> Option<RawDiv> {
    Some(gpui::push_div(frame, card))
 }
 
-/// The panel's body alone, centred over a backdrop as dark as the one behind
-/// Discord's dialogs.
+/// The panel's body alone, centred over a backdrop as dark as its chrome says.
 ///
 /// # Safety
 ///
 /// Called during a GPUI render with its live `window` and `app` pointers.
 unsafe fn overlay(panel: &Drawn, window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
-   const DIM: f32 = 0.7;
    let page = crate::modal::page_outside_modal(panel.id);
    // SAFETY: the render's live window and app, as supplied by the caller.
    let body = unsafe {
@@ -761,7 +764,7 @@ unsafe fn overlay(panel: &Drawn, window: *mut c_void, app: *mut c_void) -> Optio
       s.set(s.at.display, gpui::DISPLAY_FLEX);
       s.set(s.at.align_items, ALIGN_CENTER);
       s.set(s.at.justify_content, ALIGN_CENTER);
-      s.solid_background([0.0, 0.0, 0.0, DIM]);
+      s.solid_background([0.0, 0.0, 0.0, f32::from(panel.chrome.dim) / 100.0]);
    });
    crate::modal::listen_mouse_down(&mut backdrop, panel.id as *mut u8, &OUTSIDE_VTBL);
    Some(gpui::push_div(backdrop, fitted))

@@ -67,6 +67,9 @@ const PLACES: usize = 32;
 /// Set in the last bits of a marked height, above those of the place.
 const MARK: u32 = 0x20;
 const MARKED: u32 = 0x3F;
+/// The largest height of a row that ends in a radio button, far past any it
+/// has, one more when the button is on.
+const RADIO: f32 = 60_000.0;
 
 /// A row's slider, as the plugin answers it.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -285,12 +288,63 @@ pub unsafe fn mark(node: usize, place: u8) -> usize {
    node.expose_provenance()
 }
 
-/// Puts the slider on a row [`mark`] made room on.
+/// Has the box of the row `node` say it ends in a radio button, `on` or not.
+/// Returns the node.
+///
+/// # Safety
+/// As [`mark`].
+pub unsafe fn mark_radio(node: usize, on: bool) -> usize {
+   let (Some(&getter), Some(layout)) = (NODE_STYLE.get(), gpui::layout()) else {
+      return node;
+   };
+   if node == 0 || !wanted() {
+      return node;
+   }
+   let mut node = std::ptr::with_exposed_provenance_mut::<c_void>(node);
+   // SAFETY: as in `mark`.
+   let style = unsafe { getter((&raw mut node).cast_const()) };
+   if !style.is_null() {
+      // SAFETY: as in `mark`.
+      let style = unsafe { Style::at(style, &layout.style) };
+      style.length(style.at.max_size[1], radio_height(on));
+      // Keeps a long label clear of the button.
+      style.length(style.at.padding[1], px(SIDE.mul_add(2.0, 18.0)));
+      SHOWN.store(true, Ordering::Relaxed);
+   }
+   node.expose_provenance()
+}
+
+fn radio_height(on: bool) -> u64 {
+   gpui_px(RADIO + f32::from(u8::from(on)))
+}
+
+/// Whether the button of a row whose largest height is `size` is on, when it
+/// has one.
+fn radio_in(size: u64) -> Option<bool> {
+   [false, true].into_iter().find(|&on| size == radio_height(on))
+}
+
+/// The radio button at a row's end, over the space its label leaves.
+fn draw_radio(on: bool) -> Option<RawAnyElement> {
+   let mut end = gpui::h_row(0.0, false)?;
+   gpui::style_div(&mut end, |s| {
+      s.set(s.at.position, gpui::POSITION_ABSOLUTE);
+      s.lengths(&[s.at.inset[0], s.at.inset[2]], px(0.0));
+      s.length(s.at.inset[1], px(SIDE));
+      s.set(s.at.align_items, ITEMS_CENTER);
+   });
+   let button = crate::plugin_menu::radio(on, &popout::Colors::now(), px)?;
+   gpui::div_any(gpui::push_div(end, button))
+}
+
+/// Puts the slider on a row [`mark`] made room on, or the radio button on one
+/// [`mark_radio`] marked.
 ///
 /// # Safety
 /// `div` is a live `Div` whose layout begins, on the UI thread.
 pub unsafe fn lay_out(div: *mut u8) {
    let mut place = None;
+   let mut radio = None;
    // SAFETY: the caller's live `Div`.
    unsafe {
       gpui::restyle(div, |s| {
@@ -298,7 +352,15 @@ pub unsafe fn lay_out(div: *mut u8) {
          if size == s.read::<u64>(s.at.min_size[1]) {
             place = size.and_then(|size| place_in(size, zoomed(HEIGHT)));
          }
+         radio = s.read::<u64>(s.at.max_size[1]).and_then(radio_in);
       });
+   }
+   if let Some(on) = radio {
+      if let Some(drawn) = gpui::with_app(gpui::known_app(), || draw_radio(on)) {
+         // SAFETY: the caller's live `Div`, before it reads its children.
+         unsafe { crate::views::fill(div, Vec::new(), vec![drawn], false) };
+      }
+      return;
    }
    let Some(token) = place.map(|place| places().tokens[place]) else {
       return;
@@ -559,6 +621,17 @@ mod tests {
       }
       assert_eq!(place_in(0, HEIGHT), None);
       assert_eq!(place_in(u64::MAX, HEIGHT), None);
+   }
+
+   #[test]
+   fn a_radio_button_is_told_by_the_largest_height() {
+      for on in [false, true] {
+         assert_eq!(radio_in(radio_height(on)), Some(on));
+         assert_eq!(place_in(radio_height(on), HEIGHT), None);
+      }
+      for size in [0, u64::MAX, gpui_px(HEIGHT), marked(HEIGHT, 1)] {
+         assert_eq!(radio_in(size), None);
+      }
    }
 
    #[test]

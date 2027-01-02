@@ -31,6 +31,7 @@ pub use app::{
    Message,
    Method,
    Notice,
+   Page,
    Panel,
    Playing,
    Posted,

@@ -635,7 +635,7 @@ const WIDTHS: [u16; 95] = [
 /// The width of a description's line, in the same units: 314 of its 13 pixels.
 const NOTE_WIDTH: u32 = 24_150;
 
-fn width(text: &str) -> u32 {
+pub fn width(text: &str) -> u32 {
    text
       .chars()
       .map(|c| {

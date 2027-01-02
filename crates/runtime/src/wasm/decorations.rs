@@ -190,7 +190,10 @@ impl ui::HostDecorator for Guest {
       if on
          && !(matches!(
             decorator.decoration,
-            Decoration::ChannelStart | Decoration::ChannelEnd | Decoration::IncomingCall
+            Decoration::ChannelStart
+               | Decoration::ChannelEnd
+               | Decoration::IncomingCall
+               | Decoration::AuthorName
          ) && crate::platform().is_some_and(|platform| {
                platform.pressable_decorations(decorator.decoration)
             }))
@@ -216,7 +219,10 @@ impl ui::HostDecorator for Guest {
          .clone();
       if on
          && (cfg!(any(target_os = "android", target_os = "ios"))
-            || !matches!(decorator.decoration, Decoration::MemberName | Decoration::AuthorName))
+            || !matches!(
+               decorator.decoration,
+               Decoration::MemberName | Decoration::AuthorName | Decoration::MessageHeader
+            ))
       {
          return Err(ui::UiError::NotOnThisPlatform);
       }
@@ -281,6 +287,14 @@ pub fn active(decoration: Decoration) -> bool {
    COUNTS[slot(decoration)].load(Ordering::Acquire) > 0
 }
 
+/// Whether a decorator at `decoration` was made pressable.
+#[must_use]
+pub fn pressable(decoration: Decoration) -> bool {
+   lock(&REGISTRATIONS)
+      .iter()
+      .any(|registration| registration.pressable && registration.decorator.decoration == decoration)
+}
+
 /// How often [`render`] asks a decorator whose plugin was busy, each ask
 /// waiting on the plugin as long as a blocking hook does.
 const BUSY_TRIES: usize = 8;
@@ -333,6 +347,15 @@ pub(crate) fn owner(decorator: u64) -> Option<(Weak<Session>, u32)> {
       .iter()
       .find(|registration| registration.decorator.id == decorator)
       .map(|registration| (registration.session.clone(), registration.tag))
+}
+
+/// The plugin that registered `decorator`, while it is registered.
+#[must_use]
+pub fn plugin_of(decorator: u64) -> Option<String> {
+   lock(&REGISTRATIONS)
+      .iter()
+      .find(|registration| registration.decorator.id == decorator)
+      .map(|registration| registration.decorator.plugin.clone())
 }
 
 /// Non-blocking variant of [`render`]: returns `None` if any active decorator's

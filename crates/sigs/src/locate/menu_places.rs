@@ -94,7 +94,7 @@ fn x86(ix: &Index<'_>) -> Found<()> {
 
 /// Whether `ops` allocate an [`RC`] and fill it with two counts of one, and
 /// call little else.
-fn boxes(ops: &[Op], size: Reg, align: Reg) -> bool {
+pub(crate) fn boxes(ops: &[Op], size: Reg, align: Reg) -> bool {
    let sets = |want: Reg, value: u64| {
       ops.iter()
          .any(|op| matches!(*op, Op::Imm { reg, value: held } if reg == want && held == value))

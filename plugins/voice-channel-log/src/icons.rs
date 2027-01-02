@@ -1,4 +1,4 @@
-//! The original's icons, in the colors its rows give them.
+//! The original's icons, and the colors its rows give them.
 
 use crate::log::What;
 
@@ -25,12 +25,12 @@ const MARGINS: [(&str, &str); 2] = [
    ),
 ];
 
-const POSITIVE: &str = "#23a55a";
-const DANGER: &str = "#f23f43";
-const WARNING: &str = "#f0b232";
-const BRAND: &str = "#5865f2";
+const POSITIVE: &str = "status-positive";
+const DANGER: &str = "status-danger";
+const WARNING: &str = "status-warning";
+const BRAND: &str = "brand-experiment";
 
-pub fn of(what: &What) -> String {
+pub fn of(what: &What) -> (String, &'static str) {
    let (icon, color) = match what {
       What::Join => (ENTER, POSITIVE),
       What::Leave => (LEAVE, DANGER),
@@ -42,8 +42,8 @@ pub fn of(what: &What) -> String {
       What::Stream(_) => (STREAM, BRAND),
       What::Activity(_) | What::ActivityStop(_) => (ACTIVITY, BRAND),
    };
-   MARGINS.iter().fold(
-      icon.replace("currentColor", color),
-      |icon, (whole, smaller)| icon.replace(whole, smaller),
-   )
+   let icon = MARGINS
+      .iter()
+      .fold(icon.to_owned(), |icon, (whole, smaller)| icon.replace(whole, smaller));
+   (icon, color)
 }

@@ -8,7 +8,7 @@ use iced_x86::{
    Register,
 };
 
-mod flow;
+pub(super) mod flow;
 
 use self::flow::{
    Abi,

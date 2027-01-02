@@ -22,9 +22,12 @@ const VOICE: u64 = 1 << 13;
 const FORWARD: u64 = 1;
 
 /// The messages hooks run for, the newest last.
-static SENDING: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
+static SENDING: Mutex<Vec<(u64, Described)>> = Mutex::new(Vec::new());
 
-fn sending() -> MutexGuard<'static, Vec<(u64, String)>> {
+/// What a message is, and the names of its attachments.
+type Described = (String, Vec<String>);
+
+fn sending() -> MutexGuard<'static, Vec<(u64, Described)>> {
    SENDING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -36,7 +39,7 @@ impl Sending {
    pub fn new(body: &Value) -> Self {
       static NEXT: AtomicU64 = AtomicU64::new(0);
       let id = NEXT.fetch_add(1, Ordering::Relaxed);
-      sending().push((id, described(body).to_string()));
+      sending().push((id, (described(body).to_string(), names(body))));
       Self(id)
    }
 }
@@ -50,7 +53,22 @@ impl Drop for Sending {
 /// What the message hooks run for now is, as JSON, none outside of a hook.
 #[must_use]
 pub fn now() -> Option<String> {
-   sending().last().map(|(_, described)| described.clone())
+   sending().last().map(|(_, (described, _))| described.clone())
+}
+
+/// The names of the files that message carries, none outside of a hook.
+#[must_use]
+pub fn attachments() -> Option<Vec<String>> {
+   sending().last().map(|(_, (_, names))| names.clone())
+}
+
+fn names(body: &Value) -> Vec<String> {
+   body["attachments"]
+      .as_array()
+      .into_iter()
+      .flatten()
+      .map(|file| file["filename"].as_str().unwrap_or_default().to_owned())
+      .collect()
 }
 
 fn described(body: &Value) -> Value {

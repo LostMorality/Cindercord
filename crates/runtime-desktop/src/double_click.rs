@@ -98,6 +98,10 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static CLICKS: AtomicBool = AtomicBool::new(false);
 static WASM_ACTIVE: AtomicBool = AtomicBool::new(false);
 static WASM_CLICKS: AtomicBool = AtomicBool::new(false);
+/// Whether a wasm plugin hears right presses on what it draws in headers.
+static HEADER_MENUS: AtomicBool = AtomicBool::new(false);
+/// Whether a wasm plugin hears clicks on what it draws after a name.
+static NAME_PRESSES: AtomicBool = AtomicBool::new(false);
 thread_local! {
    // A child such as the edit box can keep a press from bubbling to the row.
    static PRESSED_ROW: Cell<Option<(usize, u64)>> = const { Cell::new(None) };
@@ -164,6 +168,13 @@ static DECORATION_PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(decoration_press as *cons
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum IconAction {
    Header(DecorationHit),
+   /// What wasm decorator `decorator` drew after the name of `user`, and
+   /// whether it hears clicks there.
+   Name {
+      decorator: u64,
+      user:      u64,
+      press:     bool,
+   },
    #[cfg(x86_desktop)]
    Toolbar(u64),
 }
@@ -263,6 +274,8 @@ impl HeaderIcons {
 
 thread_local! {
    static HEADER_DRAWN: RefCell<HeaderIcons> = RefCell::default();
+   /// The message and decorator of what the pointer is on in a header.
+   static HOVERED: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether a wasm plugin asks about single clicks.
@@ -277,6 +290,65 @@ pub fn header_icon_fill(message: u64, owner: Option<DecorationHit>) -> Option<[f
    HEADER_DRAWN
       .try_with(|icons| icons.borrow_mut().fill(message, IconAction::Header(owner)))
       .ok()
+}
+
+/// As [`header_icon_fill`], for what wasm decorator `decorator` drew after the
+/// name of `user`, while it hears clicks there or a plugin's menu may open.
+pub fn header_name_fill(message: u64, user: u64, decorator: u64, press: bool) -> Option<[f32; 4]> {
+   if decorator == 0 || !(press || HEADER_MENUS.load(Ordering::Acquire)) || !crate::elements::supported() {
+      return None;
+   }
+   let action = IconAction::Name {
+      decorator,
+      user,
+      press,
+   };
+   HEADER_DRAWN
+      .try_with(|icons| icons.borrow_mut().fill(message, action))
+      .ok()
+}
+
+/// Whether the pointer is on what `decorator` drew in the header of `message`.
+pub fn header_name_hovered(message: u64, decorator: u64) -> bool {
+   HOVERED.get() == Some((message, decorator))
+}
+
+static ROW_MOVE_VTBL: RcFnVtbl = RcFnVtbl::zst(row_move as *const c_void);
+
+/// Lights up what a click opens in the header of the row's message, `data`.
+/// Rust ABI like the `Fn::call` slot it fills, see `modal::scrim_press`.
+unsafe fn row_move(
+   data: *const u8,
+   _event: *const u8,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   _app: *mut u8,
+) {
+   let _ = std::panic::catch_unwind(|| {
+      if phase != modal::PHASE_CAPTURE {
+         return;
+      }
+      let message = data as u64;
+      let over = modal::hovered(hitbox, window)
+         .then(phoenix_ui_desktop::pointer_in_window)
+         .flatten()
+         .and_then(|at| HEADER_DRAWN.with_borrow(|icons| icons.at(message, at)));
+      let now = match over {
+         Some(IconAction::Name {
+            decorator,
+            press: true,
+            ..
+         }) => Some((message, decorator)),
+         _ => None,
+      };
+      let was = HOVERED.get();
+      // Every row hears every move, so one speaks only of its own message.
+      if now != was && (now.is_some() || was.is_some_and(|(row, _)| row == message)) {
+         HOVERED.set(now);
+         crate::accessories::invalidate_discord_windows();
+      }
+   });
 }
 
 #[cfg(x86_desktop)]
@@ -368,8 +440,26 @@ pub fn set_wasm_clicks(active: bool) {
    }
 }
 
+pub fn set_header_menus(active: bool) {
+   if HEADER_MENUS.swap(active, Ordering::AcqRel) != active {
+      crate::mana_theme::request_apply();
+      crate::accessories::invalidate_discord_windows();
+   }
+}
+
+pub fn set_name_presses(active: bool) {
+   if NAME_PRESSES.swap(active, Ordering::AcqRel) != active {
+      crate::mana_theme::request_apply();
+   }
+}
+
+/// Whether presses on what plugins draw in headers are looked for.
+pub fn finds_headers() -> bool {
+   wasm_clicks() || HEADER_MENUS.load(Ordering::Acquire) || NAME_PRESSES.load(Ordering::Acquire)
+}
+
 pub fn active() -> bool {
-   [&ACTIVE, &CLICKS, &WASM_ACTIVE, &WASM_CLICKS]
+   [&ACTIVE, &CLICKS, &WASM_ACTIVE, &WASM_CLICKS, &HEADER_MENUS, &NAME_PRESSES]
       .iter()
       .any(|flag| flag.load(Ordering::Acquire))
       || crate::context_menu::toolbar_secondary()
@@ -431,7 +521,8 @@ pub fn wrap_row(sret: *mut RawAnyElement, message: u64) {
    // A row can lose its entire header. Keep old hits until the row is
    // rebuilt, then let the next paint supply only the bounds still visible.
    let _ = HEADER_DRAWN.try_with(|icons| icons.borrow_mut().redrawn(message));
-   if !active() || message == 0 {
+   let opacity = crate::accessories::row_opacity(message).filter(|_| message != 0);
+   if !active() && opacity.is_none() || message == 0 {
       return;
    }
    let Some(mut div) = gpui::v_stack(0.0) else {
@@ -444,7 +535,19 @@ pub fn wrap_row(sret: *mut RawAnyElement, message: u64) {
       unsafe { ptr::write(sret, row) };
       return;
    }
+   if let Some(opacity) = opacity {
+      let [still, hovered] = opacity.map(|percent| f32::from(percent.min(100)) / 100.0);
+      gpui::hover_style(&mut div, &format!("sunbird-faded-{message}"), |s| {
+         s.float(s.at.opacity, hovered);
+      });
+      gpui::style_div(&mut div, |s| s.float(s.at.opacity, still));
+   }
    modal::listen_mouse_down(&mut div, message as *mut u8, &ROW_PRESS_VTBL);
+   if NAME_PRESSES.load(Ordering::Acquire)
+      && let Some(moves) = crate::popout::moves()
+   {
+      modal::listen_mouse_move_as(&mut div, moves, message as *mut u8, &ROW_MOVE_VTBL);
+   }
    gpui::write_any(div, sret);
 }
 
@@ -832,6 +935,7 @@ pub mod pane {
 /// Rust ABI like the `Fn::call` slot it fills, see `modal::scrim_press`. The
 /// capture phase reaches this wrapper before the row's own bubble listener,
 /// which opens the menu on a right press.
+#[allow(clippy::too_many_lines, reason = "each press goes one way through it")]
 unsafe fn row_press(
    data: *const u8,
    event: *mut u8,
@@ -867,6 +971,34 @@ unsafe fn row_press(
          crate::context_menu::press(token);
          return;
       }
+      if (button == RIGHT || button == LEFT)
+         && phase == modal::PHASE_CAPTURE
+         && finds_headers()
+         && modal::hovered(hitbox, window)
+         && let Some(at) = press_position(event.cast_const().cast())
+         && let Some(over) = HEADER_DRAWN.with_borrow(|icons| icons.at(data as u64, at))
+         && match over {
+            IconAction::Name {
+               decorator,
+               user,
+               press: true,
+            } if button == LEFT => {
+               gpui::decoration_pressed(decorator, user);
+               true
+            },
+            IconAction::Name { decorator, user, .. } if button == RIGHT => {
+               crate::names::header_pressed(decorator, data as u64, Some(user), at)
+            },
+            IconAction::Header(owner) if button == RIGHT => {
+               crate::names::header_pressed(owner.decorator, data as u64, None, at)
+            },
+            _ => false,
+         }
+      {
+         // SAFETY: GPUI lends this listener the live App.
+         unsafe { modal::stop_propagation(app) };
+         return;
+      }
       if button != LEFT {
          return;
       }
@@ -891,6 +1023,7 @@ unsafe fn row_press(
             let at = press_position(event.cast_const().cast())?;
             match HEADER_DRAWN.with_borrow(|icons| icons.at(message, at))? {
                IconAction::Header(owner) => Some(owner),
+               IconAction::Name { .. } => None,
                #[cfg(x86_desktop)]
                IconAction::Toolbar(_) => None,
             }
@@ -969,6 +1102,14 @@ mod tests {
       assert_eq!(icons.at(7, (153.0, 29.0)), None);
       icons.redrawn(7);
       assert_eq!(icons.at(7, (140.0, 29.0)), None);
+   }
+
+   #[test]
+   fn headers_are_looked_through_only_while_names_hear_presses() {
+      super::set_name_presses(true);
+      assert!(super::finds_headers());
+      super::set_name_presses(false);
+      assert!(!super::finds_headers());
    }
 
    #[test]

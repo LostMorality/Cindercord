@@ -67,6 +67,17 @@ scenario!(people_in_voice_have_an_icon, |app| {
    let deaf = drawn(app, Decoration::MemberName, user);
    assert_ne!(speaker[0].pieces[0].icons, deaf[0].pieces[0].icons);
 
+   let header = drawn(app, Decoration::AuthorName, user);
+   let piece = &header[0].pieces[0];
+   assert_eq!(piece.detail.color.as_deref(), Some("interactive-icon-default"));
+   assert_eq!((piece.color, piece.icons[0].color), (None, None));
+   assert!(app.press_decoration(Decoration::AuthorName, user.id()));
+   app.elapse(Duration::from_millis(300));
+   assert_eq!(app.opened(), [format!(
+      "discord://-/channels/{}/{channel}",
+      server.id()
+   )]);
+
    app.setting("showInMessages").switch(false);
    assert!(drawn(app, Decoration::AuthorName, user).is_empty());
    join(app, server.id(), None, user, false);

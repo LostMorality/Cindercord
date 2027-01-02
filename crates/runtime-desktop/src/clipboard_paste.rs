@@ -9,7 +9,10 @@
 //! anything else, or no composer to paste into, gets Discord's own read.
 
 use std::{
-   cell::Cell,
+   cell::{
+      Cell,
+      RefCell,
+   },
    ffi::c_void,
    ptr,
    sync::{
@@ -24,7 +27,10 @@ use std::{
 use phoenix_hook::image::Image;
 use phoenix_runtime::Surface;
 
-use crate::composer::draft;
+use crate::{
+   composer::draft,
+   modal::field_keys::Picked,
+};
 
 /// `fn(out: *mut Option<ClipboardItem>, &self) -> out`.
 type Read = unsafe extern "C" fn(*mut u64, *const c_void) -> *mut u64;
@@ -38,6 +44,13 @@ thread_local! {
    /// The focus id a pointer input moved the focus to from a message box,
    /// and that box's channel: a context menu opened over it.
    static HANDOFF: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
+   /// The same for a page's text box that masks links: the menu's focus id and
+   /// the box's.
+   static FIELD_HANDOFF: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
+   /// The page text box a paste during this dispatch would land in, by its
+   /// focus id, and the text picked in it. Read before the dispatch, as the
+   /// paste holds the editor.
+   static FIELD: RefCell<Option<(u64, Picked)>> = const { RefCell::new(None) };
 }
 
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
@@ -66,14 +79,32 @@ pub struct Dispatching {
    outer:  *const c_void,
    /// The message box focused when the dispatch started, with its focus id.
    from:   Option<(u64, u64)>,
+   /// The focus id it started with and the page's text box behind that, when
+   /// text picked there could mask a link.
+   field:  Option<(u64, u64)>,
+   /// What [`FIELD`] held for the dispatch this one runs in.
+   above:  Option<(u64, Picked)>,
 }
 
 impl Dispatching {
    /// # Safety
    ///
    /// `window` is null or the live `Window` being dispatched to, and stays
-   /// live until this is dropped.
-   pub unsafe fn enter(window: *const c_void) -> Self {
+   /// live until this is dropped, and `app` the live App it is dispatched with.
+   pub unsafe fn enter(window: *const c_void, app: *mut c_void) -> Self {
+      // SAFETY: as the caller vouches.
+      let (field, picked) = (!window.is_null())
+         .then(|| unsafe { draft::window_focus(window) })
+         .and_then(|focus| {
+            let from = FIELD_HANDOFF
+               .get()
+               .filter(|&(menu, _)| menu == focus)
+               .map_or(focus, |(_, field)| field);
+            // SAFETY: as above.
+            let picked = unsafe { crate::modal::field_keys::picked(from, app) }?;
+            Some(((focus, from), (from, picked)))
+         })
+         .unzip();
       let from = if window.is_null() || !tracking() {
          None
       } else {
@@ -85,6 +116,8 @@ impl Dispatching {
          window,
          outer: WINDOW.replace(window),
          from,
+         field,
+         above: FIELD.replace(picked),
       }
    }
 }
@@ -92,6 +125,16 @@ impl Dispatching {
 impl Drop for Dispatching {
    fn drop(&mut self) {
       WINDOW.set(self.outer);
+      FIELD.set(self.above.take());
+      if let Some((before, field)) = self.field {
+         // SAFETY: `enter`'s caller keeps the window live until this drop.
+         let after = unsafe { draft::window_focus(self.window) };
+         if after != 0 && after != before && after != field {
+            // What took the focus from the box may be another text box, whose
+            // own menu must not paste into this one.
+            FIELD_HANDOFF.set((before == field).then_some((after, field)));
+         }
+      }
       if let Some((before, channel)) = self.from {
          // SAFETY: `enter`'s caller keeps the window live until this drop.
          let after = unsafe { draft::window_focus(self.window) };
@@ -130,6 +173,15 @@ fn target() -> Option<u64> {
 
 unsafe extern "C" fn detour(out: *mut u64, this: *const c_void) -> *mut u64 {
    let original = *ORIGINAL.wait();
+   let masked = FIELD
+      .take()
+      .is_some_and(|(focus, picked)| crate::composer::surface::mask_link(focus, &picked));
+   if masked {
+      // SAFETY: the caller's `Option<ClipboardItem>`, `None` as `u64::MAX` in
+      // its first word, as the original writes it.
+      unsafe { out.write(u64::MAX) };
+      return out;
+   }
    if crate::surfaces::any(Surface::Composer, "paste") {
       if let Some(channel) = target() {
          if crate::composer::surface::paste(channel) == Some(true) {
@@ -144,4 +196,20 @@ unsafe extern "C" fn detour(out: *mut u64, this: *const c_void) -> *mut u64 {
    }
    // SAFETY: forwards the caller's arguments unchanged.
    unsafe { original(out, this) }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn a_dispatch_in_another_leaves_it_its_text_box() {
+      let outer = Picked::of("picked", 0..6).map(|picked| (7, picked));
+      FIELD.set(outer.clone());
+      // SAFETY: a null window is never read.
+      let inner = unsafe { Dispatching::enter(ptr::null(), ptr::null_mut()) };
+      assert_eq!(FIELD.with_borrow(Clone::clone), None);
+      drop(inner);
+      assert_eq!(FIELD.take(), outer);
+   }
 }

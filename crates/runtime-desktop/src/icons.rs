@@ -158,6 +158,57 @@ pub fn marked(icon: &IconSpec) -> Option<(IconSpec, IconSpec, u32)> {
    Some((IconSpec::Svg(rest), IconSpec::Svg(mark), color))
 }
 
+/// A lower and an upper shape, each with the color it has, if any.
+type Stacked = ((String, Option<u32>), (String, Option<u32>));
+
+/// `svg`'s two shapes in the order it draws them, each with its own color
+/// unless it takes its row's. A shape's color is that of its `class`, or its
+/// `fill` when Discord names none so. One of them has a class.
+pub fn stacked(svg: &str) -> Option<Stacked> {
+   let color = |shape: &str, class: &str| {
+      crate::mana_theme::read_token(class)
+         .map(crate::mana_theme::color_to_argb)
+         .or_else(|| fill(shape))
+   };
+   let (rest, first, class) = split_mark(svg)?;
+   if let Some((left, second, over)) = split_mark(&rest) {
+      if has_shape(&left) {
+         return None;
+      }
+      let (lower, upper) = (color(&first, class), color(&second, over)?);
+      return Some(((first, lower), (second, Some(upper))));
+   }
+   // The rest reads as `svg` up to where the shape was.
+   let at = svg[..svg.find(" class=\"")?].rfind('<')?;
+   let under = draws(&rest[rest.find('>')? + 1..at]);
+   let over = draws(&rest[at..]);
+   let (plain, marked) = (fill(&rest), color(&first, class)?);
+   match (under, over) {
+      (true, false) => Some(((rest, plain), (first, Some(marked)))),
+      (false, true) => Some(((first, Some(marked)), (rest, plain))),
+      _ => None,
+   }
+}
+
+/// Whether `part` of an SVG draws anything past the masks it opens with.
+fn draws(mut part: &str) -> bool {
+   part = part.trim_start();
+   while let Some((_, after)) = part
+      .starts_with("<mask")
+      .then(|| part.split_once("</mask>"))
+      .flatten()
+   {
+      part = after.trim_start();
+   }
+   part.starts_with('<') && !part.starts_with("</")
+}
+
+/// Whether `svg` has anything in it.
+fn has_shape(svg: &str) -> bool {
+   svg.split_once('>')
+      .is_some_and(|(_, inside)| !inside.trim_start().starts_with("</svg"))
+}
+
 /// `svg` without its first element of a `class`, that element in an SVG of its
 /// own, and the class.
 fn split_mark(svg: &str) -> Option<(String, String, &str)> {
@@ -386,6 +437,7 @@ fn copy_picture(path: &str) -> Option<Loaded> {
       .iter()
       .find(|(known, _)| known == path)
       .map(|(_, bytes)| Arc::clone(bytes))?;
+   crate::mana_icons::picture_asked(path);
    to_host(&picture)
 }
 
@@ -427,6 +479,53 @@ mod tests {
       );
       let icon = phoenix_runtime::IconSpec::Svg(svg.to_owned());
       assert_eq!(super::width(&icon), Some(24.0));
+   }
+
+   #[test]
+   fn two_colors_stack_one_shape_on_the_other() {
+      let svg = |shapes: &str| format!(r#"<svg viewBox="0 0 18 18">{shapes}</svg>"#);
+      let disc = r#"<circle r="8"/>"#;
+      let top = r##"<circle class="top" r="3" fill="#000000"/>"##;
+      assert_eq!(
+         super::stacked(&svg(&format!("{disc}{top}"))),
+         Some(((svg(disc), None), (svg(top), Some(0xFF00_0000))))
+      );
+      let red = r##"<circle class="under" r="8" fill="#f23f43"/>"##;
+      assert_eq!(
+         super::stacked(&svg(&format!("{red}{top}"))),
+         Some(((svg(red), Some(0xFFF2_3F43)), (svg(top), Some(0xFF00_0000))))
+      );
+      assert_eq!(super::stacked(&svg(disc)), None);
+      assert_eq!(super::stacked(&svg(top)), None);
+      assert_eq!(super::stacked(&svg(&format!("{disc}{red}{top}"))), None);
+   }
+
+   #[test]
+   fn a_shape_with_a_class_stays_under_what_is_drawn_after_it() {
+      let svg = |shapes: &str| format!(r#"<svg viewBox="0 0 18 18">{shapes}</svg>"#);
+      let red = r##"<circle class="under" r="8" fill="#f23f43"/>"##;
+      let plain = r#"<path d="M1"/>"#;
+      let white = r##"<path fill="#ffffff" d="M1"/>"##;
+      let mask = r#"<mask id="gap"><path d="M2"/></mask>"#;
+      assert_eq!(
+         super::stacked(&svg(&format!("{red}{plain}"))),
+         Some(((svg(red), Some(0xFFF2_3F43)), (svg(plain), None)))
+      );
+      assert_eq!(
+         super::stacked(&svg(&format!("{red}{white}"))),
+         Some((
+            (svg(red), Some(0xFFF2_3F43)),
+            (svg(white), Some(0xFFFF_FFFF))
+         ))
+      );
+      assert_eq!(
+         super::stacked(&svg(&format!("{mask}{red}{plain}"))),
+         Some((
+            (svg(red), Some(0xFFF2_3F43)),
+            (svg(&format!("{mask}{plain}")), None)
+         ))
+      );
+      assert_eq!(super::stacked(&svg(&format!("{plain}{red}{plain}"))), None);
    }
 
    #[test]

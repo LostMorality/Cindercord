@@ -684,7 +684,7 @@ fn x86_conditional(insn: &Instruction) -> Option<Op> {
 }
 
 #[cfg(desktop_locators)]
-fn gpr(register: Register) -> Option<Reg> {
+pub(crate) fn gpr(register: Register) -> Option<Reg> {
    let full = register.full_register();
    if !full.is_gpr64() {
       return None;

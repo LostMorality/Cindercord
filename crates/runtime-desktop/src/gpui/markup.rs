@@ -50,7 +50,7 @@ const ALIGN_CENTER: u8 = 4;
 const JUSTIFY_CENTER: u8 = 4;
 const WHITE_SPACE_NOWRAP: u8 = 1;
 /// `FontStyle::Italic`.
-const ITALIC: u8 = 1;
+pub(super) const ITALIC: u8 = 1;
 const BOLD: f32 = 700.0;
 const MEDIUM: f32 = 500.0;
 
@@ -147,6 +147,76 @@ struct Painter<'a> {
    /// Lines are centred, and dates wrap like other words.
    centred: bool,
    weight:  Option<f32>,
+   /// How bright it is drawn, 1 as it is.
+   shade:   f32,
+   /// The message whose history a press on the note opens.
+   noted:   Option<u64>,
+}
+
+/// How a version of a message is drawn.
+#[derive(Clone, Copy)]
+pub struct VersionLook<'a> {
+   pub message: u64,
+   /// All of its text but for the runs with a color of their own.
+   pub color:   Option<[f32; 4]>,
+   pub note:    Option<&'a str>,
+   /// Dimmed as one the message no longer has.
+   pub old:     bool,
+}
+
+/// `prepared` as one version of a message. An old one is at 80% brightness in
+/// a dark theme and half see-through in a light one.
+pub(super) fn draw_version(b: &Builder, prepared: &Prepared, look: VersionLook<'_>) -> RawDiv {
+   let mut palette = crate::markup::palette();
+   let light = palette.text[2] < 0.5;
+   if let Some(color) = look.color {
+      palette.text = color;
+      palette.muted = color;
+      palette.link = color;
+   }
+   let shade = if look.old && !light { 0.8 } else { 1.0 };
+   for color in [
+      &mut palette.code_bg,
+      &mut palette.border,
+      &mut palette.quote,
+      &mut palette.mention_bg,
+      &mut palette.spoiler_hidden,
+      &mut palette.spoiler_revealed,
+   ] {
+      *color = shaded(*color, shade);
+   }
+   let base = palette.text;
+   let mut drawn = paint(prepared, &Painter {
+      b,
+      palette,
+      message: look.message,
+      base,
+      scale: 1.0,
+      note: look.note,
+      centred: false,
+      weight: None,
+      shade,
+      noted: crate::edits::clicking().then_some(look.message),
+   });
+   if look.old && light {
+      b.style_div(&mut drawn, |s| s.float(s.at.opacity, 0.5));
+   }
+   drawn
+}
+
+/// `color` with each of its red, green and blue times `shade`, as CSS
+/// `brightness` does.
+fn shaded(color: [f32; 4], shade: f32) -> [f32; 4] {
+   if shade >= 1.0 {
+      return color;
+   }
+   let [h, s, l, a] = color;
+   // Half the distance between the strongest and the weakest channel.
+   let spread = s * l.min(1.0 - l) * shade;
+   let l = l * shade;
+   let room = l.min(1.0 - l);
+   let s = if room > 0.0 { spread / room } else { 0.0 };
+   [h, s, l, a]
 }
 
 /// `prepared` as a message's own text, all of it in `color` when there is one.
@@ -172,6 +242,8 @@ pub(super) fn draw_message(
       note,
       centred: false,
       weight: None,
+      shade: 1.0,
+      noted: None,
    })
 }
 
@@ -194,6 +266,8 @@ pub(super) fn draw_look(
       note: None,
       centred: look.centered,
       weight: look.weight.map(float),
+      shade: 1.0,
+      noted: None,
    });
    if look.centered {
       b.style_div(&mut column, |s| s.length(s.at.max_size[0], super::W_FULL));
@@ -215,10 +289,16 @@ pub(super) fn draw(
       palette,
       message,
       base: base.unwrap_or(palette.muted),
-      scale: UNDER,
+      scale: prepared
+         .dress
+         .as_ref()
+         .and_then(|dress| dress.chip)
+         .map_or(UNDER, |chip| f32::from(chip.text) / TEXT_PX),
       note: None,
       centred: false,
       weight: None,
+      shade: 1.0,
+      noted: None,
    })
 }
 
@@ -282,8 +362,22 @@ fn paint(prepared: &Prepared, painter: &Painter<'_>) -> RawDiv {
                s.hsla(s.at.border_color, edge);
             }
             s.lengths(&s.at.corner_radii, gpui_px(4.0));
-            s.pad_xy(12.0, 8.0);
+            if let Some(chip) = dress.chip {
+               let [tall, wide] = chip.padding.map(|px| (b.size)(f32::from(px)));
+               s.lengths(&[s.at.padding[0], s.at.padding[2]], tall);
+               s.lengths(&[s.at.padding[1], s.at.padding[3]], wide);
+            } else {
+               s.pad_xy(12.0, 8.0);
+            }
          });
+      }
+      if let Some(chip) = dress.chip {
+         let mut holder = b.raw_div();
+         b.style_div(&mut holder, |s| {
+            s.set(s.at.display, 1);
+            s.length(s.at.margin[0], (b.size)(f32::from(chip.above)));
+         });
+         return b.push_div(holder, column);
       }
    }
    column
@@ -342,6 +436,13 @@ impl Painter<'_> {
          s.length(s.at.padding[0], self.size(4.0));
          s.length(s.at.padding[3], self.size(4.0));
       });
+      if let Some(message) = self.noted {
+         self
+            .b
+            .style_div(&mut drawn, |s| s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND));
+         let data = ptr::with_exposed_provenance_mut::<u8>(usize::try_from(message).ok()?);
+         crate::modal::listen_mouse_down(&mut drawn, data, &crate::edits::PRESS);
+      }
       Some(drawn)
    }
 
@@ -413,7 +514,8 @@ impl Painter<'_> {
          if let Some(piece) = piece
             && matches!(&span.item, Item::Text(text) if text.is_empty())
          {
-            row = self.icons(piece, &look, row);
+            let chip = dress.and_then(|dress| dress.chip);
+            row = self.icons(piece, &look, chip, row);
             continue;
          }
          row = self.span(prepared, span, &look, jumbo, (at, n), piece, row);
@@ -425,7 +527,13 @@ impl Painter<'_> {
    }
 
    /// Adds the icons in front of `piece` to `row`, a line of `look`.
-   fn icons(&self, piece: &PieceDress, look: &Look, row: RawDiv) -> RawDiv {
+   fn icons(
+      &self,
+      piece: &PieceDress,
+      look: &Look,
+      chip: Option<phoenix_runtime::Chip>,
+      row: RawDiv,
+   ) -> RawDiv {
       let b = self.b;
       let shown = super::Piece {
          text:  String::new(),
@@ -437,12 +545,17 @@ impl Painter<'_> {
          badge: false,
          owner: None,
          tip:   piece.tip.clone(),
+         slant: super::Slant::default(),
       };
       // An icon is as tall as the line's letters.
-      let mut holder = super::inline_row(b, &[shown], look.px * self.scale);
+      let (size, gap) = chip.map_or_else(
+         || (look.px * self.scale, self.size(4.0)),
+         |chip| (super::icon_font_px(f32::from(chip.icon)), (b.size)(f32::from(chip.gap))),
+      );
+      let mut holder = super::inline_row(b, &[shown], size);
       b.style_div(&mut holder, |s| {
          s.float(s.at.flex_shrink, 0.0);
-         s.length(s.at.padding[1], self.size(4.0));
+         s.length(s.at.padding[1], gap);
       });
       self.pressable(&mut holder, Some(piece));
       b.push_div(row, holder)
@@ -459,6 +572,7 @@ impl Painter<'_> {
 
    /// Adds `span` of `dress` to `row`.
    #[expect(clippy::too_many_arguments, reason = "one span and where it goes")]
+   #[allow(clippy::too_many_lines, reason = "one arm for each kind of span")]
    fn span(
       &self,
       prepared: &Prepared,
@@ -541,9 +655,12 @@ impl Painter<'_> {
                         b.style_div(&mut holder, |s| {
                            s.float(s.at.flex_shrink, 0.0);
                            s.pad_xy(1.0, 0.0);
+                           if self.shade < 1.0 {
+                              s.float(s.at.opacity, self.shade);
+                           }
                         });
                         if b.push_any(&mut holder, &mut image) {
-                           pieces.push(holder);
+                           pieces.push(self.washed(holder, dress));
                         }
                      },
                      None => pieces.extend(self.text(&format!(":{name}:"), &look, false)),
@@ -555,7 +672,11 @@ impl Painter<'_> {
                      line: px.max(look.line),
                      ..look
                   };
-                  pieces.extend(self.text(text, &big, false));
+                  pieces.extend(
+                     self
+                        .text(text, &big, false)
+                        .map(|drawn| self.washed(drawn, dress)),
+                  );
                },
             }
          },
@@ -569,6 +690,29 @@ impl Painter<'_> {
          row = super::push_tipped(b, row, piece, tip.as_ref());
       }
       row
+   }
+
+   /// `emoji` under the color of `dress`, when that washes over emojis.
+   fn washed(&self, emoji: RawDiv, dress: Option<&PieceDress>) -> RawDiv {
+      const POSITION_RELATIVE: u8 = 0;
+      let b = self.b;
+      let Some([h, s, l, _]) = dress
+         .filter(|dress| dress.wash)
+         .and_then(PieceDress::color)
+         .map(argb_to_hsla)
+      else {
+         return emoji;
+      };
+      let mut emoji = emoji;
+      b.style_div(&mut emoji, |style| style.set(style.at.position, POSITION_RELATIVE));
+      let mut wash = b.raw_div();
+      b.style_div(&mut wash, |style| {
+         style.set(style.at.position, super::POSITION_ABSOLUTE);
+         style.lengths(&style.at.inset, gpui_px(0.0));
+         style.lengths(&style.at.corner_radii, gpui_px(3.0));
+         style.solid_background(shaded([h, s, l, 0.6], self.shade));
+      });
+      b.push_div(emoji, wash)
    }
 
    /// `mention` as a pill, which opens a user's profile on a press.
@@ -678,6 +822,10 @@ impl Painter<'_> {
       let b = self.b;
       let str_into_any = b.sym.str_into_any?;
       let mut div = b.raw_div();
+      let look = Look {
+         color: shaded(look.color, self.shade),
+         ..*look
+      };
       b.style_div(&mut div, |s| {
          look.apply(s, |px| self.size(px));
          if !wrap {
@@ -750,6 +898,19 @@ unsafe fn mention_press(
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn shading_dims_each_channel() {
+      let red = argb_to_hsla(0xFFF4_7068);
+      let dimmed = phoenix_themes::Color::from_hsla(phoenix_themes::Hsla {
+         h: red[0],
+         s: shaded(red, 0.5)[1],
+         l: shaded(red, 0.5)[2],
+         a: 1.0,
+      });
+      assert_eq!([dimmed.r, dimmed.g, dimmed.b], [122, 56, 52]);
+      assert_eq!(shaded(red, 1.0), red);
+   }
 
    #[test]
    fn words_keep_their_spaces() {

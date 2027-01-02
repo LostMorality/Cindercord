@@ -95,7 +95,8 @@ impl Parts {
                ..Self::channel(id(channel))
             })
          },
-         ["channels", channel, "messages", message, "reactions", _, "@me"] => {
+         ["channels", channel, "messages", message, "reactions", _, "@me"]
+         | ["channels", channel, "messages", message, "reactions", _, _, "@me"] => {
             (Known::Reaction, Self {
                message: id(message),
                ..Self::channel(id(channel))

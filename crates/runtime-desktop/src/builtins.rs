@@ -710,11 +710,47 @@ fn flattened(entry: Entry) -> Vec<Entry> {
       .collect()
 }
 
-/// All but files, which built-ins refuse and which are picked once it runs.
-fn listed(parameters: &[Parameter]) -> impl Iterator<Item = &Parameter> {
-   parameters
+/// The one value an optional file lists, for the picker that opens once the
+/// command runs.
+const CHOOSE_FILE: &str = "Choose a file";
+
+/// The parameters as Discord lists them. Built-ins refuse files, so those are
+/// picked once the command runs: a required one stays off the list, and an
+/// optional one is a text whose only value asks for the picker.
+fn listed(parameters: &[Parameter]) -> impl Iterator<Item = Parameter> + '_ {
+   parameters.iter().filter_map(|parameter| {
+      if parameter.kind != ParameterKind::Attachment {
+         return Some(parameter.clone());
+      }
+      (!parameter.required).then(|| {
+         Parameter {
+            name: parameter.name.clone(),
+            description: parameter.description.clone(),
+            choices: vec![Choice {
+               name:  CHOOSE_FILE.to_owned(),
+               value: Value::Text(CHOOSE_FILE.to_owned()),
+            }],
+            ..Parameter::default()
+         }
+      })
+   })
+}
+
+/// The files `command` asks for: the required ones, and the optional ones
+/// `arguments` have a value for.
+fn wanted_files(command: &Entry, arguments: &[Argument]) -> Vec<Parameter> {
+   command
+      .parameters
       .iter()
-      .filter(|parameter| parameter.kind != ParameterKind::Attachment)
+      .filter(|parameter| {
+         parameter.kind == ParameterKind::Attachment
+            && (parameter.required
+               || arguments
+                  .iter()
+                  .any(|argument| argument.name == parameter.name))
+      })
+      .cloned()
+      .collect()
 }
 
 /// The table copy for the plugins' commands as they are now.
@@ -1327,7 +1363,7 @@ fn ours(option: usize) -> Option<(String, Parameter)> {
          (at % option::SIZE == 0)
             .then(|| listed(&command.parameters).nth(at / option::SIZE))
             .flatten()
-            .map(|parameter| (command.name.clone(), parameter.clone()))
+            .map(|parameter| (command.name.clone(), parameter))
       })
 }
 
@@ -1777,7 +1813,7 @@ unsafe fn write_answer(
 /// Refuses values that don't fit, else runs `command` off Discord's thread,
 /// waiting [`RUN_WAIT`] at most for its text.
 fn start(command: &Entry, arguments: Result<Vec<Argument>, String>, channel: String) -> Done {
-   let listed = listed(&command.parameters).cloned().collect::<Vec<_>>();
+   let listed = listed(&command.parameters).collect::<Vec<_>>();
    let fitting = arguments.and_then(|arguments| {
       arguments::parse(&listed, Input::Picked(arguments.clone())).map(|_| arguments)
    });
@@ -1869,12 +1905,7 @@ fn run(
       answer(Done::Refused);
       return None;
    }
-   let files = command
-      .parameters
-      .iter()
-      .filter(|parameter| parameter.kind == ParameterKind::Attachment)
-      .cloned()
-      .collect::<Vec<_>>();
+   let files = wanted_files(command, &arguments);
    let arguments = if files.is_empty() {
       arguments
    } else {
@@ -1963,6 +1994,7 @@ const MAX_FILE: u64 = 25 << 20;
 /// `arguments` with each of the command's files picked in turn; cancelling a
 /// picker cancels the command.
 fn attach(name: &str, files: &[Parameter], mut arguments: Vec<Argument>) -> Option<Vec<Argument>> {
+   arguments.retain(|argument| files.iter().all(|file| file.name != argument.name));
    for parameter in files {
       let Some(path) = phoenix_ui_desktop::pick_path(&phoenix_ui_desktop::Pick::ANY) else {
          log::info!(
@@ -2658,9 +2690,46 @@ mod tests {
          .collect::<Vec<_>>();
       assert_eq!(names, ["notes add", "notes config show"]);
       let shown = listed(&leaves[0].parameters)
-         .map(|parameter| parameter.name.as_str())
+         .map(|parameter| parameter.name)
          .collect::<Vec<_>>();
       assert_eq!(shown, ["note"]);
+   }
+
+   #[test]
+   fn an_optional_file_is_listed_and_picked_only_when_it_has_a_value() {
+      let file = |name: &str, required| {
+         Parameter {
+            name: name.to_owned(),
+            kind: ParameterKind::Attachment,
+            required,
+            ..Parameter::default()
+         }
+      };
+      let entry = Entry {
+         name:        "petpet".to_owned(),
+         description: String::new(),
+         plugin:      "probe".to_owned(),
+         parameters:  vec![file("clip", true), file("image", false)],
+         subcommands: Vec::new(),
+      };
+      let listed = listed(&entry.parameters).collect::<Vec<_>>();
+      assert_eq!(listed.len(), 1);
+      assert_eq!(listed[0].name, "image");
+      assert_eq!(listed[0].kind, ParameterKind::Text);
+      assert_eq!(listed[0].choices[0].name, CHOOSE_FILE);
+
+      let named = |arguments: &[Argument]| {
+         wanted_files(&entry, arguments)
+            .into_iter()
+            .map(|file| file.name)
+            .collect::<Vec<_>>()
+      };
+      assert_eq!(named(&[]), ["clip"]);
+      let chosen = Argument {
+         name:  "image".to_owned(),
+         value: Value::Text(CHOOSE_FILE.to_owned()),
+      };
+      assert_eq!(named(&[chosen]), ["clip", "image"]);
    }
 
    /// An error `String` of Discord's executor, then room for an action.

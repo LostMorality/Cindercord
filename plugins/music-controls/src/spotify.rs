@@ -63,13 +63,20 @@ impl Repeat {
    }
 }
 
+#[derive(Clone, PartialEq)]
+pub struct Artist {
+   pub id:   String,
+   pub name: String,
+}
+
 #[derive(Clone, PartialEq, Default)]
 pub struct Track {
    /// Empty for a file of the user's own.
    pub id:       String,
    pub name:     String,
-   pub artists:  Vec<String>,
+   pub artists:  Vec<Artist>,
    pub album:    String,
+   pub album_id: String,
    pub cover:    Option<String>,
    pub duration: f64,
 }
@@ -82,6 +89,8 @@ pub struct Player {
    pub playing: bool,
    pub shuffle: bool,
    pub repeat:  Repeat,
+   /// In percent.
+   pub volume:  f64,
    position:    f64,
    since:       u64,
 }
@@ -307,12 +316,21 @@ fn track(item: &Value) -> Track {
          .map(|artists| artists.items())
          .unwrap_or_default()
          .iter()
-         .map(|artist| text(artist, "name"))
-         .filter(|name| !name.is_empty())
+         .map(|artist| {
+            Artist {
+               id:   text(artist, "id"),
+               name: text(artist, "name"),
+            }
+         })
+         .filter(|artist| !artist.name.is_empty())
          .collect(),
       cover:    album
          .as_ref()
          .and_then(|album| album.get("images")?.items().first()?.get("url")?.text()),
+      album_id: album
+         .as_ref()
+         .map(|album| text(album, "id"))
+         .unwrap_or_default(),
       album:    album.map(|album| text(&album, "name")).unwrap_or_default(),
       duration: item
          .get("duration_ms")
@@ -331,6 +349,10 @@ fn parsed(json: &Value) -> Player {
       active:   device
          .as_ref()
          .is_some_and(|device| truth(device, "is_active")),
+      volume:   device
+         .as_ref()
+         .and_then(|device| device.get("volume_percent")?.number())
+         .unwrap_or(0.0),
       device:   device.and_then(|device| device.get("id")?.text()),
       playing:  truth(json, "is_playing"),
       shuffle:  truth(json, "shuffle_state"),
@@ -432,11 +454,34 @@ pub async fn previous(restarts: bool) {
       tell(Method::Post, "/previous", &[]).await;
       return;
    }
+   seek(0).await;
+}
+
+/// Shows the song `ms` in, ahead of the player.
+pub fn show_at(ms: u64) {
+   STATE.with_borrow_mut(|state| {
+      state.player.position = ms as f64;
+      state.player.since = now();
+   });
+}
+
+pub async fn seek(ms: u64) {
    if STATE.with_borrow_mut(|state| std::mem::replace(&mut state.seeking, true)) {
       return;
    }
-   if !tell(Method::Put, "/seek", &[("position_ms", "0")]).await {
+   if !tell(Method::Put, "/seek", &[("position_ms", &ms.to_string())]).await {
       STATE.with_borrow_mut(|state| state.seeking = false);
+   }
+}
+
+pub async fn set_volume(percent: u32) {
+   let told = tell(Method::Put, "/volume", &[(
+      "volume_percent",
+      &percent.to_string(),
+   )])
+   .await;
+   if told {
+      STATE.with_borrow_mut(|state| state.player.volume = f64::from(percent));
    }
 }
 

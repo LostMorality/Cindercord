@@ -114,6 +114,13 @@ scenario!(shows_a_page_of_cards, |app| {
    wasm_button_pressed(NEXT);
    thread::sleep(SHORT);
    assert_eq!(app.page().texts(), names(&[3, 2, 1]));
+   let plain = vec!["#00000026"];
+   assert_eq!(app.page().shadows(), [
+      vec!["#00000040"],
+      plain.clone(),
+      vec!["brand-500", "#00000040"],
+      plain,
+   ]);
    wasm_button_pressed(PREVIOUS);
    thread::sleep(SHORT);
    wasm_button_pressed(PREVIOUS);

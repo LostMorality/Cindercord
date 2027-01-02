@@ -16,6 +16,7 @@ use crate::{
    },
 };
 
+pub const HOVER: &str = "hoverControls";
 pub const NOTE: &str = "showMusicNoteOnNoLyrics";
 pub const POSITION: &str = "lyricsPosition";
 pub const LANGUAGE: &str = "translateTo";
@@ -91,6 +92,7 @@ pub fn define() {
       .collect::<Vec<_>>()
       .join(",");
    define_page(&[
+      switch(HOVER, "Hover Controls", "Show controls on hover"),
       switch(
          NOTE,
          "Show Music Note On No Lyrics",

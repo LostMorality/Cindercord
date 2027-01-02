@@ -32,6 +32,7 @@ use crate::gpui::{
    self,
    Piece,
    RawAnyElement,
+   RawDiv,
    SharedString,
 };
 
@@ -570,7 +571,7 @@ fn only_string(seen: &[u8], read: impl Fn(usize, usize) -> Option<Vec<u8>>) -> O
    found
 }
 
-/// Swaps the elements in the `Div` at `div` whose ID starts with `prefix` for
+/// Swaps the elements in the `Div` at `div` whose ID starts with a prefix for
 /// what `with` makes of the ID. One that Discord's own components hold counts,
 /// up to the next `Div`. Whether any was. `learning` where one is likely:
 /// elsewhere only components that were seen to hold one are followed.
@@ -580,16 +581,16 @@ fn only_string(seen: &[u8], read: impl Fn(usize, usize) -> Option<Vec<u8>>) -> O
 /// `div` is a live `Div` no one else touches during the call.
 pub unsafe fn swap_named(
    div: *mut u8,
-   prefix: &[u8],
+   prefixes: &[&[u8]],
    learning: bool,
-   with: &dyn Fn(&[u8]) -> Option<RawAnyElement>,
+   with: &dyn Fn(&[u8]) -> Option<Put>,
 ) -> bool {
    let (Some(layout), Some((vtable, _))) = (gpui::layout(), div_shape()) else {
       return false;
    };
    let named = Named {
       div: vtable,
-      prefix,
+      prefixes,
       learning,
       with,
    };
@@ -602,12 +603,23 @@ pub unsafe fn swap_named(
    swapped
 }
 
+/// What becomes of a named element.
+pub enum Put {
+   /// This goes in its place.
+   Over(RawAnyElement),
+   /// This goes above it.
+   Above(RawAnyElement),
+   /// It goes in this.
+   #[cfg(x86_desktop)]
+   In(Box<RawDiv>),
+}
+
 /// What [`swap_named`] looks for, and what it does with it.
 struct Named<'a> {
    div:      usize,
-   prefix:   &'a [u8],
+   prefixes: &'a [&'a [u8]],
    learning: bool,
-   with:     &'a dyn Fn(&[u8]) -> Option<RawAnyElement>,
+   with:     &'a dyn Fn(&[u8]) -> Option<Put>,
 }
 
 /// What looking through one element found.
@@ -641,6 +653,8 @@ impl Named<'_> {
    /// How many elements of one kind are looked through before only what led to
    /// an ID is followed.
    const TRIES: u16 = 4096;
+   /// No ID it looks for is longer.
+   const LONGEST: usize = 64;
 
    fn one(&self, item: &mut RawAnyElement, depth: usize) -> Found {
       let words = words(item);
@@ -678,7 +692,14 @@ impl Named<'_> {
       }
       let mut found = Found::default();
       if let Some(name) = known.id.and_then(|at| self.id_at(&seen, at)) {
-         found.swapped = (self.with)(&name).is_some_and(|drawn| put_over(item, drawn));
+         found.swapped = (self.with)(&name).is_some_and(|put| {
+            match put {
+               Put::Over(drawn) => put_over(item, drawn),
+               Put::Above(drawn) => put_above(item, drawn),
+               #[cfg(x86_desktop)]
+               Put::In(holder) => put_in(item, *holder, std::convert::identity),
+            }
+         });
       } else if depth < Self::DEEPEST {
          for (at, leads) in known
             .held
@@ -723,7 +744,7 @@ impl Named<'_> {
    }
 
    /// The ID at `at` in a copy of an element: an `Arc<str>` that starts with
-   /// the prefix and goes on with a message.
+   /// a prefix and goes on with a message, and maybe what of it.
    fn id_at(&self, seen: &[u8], at: usize) -> Option<Vec<u8>> {
       let string = seen.get(at..at + size_of::<SharedString>())?;
       if string[0] != SharedString::ARC {
@@ -731,14 +752,27 @@ impl Named<'_> {
       }
       // SAFETY: a `SharedString`'s bytes, of which only the words are read.
       let (text, len) = unsafe { SharedString::text_at(string.as_ptr()) }?;
-      let digits = len.checked_sub(self.prefix.len())?;
-      if !(15..=20).contains(&digits) {
+      let shortest = self.prefixes.iter().map(|prefix| prefix.len()).min()?;
+      if !(shortest + 15..=Self::LONGEST).contains(&len) {
          return None;
       }
       // The words may be anything, so the text is read where it may be none.
-      phoenix_hook::x86::read_memory(text.addr(), len)
-         .filter(|text| text.len() == len && text.starts_with(self.prefix))
+      let text =
+         phoenix_hook::x86::read_memory(text.addr(), len).filter(|text| text.len() == len)?;
+      self
+         .prefixes
+         .iter()
+         .filter_map(|prefix| text.strip_prefix(*prefix))
+         .any(goes_by_message)
+         .then_some(text)
    }
+}
+
+/// Whether `rest` is the ID of a message, or that and another after a dash.
+fn goes_by_message(rest: &[u8]) -> bool {
+   let mut ids = rest.split(|byte| *byte == b'-');
+   ids.clone().count() <= 2
+      && ids.all(|id| (15..=20).contains(&id.len()) && id.iter().all(u8::is_ascii_digit))
 }
 
 /// The four words at `at` in `seen`.
@@ -779,21 +813,43 @@ fn is_there(at: usize, size: usize) -> bool {
 
 /// Puts `drawn` in the place of `item`, which goes along unseen, for the arena
 /// to drop as ever.
-fn put_over(item: &mut RawAnyElement, mut drawn: RawAnyElement) -> bool {
-   let (Some(layout), Some(mut holder)) = (gpui::layout(), gpui::raw_div()) else {
+fn put_over(item: &mut RawAnyElement, drawn: RawAnyElement) -> bool {
+   put_with(item, drawn, hide)
+}
+
+/// Puts `drawn` above `item`, both in one box.
+fn put_above(item: &mut RawAnyElement, drawn: RawAnyElement) -> bool {
+   put_with(item, drawn, std::convert::identity)
+}
+
+fn put_with(
+   item: &mut RawAnyElement,
+   mut drawn: RawAnyElement,
+   leave: impl FnOnce(RawAnyElement) -> RawAnyElement,
+) -> bool {
+   let Some(mut holder) = gpui::raw_div() else {
+      return false;
+   };
+   gpui::push_any(&mut holder, &mut drawn) && put_in(item, holder, leave)
+}
+
+/// Puts `item` last in `holder`, which takes its place.
+fn put_in(
+   item: &mut RawAnyElement,
+   mut holder: RawDiv,
+   leave: impl FnOnce(RawAnyElement) -> RawAnyElement,
+) -> bool {
+   let Some(layout) = gpui::layout() else {
       return false;
    };
    gpui::style_div(&mut holder, |s| {
       s.length(s.at.min_size[0], gpui::gpui_px(0.0));
    });
-   if !gpui::push_any(&mut holder, &mut drawn) {
-      return false;
-   }
    let Some(mut whole) = gpui::div_any(holder) else {
       return false;
    };
    std::mem::swap(item, &mut whole);
-   let mut old = hide(whole);
+   let mut old = leave(whole);
    // SAFETY: the `Div` built above, at the decoded children offset.
    unsafe {
       if let Some(root) = root_div(item) {
@@ -837,6 +893,26 @@ pub unsafe fn root_div(out: *const RawAnyElement) -> Option<*mut u8> {
    // SAFETY: the caller's guarantee.
    let [_, data, held, _] = words(unsafe { &*out });
    (held == vtable && data != 0)
+      .then(|| ptr::with_exposed_provenance_mut::<u8>(data).wrapping_add(offset))
+}
+
+/// The `Div` behind the element at `out`, when it is one or one given an ID: a
+/// `Stateful<Div>` is that `Div`, with an element vtable of its own.
+///
+/// # Safety
+///
+/// `out` holds a live `AnyElement`.
+#[cfg(x86_desktop)]
+pub unsafe fn named_div(out: *const RawAnyElement) -> Option<*mut u8> {
+   let (vtable, offset) = div_shape()?;
+   // SAFETY: the caller's guarantee.
+   let [_, data, held, _] = words(unsafe { &*out });
+   // How a value is dropped, its size and its alignment.
+   let kind = |vtable: usize| {
+      // SAFETY: a live element's vtable begins with these.
+      unsafe { ptr::with_exposed_provenance::<[usize; 3]>(vtable).read() }
+   };
+   (data != 0 && held != 0 && (held == vtable || kind(held) == kind(vtable)))
       .then(|| ptr::with_exposed_provenance_mut::<u8>(data).wrapping_add(offset))
 }
 

@@ -1,5 +1,5 @@
-//! The Themes tab: the themes folder's files with a switch each, and the
-//! buttons that import, edit, delete and reveal them. One theme shows at a
+//! The Themes tab: a custom color and the themes folder's files with a switch
+//! each, and the buttons that import, edit, delete and reveal them. One theme shows at a
 //! time, as `themes.json` keeps one, so turning one on turns the others off. A theme
 //! with `@param` tags gets a gear, whose dialog saves what is picked in
 //! `themes.json`.
@@ -49,7 +49,6 @@ use phoenix_themes::{
    Param,
    ParamKind,
    Picked,
-   ThemeSpec,
    archive,
    equicord::{
       self,
@@ -61,7 +60,6 @@ use phoenix_themes::{
       parse_hex,
       to_hex,
    },
-   read_contained_theme,
 };
 use serde::{
    Deserialize,
@@ -96,7 +94,10 @@ use crate::{
       self,
       Owner,
    },
-   mana_theme,
+   mana_theme::{
+      self,
+      CUSTOM_COLOR,
+   },
    theme_links,
 };
 
@@ -342,16 +343,7 @@ fn sync_equicord() {
    }
    let applied = match &synced.activation {
       Activation::Turn(file) if looks::active_file().as_deref() != Some(file.as_str()) => {
-         // Without a theme plugin nothing could turn it off again.
-         if looks::themes_shown() {
-            Some(looks::apply_file(Owner::Settings, file).map(|()| format!(", turned on {file} like Equicord")))
-         } else {
-            let saved = crate::mana_theme::save_active(file);
-            if saved.is_ok() {
-               phoenix_ui_desktop::toast("Your Equicord theme is here. Turn on the Desktop Themes plugin to use it.");
-            }
-            Some(saved.map(|()| format!(", {file} shows once Desktop Themes is on")))
-         }
+         Some(looks::apply_file(Owner::Settings, file).map(|()| format!(", turned on {file} like Equicord")))
       },
       Activation::Off => {
          let from_equicord = looks::active_file()
@@ -663,6 +655,8 @@ struct Settings {
    title:  String,
    params: Vec<Param>,
    picked: Picked,
+   /// Reset replaces the native picker's color and invalidates queued drags.
+   color_revision: u64,
 }
 
 static SETTINGS: Mutex<Option<Settings>> = Mutex::new(None);
@@ -701,9 +695,7 @@ pub(super) fn open_settings(file: String) {
             "Theme settings need Discord's dialogs, which this build doesn't have".to_owned(),
          ));
       }
-      let read = read_contained_theme(&looks::themes_dir(), &file)
-         .and_then(|raw| ThemeSpec::parse_file(&file, &raw));
-      let spec = match read {
+      let spec = match mana_theme::read_theme_file(&looks::themes_dir(), &file) {
          Ok(spec) if !spec.meta.params.is_empty() => spec,
          Ok(_) => return report(Err(format!("{file} has no settings"))),
          Err(err) => return report(Err(format!("Reading {file}: {err}"))),
@@ -712,7 +704,7 @@ pub(super) fn open_settings(file: String) {
       let opening = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
       // Delete holds the lock until the file is gone: a file still here
       // means delete comes later and closes this dialog.
-      if !looks::themes_dir().join(&file).is_file() {
+      if file != CUSTOM_COLOR && !looks::themes_dir().join(&file).is_file() {
          return report(Err(format!("{file} was deleted")));
       }
       // A pick not saved yet, or being saved, is newer than `themes.json`.
@@ -725,6 +717,7 @@ pub(super) fn open_settings(file: String) {
          shown: 0,
          tree,
          picked: unsaved.unwrap_or_else(|| mana_theme::theme_settings(&file)),
+         color_revision: 0,
          title: if spec.meta.name.is_empty() {
             file.clone()
          } else {
@@ -790,9 +783,9 @@ fn change(tree: u64, event: Option<PageEvent>) {
    let changed = if let Some(event) = event {
       pick(settings, event)
    } else {
-      let had = !settings.picked.is_empty();
+      settings.color_revision += 1;
       settings.picked.clear();
-      had
+      true
    };
    if !changed {
       return;
@@ -815,13 +808,13 @@ fn change(tree: u64, event: Option<PageEvent>) {
 /// picks nothing new, as text that isn't a value yet.
 fn pick(settings: &mut Settings, event: PageEvent) -> bool {
    let (key, value) = match event {
-      PageEvent::Typed(key, text) => (key, Value::String(text)),
       PageEvent::Toggled(key, on) => (key, Value::Bool(on)),
-      // A theme's numbers are sliders, so no pair reports here.
-      PageEvent::Pressed(_)
-      | PageEvent::Picked { .. }
-      | PageEvent::Dragged { .. }
-      | PageEvent::Dismissed => return false,
+      other => {
+         let Some((key, text)) = input(other, settings.color_revision) else {
+            return false;
+         };
+         (key, Value::String(text))
+      },
    };
    let Some(param) = (key / KEYS)
       .checked_sub(1)
@@ -999,9 +992,12 @@ fn dialog(settings: &Settings) -> crate::modal::PageModalSpec {
       align: Align::Stretch,
    });
    for (index, param) in (1..).zip(&settings.params) {
-      root
-         .children
-         .push(setting(index * KEYS, param, &param.value(&settings.picked)));
+      root.children.push(setting(
+         index * KEYS,
+         param,
+         &param.value(&settings.picked),
+         settings.color_revision,
+      ));
    }
    let tree = settings.tree;
    let on_event: Arc<dyn Fn(PageEvent) + Send + Sync> =
@@ -1045,7 +1041,7 @@ fn dialog(settings: &Settings) -> crate::modal::PageModalSpec {
 }
 
 /// `param`'s label and control, its nodes keyed from `key`.
-fn setting(key: u32, param: &Param, value: &Value) -> PageNode {
+fn setting(key: u32, param: &Param, value: &Value, revision: u64) -> PageNode {
    let control = match &param.kind {
       ParamKind::Switch { .. } => {
          // A switch row carries its own label.
@@ -1076,7 +1072,7 @@ fn setting(key: u32, param: &Param, value: &Value) -> PageNode {
          )
       },
       ParamKind::Color { default } => {
-         color(key, value.as_str().unwrap_or_default().to_owned(), *default)
+         color(key, value.as_str().unwrap_or_default().to_owned(), *default, revision)
       },
       ParamKind::Select { options } => {
          let entries = options
@@ -1123,8 +1119,23 @@ pub(super) const fn slider(
    })
 }
 
-pub(super) fn color(key: u32, hex: String, default: [u8; 3]) -> PageNode {
+/// Both settings pages store a picker change just like a completed hex field.
+pub(super) fn input(event: PageEvent, current: u64) -> Option<(u32, String)> {
+   match event {
+      PageEvent::Typed(key, text) => Some((key, text)),
+      PageEvent::Picked { node, color, revision } if revision == current => {
+         Some((node, format!("#{color:06x}")))
+      },
+      _ => None,
+   }
+}
+
+pub(super) fn color(key: u32, hex: String, default: [u8; 3], revision: u64) -> PageNode {
    let [r, g, b] = parse_hex(&hex).unwrap_or(default);
+   let color = u32::from_be_bytes([0, r, g, b]);
+   if drawn(PageControl::ColorPicker) {
+      return node(key + 1, PageKind::ColorPicker { color, revision });
+   }
    let mut row = node(key + 2, PageKind::Row {
       gap:   Space::Sm,
       align: Align::Center,
@@ -1134,7 +1145,7 @@ pub(super) fn color(key: u32, hex: String, default: [u8; 3]) -> PageNode {
    if drawn(PageControl::Badge) {
       row.children.push(node(key + 3, PageKind::Badge {
          text:  hex.clone(),
-         color: Some(u32::from_be_bytes([0, r, g, b])),
+         color: Some(color),
       }));
    }
    row.children.push(field(key + 1, hex, to_hex(default)));
@@ -1146,7 +1157,7 @@ pub(super) fn color(key: u32, hex: String, default: [u8; 3]) -> PageNode {
 pub(super) fn color_among(key: u32, hex: String, presets: Vec<u32>) -> PageNode {
    let [r, g, b] = parse_hex(&hex).unwrap_or_default();
    let now = u32::from_be_bytes([0, r, g, b]);
-   let own = color(key, hex, [0; 3]);
+   let own = color(key, hex, [0; 3], 0);
    if presets.is_empty() || !drawn(PageControl::ColorSwatches) {
       return own;
    }
@@ -1212,6 +1223,7 @@ pub(super) const fn node(key: u32, kind: PageKind) -> PageNode {
       key,
       kind,
       children: Vec::new(),
+      extras: phoenix_runtime::NodeExtras::NONE,
    }
 }
 
@@ -1251,6 +1263,24 @@ fn listed(dir: &Path, active: Option<&str>) -> Vec<Listed> {
       }
    });
    themes
+}
+
+/// The built-in color as the tab lists it.
+fn custom_color(active: Option<&str>) -> Listed {
+   Listed {
+      theme:   ThemeFile {
+         file:        CUSTOM_COLOR.to_owned(),
+         name:        CUSTOM_COLOR.to_owned(),
+         description: Some("Use the gear to pick a color for light and dark mode.".to_owned()),
+         author:      None,
+         website:     None,
+         invite:      None,
+         settings:    true,
+      },
+      online:  false,
+      enabled: active == Some(CUSTOM_COLOR),
+      pinned:  None,
+   }
 }
 
 /// "8 themes installed (5 local, 3 online) · 1 enabled", as Equicord words it.
@@ -1312,8 +1342,8 @@ pub(super) fn render_tab(
    } else {
       "No themes match your search or filter."
    };
-   let cards = themes
-      .into_iter()
+   let cards = std::iter::once(custom_color(active.as_deref()))
+      .chain(themes)
       .filter(|listed| {
          ui.theme_filter.keeps(listed.online, listed.enabled)
             && matches_query(
@@ -1427,15 +1457,18 @@ fn card(b: &Builder, listed: Listed, supported: bool) -> RawDiv {
       pinned,
    } = listed;
    let mut desc = theme.description.clone().unwrap_or_default();
+   let builtin = theme.file == CUSTOM_COLOR;
    for part in theme
       .author
       .as_ref()
       .map(|author| format!("by {author}"))
       .into_iter()
-      .chain([
-         theme.file.clone(),
-         (if online { "online" } else { "local" }).to_owned(),
-      ])
+      .chain(
+         (!builtin)
+            .then(|| [theme.file.clone(), (if online { "online" } else { "local" }).to_owned()])
+            .into_iter()
+            .flatten(),
+      )
    {
       if !desc.is_empty() {
          desc.push_str(" · ");
@@ -1443,7 +1476,7 @@ fn card(b: &Builder, listed: Listed, supported: bool) -> RawDiv {
       desc.push_str(&part);
    }
    let mut text = card_text(b, &theme.name, None, &desc, None);
-   text = b.push_div(text, footer(b, &theme, pinned.is_some()));
+   text = b.push_div(text, footer(b, &theme, pinned.is_some(), builtin));
    let links = links(&theme);
    if !links.is_empty() {
       let mut row = b.h_row(6.0, false);
@@ -1476,8 +1509,16 @@ fn card(b: &Builder, listed: Listed, supported: bool) -> RawDiv {
 }
 
 /// The row under a theme's text: pin, folder, gear and edit icons and Delete.
-fn footer(b: &Builder, theme: &ThemeFile, pinned: bool) -> RawDiv {
+///
+/// The custom color, which is no file, only has the gear.
+fn footer(b: &Builder, theme: &ThemeFile, pinned: bool, builtin: bool) -> RawDiv {
    let mut row = b.h_row(6.0, false);
+   if builtin {
+      if let Some(mut gear) = settings_button(b, theme) {
+         b.push_any(&mut row, &mut gear);
+      }
+      return row;
+   }
    let pin_color = if pinned {
       b.theme.accent
    } else {
@@ -1500,18 +1541,7 @@ fn footer(b: &Builder, theme: &ThemeFile, pinned: bool) -> RawDiv {
          "Show in folder",
          Action::RevealTheme(theme.file.clone()),
       ),
-      theme
-         .settings
-         .then(|| {
-            b.icon_button(
-               &format!("theme-settings-{}", theme.file),
-               GEAR_SVG,
-               "\u{2699}",
-               "Theme settings",
-               Action::ThemeSettings(theme.file.clone()),
-            )
-         })
-         .flatten(),
+      settings_button(b, theme),
       b.icon_button(
          &format!("theme-edit-{}", theme.file),
          PENCIL_SVG,
@@ -1532,6 +1562,20 @@ fn footer(b: &Builder, theme: &ThemeFile, pinned: bool) -> RawDiv {
       Action::DeleteTheme(theme.file.clone()),
    );
    row
+}
+
+/// The gear of a theme with settings.
+fn settings_button(b: &Builder, theme: &ThemeFile) -> Option<crate::gpui::RawAnyElement> {
+   if !theme.settings {
+      return None;
+   }
+   b.icon_button(
+      &format!("theme-settings-{}", theme.file),
+      GEAR_SVG,
+      "\u{2699}",
+      "Theme settings",
+      Action::ThemeSettings(theme.file.clone()),
+   )
 }
 
 /// The Website and Discord Server links a theme names.
@@ -1755,6 +1799,17 @@ mod tests {
          Some("https://a.example")
       );
       assert_eq!(website_link("file:///c:/x"), None);
+   }
+
+   #[test]
+   fn a_reset_ignores_queued_colors_and_the_next_pick_keeps_leading_zeroes() {
+      let event = |revision| super::PageEvent::Picked {
+         node: 9,
+         color: 0x00_0A_BC,
+         revision,
+      };
+      assert_eq!(super::input(event(0), 1), None);
+      assert_eq!(super::input(event(1), 1), Some((9, "#000abc".to_owned())));
    }
 
    #[test]

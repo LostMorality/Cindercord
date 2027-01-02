@@ -23,6 +23,7 @@ use sunbird::plugin::{
 };
 use sunbird_sdk::{
    Api,
+   PluginStoreOp,
    SettingsPagesOp,
    Surface,
 };
@@ -102,6 +103,14 @@ struct Options {
       default = false
    )]
    keep_contributors: bool,
+   #[setting(
+      key = "blockDonorLists",
+      title = "Block Donor Lists",
+      description = "Leave the Vencord and Equicord donor badge lists out of GlobalBadges. They \
+                     come in one download with every other mod's badges here, so this saves none.",
+      default = false
+   )]
+   block_donors:      bool,
    #[setting(
       key = "hideNitroBoost",
       title = "Hide Nitro Boost",
@@ -232,6 +241,16 @@ fn filtered(data: &mut Value, keep: impl Fn(&Value) -> bool) -> Option<String> {
    Some(data.to_text())
 }
 
+/// Lets GlobalBadges, which has the donor lists, know whether to leave them
+/// out. It asks for as long as this plugin is on.
+fn share_block(on: bool) {
+   let _ = call(
+      Surface::PluginStore.name(),
+      PluginStoreOp::Share.name(),
+      &format!("{{\"key\":\"blockDonorLists\",\"value\":{on}}}"),
+   );
+}
+
 struct HideClientBadges;
 
 #[sunbird_sdk::plugin(
@@ -249,9 +268,14 @@ impl Plugin for HideClientBadges {
          SettingsPagesOp::StyleFields.name(),
          FIELDS,
       );
+      share_block(Options::load().block_donors);
       drop(hook());
       defer(Hook::Profile.into(), 0);
       Ok(())
+   }
+
+   async fn setting_changed(_key: OptionsKey, options: Options) {
+      share_block(options.block_donors);
    }
 
    async fn deferred(_tag: Hook, _id: u64) {

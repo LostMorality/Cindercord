@@ -1028,7 +1028,25 @@ fn append_icons(
    size: f32,
    icons: &[crate::gpui::Icon],
    fill: Option<[f32; 4]>,
+   color: Option<u32>,
+   press: bool,
 ) -> *mut c_void {
+   // Icons without a color of their own take the drawing's.
+   let tinted;
+   let icons = if color.is_some() && icons.iter().any(|icon| icon.color.is_none()) {
+      tinted = icons
+         .iter()
+         .map(|icon| {
+            crate::gpui::Icon {
+               color: icon.color.or(color),
+               ..icon.clone()
+            }
+         })
+         .collect::<Vec<_>>();
+      &tinted
+   } else {
+      icons
+   };
    // SAFETY: the same live builder and node handles as in `append_text`.
    let holder = unsafe {
       fill.zip(nodes.text.as_ref()).and_then(|(fill, fns)| {
@@ -1040,6 +1058,9 @@ fn append_icons(
          if let Some(style) = Style::of_node(getter, holder) {
             style.mark_icon(fill);
             style.side_by_side();
+            if press {
+               style.set(style.at.mouse_cursor, crate::gpui::CURSOR_POINTING_HAND);
+            }
          }
          Some(holder)
       })
@@ -1250,6 +1271,113 @@ fn append_tag(
       }
       tag = (fns.push)(tag, &raw const text);
       (!tag.is_null()).then(|| child_node(node, tag))
+   }
+}
+
+/// How large a pill's text is, and how wide it gets before it is cut.
+const PILL_TEXT: f32 = 11.52;
+const PILL_ROOM: f32 = 120.0;
+const PILL_ICON: f32 = 14.0;
+
+/// Whether what is drawn in a message's header can be found again by where it
+/// is painted.
+pub fn marks() -> bool {
+   #[cfg(arm64_desktop)]
+   let nodes = arm64::nodes();
+   #[cfg(not(arm64_desktop))]
+   let nodes = SYMBOLS.get().map(|symbols| &symbols.nodes);
+   nodes
+      .and_then(|nodes| nodes.text.as_ref())
+      .is_some_and(|fns| fns.node.is_some())
+}
+
+/// Whether [`append_pill`] can draw.
+pub fn draws_pills() -> bool {
+   SYMBOLS
+      .get()
+      .and_then(|symbols| symbols.nodes.text.as_ref())
+      .is_some_and(|fns| fns.style.as_ref().is_some_and(|name| name.refine.is_some()))
+      && crate::gpui::layout().is_some()
+}
+
+/// Adds the icons and text of `item` to `node` in one pill filled with `fill`.
+/// `mark` has presses on it found. `None` where node styles were not found,
+/// leaving `node` as it was.
+fn append_pill(
+   nodes: &Nodes,
+   node: *mut c_void,
+   item: &RenderedAccessory,
+   fill: u32,
+   mark: Option<[f32; 4]>,
+) -> Option<*mut c_void> {
+   let fns = nodes.text.as_ref()?;
+   let name = fns.style.as_ref()?;
+   let refine = name.refine?;
+   // SAFETY: as in `append_tag`: live handles on the render thread, each call
+   // taking one over and returning one.
+   unsafe {
+      let mut pill = (fns.new)();
+      if pill.is_null() {
+         return None;
+      }
+      let style = refine(&raw mut pill);
+      if !crate::gpui::style_pill(style, fill, item.text.is_empty()) {
+         return None;
+      }
+      let color = item.color();
+      // The pill has the tooltip, for its icons too.
+      let icons = item
+         .icons
+         .iter()
+         .map(|icon| {
+            crate::gpui::Icon {
+               tip: None,
+               ..icon.clone()
+            }
+         })
+         .collect::<Vec<_>>();
+      pill = append_icons(nodes, pill, zoom_px(PILL_ICON), &icons, None, color, false);
+      if !item.text.is_empty() && !pill.is_null() {
+         let text = SmolStr::new(&crate::tab_bar::cut(&item.text, PILL_TEXT, PILL_ROOM));
+         let mut label = (fns.new)();
+         if !label.is_null() {
+            label = (name.typography)(label, name.style);
+         }
+         if !label.is_null()
+            && let Some(argb) = color
+         {
+            label = (fns.color)(label, accessories::argb_to_rgba(argb));
+         }
+         if !label.is_null() {
+            let style = refine(&raw mut label);
+            crate::gpui::style_pill_text(style, PILL_TEXT);
+            label = (fns.push)(label, &raw const text);
+         }
+         if !label.is_null() {
+            pill = (nodes.child_node)(pill, label);
+         }
+      }
+      if pill.is_null() {
+         return None;
+      }
+      if let Some(tip) = &item.tip {
+         pill = crate::names::with_tooltip(pill, &tip.text);
+      }
+      // The mark is a fill too, so it goes on a node around the pill.
+      if let Some(mark) = mark
+         && let Some(getter) = fns.node
+         && !pill.is_null()
+      {
+         let holder = (fns.new)();
+         if !holder.is_null() {
+            if let Some(style) = Style::of_node(getter, holder) {
+               style.mark_icon(mark);
+               style.side_by_side();
+            }
+            pill = (nodes.child_node)(holder, pill);
+         }
+      }
+      (!pill.is_null()).then(|| (nodes.child_node)(node, pill))
    }
 }
 
@@ -1479,6 +1607,7 @@ impl TimeRow {
             if let Some(fill) = crate::double_click::header_icon_fill(message, item.owner) {
                style.mark_icon(fill);
             }
+            item.slant.apply(&style);
          }
          piece = (fns.push)(piece, &raw const text);
          match &item.tip {
@@ -1504,7 +1633,7 @@ fn append_before(
       }
       let fill = crate::double_click::header_icon_fill(message, item.owner);
       if !item.icons.is_empty() {
-         node = append_icons(nodes, node, header_icon_size(nodes), &item.icons, fill);
+         node = append_icons(nodes, node, header_icon_size(nodes), &item.icons, fill, item.color(), false);
       } else if let Some(fns) = nodes.text.as_ref().filter(|_| !item.text.is_empty()) {
          node = append_text(
             node,
@@ -1653,6 +1782,7 @@ fn append_drawn(
 
 /// [`append_drawn`] with `lead` px before each tag, in the header of `message`
 /// or in another row.
+#[allow(clippy::too_many_lines, reason = "one pass over the items and the gaps between them")]
 fn append_spaced(
    nodes: &Nodes,
    mut node: *mut c_void,
@@ -1721,7 +1851,27 @@ fn append_spaced(
       }
       after_tag = false;
       let fill = message.and_then(|id| crate::double_click::header_icon_fill(id, item.owner));
-      let color = item.color();
+      let fill = fill.or_else(|| {
+         let id = message?;
+         let press = item.press.is_some();
+         crate::double_click::header_name_fill(id, author_of(id)?, item.decorator, press)
+      });
+      let hovered = item.press.is_some()
+         && item.theme.as_deref() == Some("interactive-icon-default")
+         && message.is_some_and(|id| crate::double_click::header_name_hovered(id, item.decorator));
+      let color = hovered
+         .then(|| crate::names::color("interactive-icon-hover"))
+         .flatten()
+         .or_else(|| item.color());
+      if message.is_some()
+         && let Some(ground) = item.pill.as_deref().and_then(crate::names::color)
+         && let Some(placed) = append_pill(nodes, node, &item, ground, fill)
+      {
+         node = placed;
+         after_text = false;
+         after_icons = true;
+         continue;
+      }
       node = match &nodes.text {
          Some(fns) if item.icons.is_empty() && !item.text.is_empty() => {
             let text = if after_text || (pad_icons && after_icons) {
@@ -1745,7 +1895,7 @@ fn append_spaced(
          _ => {
             after_text = false;
             after_icons = !item.icons.is_empty();
-            append_icons(nodes, node, icon_size, &item.icons, fill)
+            append_icons(nodes, node, icon_size, &item.icons, fill, color, item.press.is_some())
          },
       };
       if node.is_null() {
@@ -1832,6 +1982,11 @@ pub mod arm64 {
    static SYMBOLS: OnceLock<Symbols> = OnceLock::new();
    static CHILD_NODE_ADDR: std::sync::atomic::AtomicUsize =
       std::sync::atomic::AtomicUsize::new(0);
+
+   /// Discord's node builders, once the header is hooked.
+   pub(super) fn nodes() -> Option<&'static Nodes> {
+      SYMBOLS.get().map(|symbols| &symbols.nodes)
+   }
 
    /// The `child_node` function this module hooked, or `0` if not installed.
    pub fn child_node_addr() -> usize {

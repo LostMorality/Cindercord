@@ -38,13 +38,16 @@ scenario!(
 
       let css = rules(app);
       assert!(
-         css.contains("#message-content-900 { opacity: 0.06"),
+         css.contains("#message-content-900 { opacity: 0.998"),
          "{css}"
       );
       assert!(
          css.contains("#message-content-900:hover { opacity: 1;"),
          "{css}"
       );
+      let filter = "#message-content-900::text, #message-content-900::image \
+                    { filter: blur(5px) brightness(30%); }";
+      assert!(css.contains(filter), "{css}");
       assert!(css.contains("#message-content-903 {"), "{css}");
       assert!(!css.contains("901") && !css.contains("902"), "{css}");
       assert!(app.pins(BOX, 900).is_empty());
@@ -62,8 +65,8 @@ scenario!(
       assert_eq!(app.pins(BOX, 900).len(), 1);
 
       app.press_pin(BOX, 900);
-      assert!(!rules(app).contains("900"));
-      assert!(rules(app).contains("903"));
+      assert!(rules(app).contains("#message-content-900::image { filter: blur(0px)"));
+      assert!(rules(app).contains("#message-content-903::image { filter: blur(5px)"));
       assert!(app.pins(BOX, 900).is_empty());
 
       app.setting("onClick").switch(false);

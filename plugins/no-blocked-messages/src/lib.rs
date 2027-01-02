@@ -31,10 +31,13 @@ use sunbird::plugin::{
       Cell,
       sql,
    },
+   surfaces::call,
 };
 use sunbird_sdk::{
    Api,
    Event,
+   PluginStoreOp,
+   Surface,
 };
 
 #[derive(sunbird_sdk::Settings)]
@@ -561,10 +564,23 @@ async fn full_page(channel_path: &str, direction: &str, page: &[Value]) -> Optio
    Some(kept)
 }
 
+/// Lets plugins that go through messages, like QuickReply, skip those of
+/// ignored people as this one does.
+fn share(options: &Options) {
+   let _ = call(
+      Surface::PluginStore.name(),
+      PluginStoreOp::Share.name(),
+      &format!(
+         "{{\"key\":\"applyToIgnored\",\"value\":{}}}",
+         options.apply_to_ignored
+      ),
+   );
+}
+
 struct NoBlockedMessages;
 
 #[sunbird_sdk::plugin(
-   grants: [rewrite, discord_write],
+   grants: [rewrite, discord_write, surfaces],
    description: "Hide all blocked/ignored messages from chat completely.",
    version: "1.3.0",
    author: "Nachtasyl",
@@ -574,6 +590,7 @@ struct NoBlockedMessages;
 )]
 impl Plugin for NoBlockedMessages {
    async fn init() -> Result<(), String> {
+      share(&Options::load());
       STATE.with_borrow_mut(|state| state.read_cache());
       let all = Filter {
          channel: None,
@@ -623,7 +640,8 @@ impl Plugin for NoBlockedMessages {
       Ok(())
    }
 
-   async fn setting_changed(_key: OptionsKey, _options: Options) {
+   async fn setting_changed(_key: OptionsKey, options: Options) {
+      share(&options);
       purge(STATE.with(|state| state.borrow().hidden())).await;
    }
 

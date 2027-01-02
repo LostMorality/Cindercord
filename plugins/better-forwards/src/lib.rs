@@ -2,12 +2,20 @@
 //! VillainsRule and Davri.
 //! https://github.com/Equicord/Equicord/tree/main/src/equicordplugins/betterForwards
 
+mod dialog;
+mod footer;
+mod look;
+mod lookup;
+
 use std::{
    cell::RefCell,
    collections::BTreeMap,
 };
 
-use exports::sunbird::plugin::discord_write_handler::RequestVerdict;
+use exports::sunbird::plugin::{
+   discord_write_handler::RequestVerdict,
+   ui_handler::Event,
+};
 use sunbird::plugin::{
    discord::{
       Endpoint,
@@ -26,16 +34,23 @@ use sunbird::plugin::{
       send,
    },
    entities::Body,
+   host::defer,
    json::Value,
    log::{
       Level,
       write,
    },
    settings::define,
+   surfaces::{
+      Listener,
+      call,
+      listen,
+   },
    tweaks::{
       Held,
       take,
    },
+   types::Place,
    ui::{
       keys_held,
       toast,
@@ -43,6 +58,11 @@ use sunbird::plugin::{
 };
 use sunbird_sdk::{
    Api,
+   DecorationPart,
+   DecorationParts,
+   DecorationsKind,
+   DecorationsOp,
+   Surface,
    Tweak,
 };
 
@@ -51,10 +71,102 @@ const MAX_CHARS: usize = 2000;
 /// Attachment links per resent message, as Equicord groups them.
 const LINKS_PER_MESSAGE: usize = 5;
 
-#[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Hook {
    Request,
    Response,
+   Still,
+   Footers,
+   Dialog,
+   Preview,
+   Sent,
+   Card,
+   Everything,
+   /// A file or an embed of the message in the dialog, by its place.
+   File(u32),
+   Embed(u32),
+   /// The server and the channel message with this ID was forwarded from.
+   Server(u64),
+   Channel(u64),
+}
+
+/// The tags from here on are places and messages.
+const PLACES: u32 = 16;
+/// The places a file or an embed can have, far past what a message holds.
+const MOST_PLACES: u32 = 1024;
+
+thread_local! {
+   /// The messages tags stand for, which are too large for one.
+   static ORIGINALS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+}
+
+impl Hook {
+   const PLAIN: [Self; 9] = [
+      Self::Request,
+      Self::Response,
+      Self::Still,
+      Self::Footers,
+      Self::Dialog,
+      Self::Preview,
+      Self::Sent,
+      Self::Card,
+      Self::Everything,
+   ];
+}
+
+fn original(id: u64) -> u32 {
+   ORIGINALS.with_borrow_mut(|known| {
+      let at = known.iter().position(|known| *known == id).unwrap_or_else(|| {
+         known.push(id);
+         known.len() - 1
+      });
+      u32::try_from(at).unwrap_or(0)
+   })
+}
+
+impl From<Hook> for u32 {
+   fn from(hook: Hook) -> Self {
+      match hook {
+         Hook::Request => 0,
+         Hook::Response => 1,
+         Hook::Still => 2,
+         Hook::Footers => 3,
+         Hook::Dialog => 4,
+         Hook::Preview => 5,
+         Hook::Sent => 6,
+         Hook::Card => 7,
+         Hook::Everything => 8,
+         Hook::File(at) => PLACES + at.min(MOST_PLACES - 1),
+         Hook::Embed(at) => PLACES + MOST_PLACES + at.min(MOST_PLACES - 1),
+         Hook::Server(id) => PLACES + 2 * MOST_PLACES + 2 * original(id),
+         Hook::Channel(id) => PLACES + 2 * MOST_PLACES + 2 * original(id) + 1,
+      }
+   }
+}
+
+impl TryFrom<u32> for Hook {
+   type Error = ();
+
+   fn try_from(tag: u32) -> Result<Self, ()> {
+      let Some(place) = tag.checked_sub(PLACES) else {
+         return Self::PLAIN.get(tag as usize).copied().ok_or(());
+      };
+      if place < MOST_PLACES {
+         return Ok(Self::File(place));
+      }
+      if place < 2 * MOST_PLACES {
+         return Ok(Self::Embed(place - MOST_PLACES));
+      }
+      let at = place - 2 * MOST_PLACES;
+      let id = ORIGINALS
+         .with_borrow(|known| known.get(at as usize / 2).copied())
+         .ok_or(())?;
+      Ok(if at % 2 == 0 {
+         Self::Server(id)
+      } else {
+         Self::Channel(id)
+      })
+   }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Choice)]
@@ -126,6 +238,7 @@ struct State {
    pending:       BTreeMap<u64, Vec<Source>>,
    /// Keeps the open channel after a forward while it is held.
    stay:          Option<Held>,
+   _listeners:    Vec<Listener>,
 }
 
 thread_local! {
@@ -307,11 +420,50 @@ async fn resend(destination: u64, source: &Source) -> Result<Response, String> {
    sent.ok_or_else(|| "there is no text to send".to_owned())
 }
 
+/// Hears of footers and forward dialogs, where the client can draw in them.
+fn watch() -> Vec<Listener> {
+   let area = Surface::Decorations.name();
+   let parts = call(area, DecorationsOp::Supports.name(), "null")
+      .map(DecorationParts::new)
+      .unwrap_or_default();
+   if !parts.has(DecorationPart::Boxes) {
+      return Vec::new();
+   }
+   let on_box = |tag: Hook, name: &str| {
+      listen(
+         tag.into(),
+         area,
+         DecorationsKind::Box.name(),
+         &format!(r#"{{"on":"{name}"}}"#),
+      )
+   };
+   let dialog = if parts.has(DecorationPart::ForwardDialog) {
+      listen(
+         Hook::Dialog.into(),
+         area,
+         DecorationsKind::ForwardDialog.name(),
+         "null",
+      )
+   } else {
+      on_box(Hook::Preview, dialog::PREVIEW)
+   };
+   [on_box(Hook::Footers, "forward-footer"), dialog]
+      .into_iter()
+      .filter_map(|listener| {
+         listener
+            .inspect_err(|err| {
+               write(Level::Warn, &format!("part of forwards stays as it is: {}", err.name()));
+            })
+            .ok()
+      })
+      .collect()
+}
+
 struct BetterForwards;
 
 #[sunbird_sdk::plugin(
    settings: Options,
-   grants: [discord_write],
+   grants: [discord_write, gateway, surfaces],
    description: "Message forward utilities including NSFW bypass and UI improvements.",
    version: "1.1.0",
    author: "thororen, sadan, nin0dev, VillainsRule, Davri",
@@ -326,7 +478,11 @@ impl Plugin for BetterForwards {
          intercept_requests(Hook::Request.into(), &route()),
          intercept_responses(Hook::Response.into(), &route()),
       ];
-      STATE.with_borrow_mut(|state| state._interceptors = interceptors);
+      let listeners = watch();
+      STATE.with_borrow_mut(|state| {
+         state._interceptors = interceptors;
+         state._listeners = listeners;
+      });
       Ok(())
    }
 
@@ -352,11 +508,17 @@ impl Plugin for BetterForwards {
       // Discord opens the channel only once the forward is through, so shift
       // counts as it goes out.
       set_stay(Options::load().dont_follow_forwards && !keys_held().is_some_and(|keys| keys.shift));
+      let field = |key: &str| reference.get(key).and_then(|value| value.unsigned());
+      if let Some(message) = field("message_id")
+         && let Some(picks) = dialog::picks(message)
+      {
+         reference.set("forward_only", &picks.json());
+         defer(Hook::Sent.into(), message);
+      }
       let attachments = reference
          .get("forward_only")
          .and_then(|only| only.get("attachment_ids"))
          .map(|ids| ids.items().iter().filter_map(Value::unsigned).collect());
-      let field = |key: &str| reference.get(key).and_then(|value| value.unsigned());
       if let (Some(channel), Some(message)) = (field("channel_id"), field("message_id")) {
          STATE.with_borrow_mut(|state| {
             state
@@ -371,6 +533,55 @@ impl Plugin for BetterForwards {
          });
       }
       RequestVerdict::Keep
+   }
+
+   async fn surface_event(tag: Hook, _area: String, _kind: String, payload: String) {
+      let Some(said) = Value::parse(&payload) else {
+         return;
+      };
+      let ids = said
+         .get("ids")
+         .map(|ids| ids.items().iter().filter_map(Value::unsigned).collect::<Vec<_>>())
+         .unwrap_or_default();
+      match tag {
+         Hook::Footers => {
+            for id in ids {
+               footer::show(id).await;
+            }
+         },
+         Hook::Preview => {
+            if let Some(id) = ids.first() {
+               dialog::opened(*id, false).await;
+            }
+         },
+         Hook::Dialog => {
+            let picked = said.get("picked").and_then(|picked| picked.boolean()) == Some(true);
+            match said.get("message").and_then(|id| id.unsigned()) {
+               // Discord's own request then says what was picked.
+               Some(id) if !picked => dialog::opened(id, true).await,
+               _ => dialog::close(),
+            }
+         },
+         _ => {},
+      }
+   }
+
+   async fn ui_event(tag: Hook, event: Event, _place: Place) {
+      match (tag, event) {
+         (Hook::Everything, Event::Toggled(on)) => dialog::everything(on),
+         (Hook::File(at), Event::Press) => dialog::file(at),
+         (Hook::Embed(at), Event::Press) => dialog::embed(at),
+         (Hook::Server(id), Event::Press) => footer::server_card(id).await,
+         (Hook::Channel(id), Event::Press) => footer::jump(id),
+         (Hook::Card, Event::Dismissed) => footer::close_card(),
+         _ => {},
+      }
+   }
+
+   async fn deferred(tag: Hook, id: u64) {
+      if tag == Hook::Sent {
+         dialog::sent(id).await;
+      }
    }
 
    async fn discord_rewrite_response(

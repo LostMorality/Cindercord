@@ -16,8 +16,11 @@ use layout::{
    surfaces,
 };
 use platforms::{
+   COPY,
+   LINK,
    Look,
    escaped,
+   logo,
    look,
    page,
 };
@@ -127,8 +130,12 @@ struct Connection {
 /// One logo on a profile: an account, or an organization of a GitHub account.
 struct Shown {
    look:    Look,
+   /// Discord's own logo on a dark and a light theme.
+   logo:    Option<(&'static str, &'static str)>,
    name:    String,
    tooltip: String,
+   /// The pictures after the name in the tooltip, as JSON.
+   marks:   String,
    page:    Option<String>,
 }
 
@@ -194,19 +201,29 @@ fn shown(user: u64, orgs: bool) -> Vec<Shown> {
             continue;
          };
          let mark = if connection.verified { " \u{2713}" } else { "" };
+         let page = page(&connection.kind, &connection.id, &connection.name);
+         // The original copies the name of an Xbox account by its icon, and
+         // opens its page all the same.
+         let does = if page.is_some() && connection.kind != "xbox" { LINK } else { COPY };
+         let marks = if connection.verified { vec!["verified", does] } else { vec![does] };
+         let logo = logo(&connection.kind);
          shown.push(Shown {
             look,
+            logo,
             name: connection.name.clone(),
             tooltip: format!("{}{mark}", connection.name),
-            page: page(&connection.kind, &connection.id, &connection.name),
+            marks: list(&marks),
+            page,
          });
          if orgs && connection.kind == "github" {
             let known = state.orgs.get(&connection.name);
             shown.extend(known.into_iter().flatten().map(|org| {
                Shown {
                   look,
+                  logo,
                   name: org.clone(),
                   tooltip: org.clone(),
+                  marks: "[]".to_owned(),
                   page: Some(format!("https://github.com/{}", escaped(org))),
                }
             }));
@@ -250,11 +267,18 @@ fn row(shown: &[Shown], options: &Options) -> String {
             Look::Mana(icon) | Look::Svg(icon) => (icon.to_json(), ""),
             Look::Name(name) => ("null".to_owned(), name),
          };
+         let picture = one.logo.map_or_else(String::new, |(dark, light)| {
+            format!(
+               r#","picture":"platforms/{dark}.svg","picture_light":"platforms/{light}.svg""#
+            )
+         });
          format!(
-            r#"{{"id":"{at}","label":{},"icon":{icon},"place":"name","size":{:.0},"gap":{gap},"tooltip":{}{surfaces}}}"#,
+            r#"{{"id":"{at}","label":{},"icon":{icon},"place":"name","size":{:.0},"gap":{gap},"tooltip":{},"tooltip_text":{},"tooltip_icons":{}{picture}{surfaces}}}"#,
             label.to_json(),
             options.icon_size.clamp(1.0, 256.0),
             one.tooltip.to_json(),
+            one.name.to_json(),
+            one.marks,
          )
       })
       .collect::<Vec<_>>();

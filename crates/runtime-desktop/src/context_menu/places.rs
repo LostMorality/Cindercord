@@ -356,7 +356,15 @@ unsafe extern "C" fn box_detour<const AT: usize>(vec: *mut RawMenuVec) -> *mut c
       let _ = catch_unwind(|| {
          add_to_list(vec, LISTS[AT].load(Ordering::Relaxed), || {
             let channel = crate::composer::input::pane_channel(PANE.get()).unwrap_or_default();
-            with_own_rows(opened(BOXED[AT], channel, [("channel_id", channel)]), vec)
+            let mut opened = opened(BOXED[AT], channel, [("channel_id", channel)]);
+            if AT == 0
+               && let Some(emoji) = crate::emoji_press::told(channel, None)
+               && let Ok(mut context) = serde_json::from_str::<serde_json::Value>(&opened.context)
+            {
+               context["emoji"] = emoji;
+               opened.context = context.to_string();
+            }
+            with_own_rows(opened, vec)
          });
       });
    }

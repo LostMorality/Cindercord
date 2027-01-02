@@ -2,6 +2,8 @@
 //! https://github.com/Equicord/Equicord/tree/main/src/equicordplugins/scheduledMessages
 
 mod dialogs;
+mod files;
+mod picker;
 mod places;
 mod time;
 
@@ -10,7 +12,11 @@ use std::{
       Cell,
       RefCell,
    },
-   collections::BTreeMap,
+   collections::{
+      BTreeMap,
+      HashMap,
+      VecDeque,
+   },
 };
 
 use dialogs::{
@@ -19,16 +25,26 @@ use dialogs::{
    When,
 };
 use exports::sunbird::plugin::{
+   discord_write_handler::RequestVerdict,
    messages_handler::Verdict,
    ui_handler::Event,
 };
+use files::Loaded;
 use sunbird::plugin::{
-   discord::RequestError,
+   discord::{
+      Interceptor,
+      Method,
+      Request,
+      RequestError,
+      Route,
+   },
    discord_write::{
       Write,
       WriteMethod,
+      intercept_requests,
       send as ask_discord,
    },
+   entities::Body,
    host::{
       current_user,
       defer,
@@ -45,7 +61,7 @@ use sunbird::plugin::{
       SendHook,
       hook_send,
       is_preview,
-      show_local_as_self,
+      show_local_with,
    },
    storage,
    surfaces::{
@@ -61,18 +77,33 @@ use sunbird::plugin::{
       Button,
       ButtonStyle,
       Component,
+      Decorator,
+      Glyph,
+      GlyphArt,
       Mounted,
       Node,
+      Piece,
+      Rendered,
       UiError,
       current_place,
+      decorate,
       mount,
       toast,
    },
 };
 use sunbird_sdk::{
+   Api,
+   Chip,
    ComposerKind,
    ComposerOp,
+   Decoration,
+   DecorationsOp,
+   Detail,
    NoticesOp,
+   PieceDetail,
+   PluginStoreKind,
+   PluginStoreOp,
+   SettingsPagesOp,
    Slot,
    Surface,
    ToastKind,
@@ -80,6 +111,9 @@ use sunbird_sdk::{
    toast_args,
 };
 
+/// Its sliders only stop on their marks, as the original's.
+const FIELDS: &str =
+   r#"{"fields":{"checkIntervalSeconds":{"stick":true},"maxMessagesPerMinute":{"stick":true}}}"#;
 const QUEUE: &str = "ScheduledMessages_queue";
 const MINUTE_MS: u64 = 60_000;
 /// The seconds to wait when Discord limits a message without saying how long.
@@ -106,10 +140,28 @@ const CLOSE: u32 = 14;
 const MOVED: u32 = 15;
 const SETTLED: u32 = 16;
 const PUT_BACK: u32 = 17;
+const FADED: u32 = 18;
+const TIMER: u32 = 19;
+const REACTED: u32 = 20;
+const TIDY: u32 = 22;
+const REACT: u32 = 23;
+const TIMER_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M15 1H9v2h6V1zm-4 13h2V8h-2v6zm8.03-6.61l1.42-1.42c-.43-.51-.9-.99-1.41-1.41l-1.42 1.42A8.962 8.962 0 0 0 12 4c-4.97 0-9 4.03-9 9s4.03 9 9 9 9-4.03 9-9c0-2.12-.74-4.07-1.97-5.61zM12 20c-3.87 0-7-3.13-7-7s3.13-7 7-7 7 3.13 7 7-3.13 7-7 7z"/></svg>"#;
+/// How long the original waits for more reactions before it draws the message
+/// with them, and between two it puts on what was sent.
+const REACTED_MS: u32 = 300;
+const REACT_MS: u32 = 350;
+const REACT_TRIES: u32 = 5;
+const TOOLBOX: u32 = 21;
 /// How long a chat that opens gets to show its messages.
 const SETTLE_MS: u32 = 700;
+/// What of the date and time field is pressed, which has the tags up to
+/// [`DELETE`]. Days are counted from the start of 1970.
+const PICKER: u32 = 100;
+const HOUR: u32 = 200;
+const MINUTE: u32 = 300;
+const DAY: u32 = 400;
 /// The first listed message's Delete button, the others after it.
-const DELETE: u32 = 1_000;
+const DELETE: u32 = 4_000_000;
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {
@@ -186,6 +238,68 @@ struct Queued {
    /// it stays listed and is never sent again.
    #[json(default)]
    sending: bool,
+   /// Put on the message once it is sent.
+   #[json(default)]
+   reactions: Vec<Reaction>,
+   #[json(default)]
+   attachments: Vec<files::Kept>,
+}
+
+#[derive(Clone, PartialEq, sunbird_sdk::FromJson, sunbird_sdk::ToJson)]
+struct Reaction {
+   name:  String,
+   #[json(default)]
+   id:    Option<String>,
+   count: u64,
+}
+
+impl Reaction {
+   /// What the path of a request about a reaction names.
+   fn in_path(path: &str) -> Option<Self> {
+      let (_, rest) = path.split_once("/reactions/")?;
+      let emoji = unescape(rest.split(['/', '?']).next()?)?;
+      let (name, id) = match emoji.rsplit_once(':') {
+         Some((name, id)) if id.parse::<u64>().is_ok() => (name.to_owned(), Some(id.to_owned())),
+         _ => (emoji, None),
+      };
+      (!name.is_empty()).then_some(Self { name, id, count: 1 })
+   }
+
+   fn same(&self, other: &Self) -> bool {
+      self.name == other.name && self.id == other.id
+   }
+
+   /// As it stands in a request's path.
+   fn path(&self) -> String {
+      match &self.id {
+         Some(id) => format!("{}:{id}", self.name),
+         None => self.name.bytes().map(|byte| format!("%{byte:02X}")).collect(),
+      }
+   }
+
+   /// As a message from Discord has it.
+   fn json(&self) -> String {
+      let id = self.id.as_ref().map_or_else(|| "null".to_owned(), |id| format!("\"{id}\""));
+      let (name, count) = (self.name.to_json(), self.count);
+      format!(
+         r#"{{"emoji":{{"id":{id},"name":{name}}},"count":{count},"count_details":{{"burst":0,"normal":{count}}},"me":true,"me_burst":false,"burst_count":0,"burst_colors":[]}}"#
+      )
+   }
+}
+
+/// `text` without its `%` escapes, `None` for a broken one.
+fn unescape(text: &str) -> Option<String> {
+   let mut bytes = text.bytes();
+   let mut out = Vec::with_capacity(text.len());
+   while let Some(byte) = bytes.next() {
+      out.push(if byte == b'%' {
+         let mut digit = || char::from(bytes.next()?).to_digit(16);
+         u8::try_from(digit()? * 16 + digit()?).ok()?
+      } else {
+         byte
+      });
+   }
+   String::from_utf8(out).ok()
 }
 
 impl Queued {
@@ -218,8 +332,21 @@ struct Message {
    nonce:   String,
 }
 
+/// What the original adds to a message with files.
+#[derive(sunbird_sdk::ToJson)]
+struct MessageWithFiles {
+   content:     String,
+   nonce:       String,
+   channel_id:  String,
+   sticker_ids: Vec<String>,
+   #[json(rename = "type")]
+   kind:        u32,
+   attachments: Vec<files::Uploaded>,
+}
+
 enum Sent {
-   Done,
+   /// Went out as the message of this id.
+   Done(Option<u64>),
    /// Discord took no message and never will.
    Refused,
    /// Discord took no message for being asked too often, and takes none
@@ -239,6 +366,7 @@ struct Asked {
    account: Option<u64>,
    place:   Place,
    text:    String,
+   files:   Vec<files::Sending>,
 }
 
 struct ChatButton {
@@ -254,6 +382,17 @@ thread_local! {
    static WAITING: RefCell<Vec<Queued>> = const { RefCell::new(Vec::new()) };
    /// The messages shown in chat for what waits, by its id.
    static PHANTOMS: RefCell<BTreeMap<String, LocalMessage>> = const { RefCell::new(BTreeMap::new()) };
+   /// What waits by the id its message has in the chat.
+   static SHOWN: RefCell<HashMap<u64, String>> = RefCell::new(HashMap::new());
+   static DRAWN: RefCell<Vec<Decorator>> = const { RefCell::new(Vec::new()) };
+   /// Whether the client draws the box with the time under a message.
+   static TIMED: Cell<bool> = const { Cell::new(false) };
+   static REACTIONS: RefCell<Vec<Interceptor>> = const { RefCell::new(Vec::new()) };
+   /// Counts the reactions, for the last to have the message drawn anew.
+   static REACTED_LAST: Cell<u64> = const { Cell::new(0) };
+   /// What went out and the id it got, whose reactions are yet to be put on.
+   static UNREACTED: RefCell<VecDeque<(Queued, u64)>> = const { RefCell::new(VecDeque::new()) };
+   static REACTING: Cell<bool> = const { Cell::new(false) };
    /// The message that was held back, until its dialog opens.
    static ASKED: RefCell<Option<Asked>> = const { RefCell::new(None) };
    static WHEN_OPEN: RefCell<Option<When>> = const { RefCell::new(None) };
@@ -261,6 +400,10 @@ thread_local! {
    /// Counts the schedulers started, so that only the last goes on.
    static RUN: Cell<u32> = const { Cell::new(0) };
    static SENDING: Cell<bool> = const { Cell::new(false) };
+   /// The messages whose files are being kept, which the queue has yet to hold.
+   static KEEPING: RefCell<Vec<Queued>> = const { RefCell::new(Vec::new()) };
+   /// The files of messages that went, whose pictures are still kept.
+   static GONE: RefCell<Vec<files::Kept>> = const { RefCell::new(Vec::new()) };
    /// The id of the message Discord has yet to answer for.
    static FLYING: RefCell<Option<String>> = const { RefCell::new(None) };
    /// Until when Discord takes no message, by account and channel, with no
@@ -305,6 +448,7 @@ fn change(edit: impl FnOnce(&mut Vec<Queued>)) -> bool {
    edit(&mut after);
    if save(&after) {
       WAITING.set(after);
+      let_go(before);
       return true;
    }
    // The store can hold on to what it failed to write and write it later.
@@ -315,8 +459,25 @@ fn change(edit: impl FnOnce(&mut Vec<Queued>)) -> bool {
 /// Changes the queue by what Discord answered, which holds even when it can't
 /// be saved: the message is then still saved as sending.
 fn settle(edit: impl FnOnce(&mut Vec<Queued>)) {
+   let before = WAITING.with_borrow(Clone::clone);
    WAITING.with_borrow_mut(edit);
    WAITING.with_borrow(|waiting| save(waiting));
+   let_go(before);
+}
+
+/// Has the files of what is no longer in the queue it was `before` go.
+fn let_go(before: Vec<Queued>) {
+   let gone = WAITING.with_borrow(|waiting| {
+      before
+         .into_iter()
+         .filter(|old| waiting.iter().all(|queued| queued.id != old.id))
+         .flat_map(|old| old.attachments)
+         .collect::<Vec<_>>()
+   });
+   if !gone.is_empty() {
+      GONE.with_borrow_mut(|files| files.extend(gone));
+      defer(TIDY, 0);
+   }
 }
 
 /// Marks message `id` in `queue` as going out or not.
@@ -350,14 +511,147 @@ fn show_phantom(queued: &Queued) {
    {
       return;
    }
-   let text = format!(
-      "{}\n-# Scheduled for {}{}",
-      queued.content,
-      time::stamp(queued.at),
-      time::left(queued.at, now()),
+   let reactions = queued.reactions.iter().map(Reaction::json).collect::<Vec<_>>();
+   let rest = format!(
+      r#"{{"flags":0,"attachments":{},"reactions":[{}]}}"#,
+      files::shown(&queued.attachments),
+      reactions.join(",")
    );
-   if let Some(message) = show_local_as_self(place, &text) {
+   let text = if TIMED.get() {
+      queued.content.clone()
+   } else {
+      format!(
+         "{}\n-# Scheduled for {}{}",
+         queued.content,
+         time::stamp(queued.at),
+         time::left(queued.at, now()),
+      )
+   };
+   if let Some(message) = show_local_with(place, &text, &rest) {
+      let id = message.id();
+      SHOWN.with_borrow_mut(|shown| {
+         shown.retain(|_, held| *held != queued.id);
+         shown.insert(id, queued.id.clone());
+      });
+      DRAWN.with_borrow(|drawn| drawn.iter().for_each(|drawn| drawn.invalidate(Some(id))));
       PHANTOMS.with_borrow_mut(|phantoms| phantoms.insert(queued.id.clone(), message));
+   }
+}
+
+/// Draws the box under the waiting message `id`, or fades its row.
+fn draw(tag: u32, id: u64) -> Option<Rendered> {
+   let held = SHOWN.with_borrow(|shown| shown.get(&id).cloned())?;
+   let at = WAITING.with_borrow(|waiting| {
+      waiting.iter().find(|queued| queued.id == held).map(|queued| queued.at)
+   })?;
+   let detail = if tag == FADED {
+      Detail {
+         opacity: Some([50, 70]),
+         ..Detail::default()
+      }
+   } else {
+      Detail {
+         pieces: &[PieceDetail {
+            color: Some("text-muted"),
+            ..PieceDetail::default()
+         }],
+         background: Some("background-secondary"),
+         chip: Some(Chip {
+            text:    12,
+            icon:    14,
+            gap:     6,
+            padding: [4, 8],
+            above:   4,
+         }),
+         ..Detail::default()
+      }
+   };
+   call(
+      Surface::Decorations.name(),
+      DecorationsOp::Detail.name(),
+      &detail.json(),
+   )
+   .ok()?;
+   let pieces = if tag == FADED {
+      Vec::new()
+   } else {
+      vec![Piece {
+         text:  format!("Scheduled for {}{}", time::stamp(at), time::left(at, now())),
+         color: None,
+         icons: vec![Glyph {
+            art:   GlyphArt::Svg(TIMER_ICON.to_owned()),
+            color: None,
+            uri:   None,
+         }],
+      }]
+   };
+   Some(Rendered { pieces, tint: None })
+}
+
+/// Counts `reaction` on what waits as `id`, or takes it back.
+fn react(id: &str, reaction: &Reaction, on: bool) {
+   change(|waiting| {
+      let Some(queued) = waiting.iter_mut().find(|queued| queued.id == *id) else {
+         return;
+      };
+      let known = queued.reactions.iter().position(|held| held.same(reaction));
+      match known {
+         Some(at) if on => queued.reactions[at].count += 1,
+         Some(at) => {
+            queued.reactions[at].count -= 1;
+            if queued.reactions[at].count == 0 {
+               queued.reactions.remove(at);
+            }
+         },
+         None if on => queued.reactions.push(reaction.clone()),
+         None => {},
+      }
+   });
+}
+
+/// Puts the reactions on what went out, apart from the sending, which their
+/// tries would hold up.
+async fn react_waiting() {
+   if REACTING.replace(true) {
+      return;
+   }
+   while let Some((queued, message)) = UNREACTED.with_borrow_mut(VecDeque::pop_front) {
+      react_to(&queued, message).await;
+   }
+   REACTING.set(false);
+}
+
+/// Puts what the waiting message had on the one it became, for as long as its
+/// account is the one in front.
+async fn react_to(queued: &Queued, message: u64) {
+   let channel = queued.channel();
+   for reaction in &queued.reactions {
+      for attempt in 1..=REACT_TRIES {
+         if !queued.mine() {
+            return;
+         }
+         let answer = ask_discord(Write {
+            method: WriteMethod::Put,
+            path:   format!(
+               "/channels/{channel}/messages/{message}/reactions/{}/@me",
+               reaction.path()
+            ),
+            body:   None,
+         })
+         .await;
+         let wait = match answer {
+            Ok(answer) if answer.status == 429 => {
+               let seconds = Value::parse(&answer.body)
+                  .and_then(|body| body.get("retry_after")?.number())
+                  .unwrap_or(1.0);
+               wait_ms(seconds).saturating_add(100)
+            },
+            Ok(answer) if answer.status == 404 => u64::from(attempt) * 1000,
+            _ => break,
+         };
+         sleep(u32::try_from(wait).unwrap_or(u32::MAX)).await;
+      }
+      sleep(REACT_MS).await;
    }
 }
 
@@ -430,19 +724,25 @@ fn remove(gone: impl Fn(&Queued) -> bool, done: &str, failed: &str) {
    show_toast(done, ToastKind::Success);
 }
 
+/// What waits, and what will once its files are kept.
+fn all_waiting() -> Vec<Queued> {
+   let mut all = WAITING.with_borrow(Clone::clone);
+   KEEPING.with_borrow(|keeping| all.extend_from_slice(keeping));
+   all
+}
+
 /// Queues a message, else says why it can't be.
-fn add(channel: u64, content: &str, at: u64) -> Result<(), String> {
+async fn add(channel: u64, content: &str, files: &[Loaded], at: u64) -> Result<(), String> {
    let account = current_user()
       .ok_or("Failed to schedule message")?
       .to_string();
    let most = whole(Options::load().most, 1.0, 5.0);
    let channel = channel.to_string();
-   let same = WAITING.with_borrow(|waiting| {
-      waiting
-         .iter()
-         .filter(|queued| queued.channel == channel && queued.at / MINUTE_MS == at / MINUTE_MS)
-         .count()
-   });
+   let waiting = all_waiting();
+   let same = waiting
+      .iter()
+      .filter(|queued| queued.channel == channel && queued.at / MINUTE_MS == at / MINUTE_MS)
+      .count();
    if same >= most as usize {
       return Err(format!(
          "Maximum of {most} messages per channel per minute reached"
@@ -450,14 +750,11 @@ fn add(channel: u64, content: &str, at: u64) -> Result<(), String> {
    }
    let created = now();
    // Only another scheduled in the same millisecond has the same start.
-   let id = WAITING
-      .with_borrow(|waiting| {
-         (0..)
-            .map(|number| format!("{created}-{number}"))
-            .find(|id| waiting.iter().all(|queued| queued.id != *id))
-      })
+   let id = (0..)
+      .map(|number| format!("{created}-{number}"))
+      .find(|id| waiting.iter().all(|queued| queued.id != *id))
       .ok_or("Failed to schedule message")?;
-   let queued = Queued {
+   let mut queued = Queued {
       id,
       account,
       channel,
@@ -465,12 +762,31 @@ fn add(channel: u64, content: &str, at: u64) -> Result<(), String> {
       at,
       created,
       sending: false,
+      reactions: Vec::new(),
+      attachments: Vec::new(),
+   };
+   KEEPING.with_borrow_mut(|keeping| keeping.push(queued.clone()));
+   let kept = files::keep(&queued.id, files).await;
+   KEEPING.with_borrow_mut(|keeping| keeping.retain(|other| other.id != queued.id));
+   queued.attachments = match kept {
+      // The account can have changed while they were written.
+      Ok(attachments) if queued.mine() => attachments,
+      kept => {
+         if let Err(err) = &kept {
+            write(Level::Warn, &format!("the files were not kept: {err}"));
+         }
+         GONE.with_borrow_mut(|gone| gone.extend(kept.unwrap_or_default()));
+         defer(TIDY, 0);
+         return Err("Failed to schedule message".to_owned());
+      },
    };
    let saved = change(|waiting| {
       waiting.push(queued.clone());
       waiting.sort_by_key(|queued| queued.at);
    });
    if !saved {
+      GONE.with_borrow_mut(|gone| gone.extend(queued.attachments));
+      defer(TIDY, 0);
       return Err("Failed to schedule message".to_owned());
    }
    show_phantom(&queued);
@@ -500,18 +816,35 @@ fn wait_ms(seconds: f64) -> u64 {
 }
 
 async fn post(queued: &Queued) -> Sent {
-   let message = Message {
-      content: queued.content.clone(),
-      nonce:   (now().saturating_sub(EPOCH_MS) << 22).to_string(),
+   let uploaded = files::upload(queued.channel(), &queued.id, &queued.attachments).await;
+   if !queued.mine() {
+      return Sent::NotYet;
+   }
+   let content = queued.content.clone();
+   let nonce = (now().saturating_sub(EPOCH_MS) << 22).to_string();
+   let message = if uploaded.is_empty() {
+      Message { content, nonce }.to_json()
+   } else {
+      MessageWithFiles {
+         content,
+         nonce,
+         channel_id: queued.channel.clone(),
+         sticker_ids: Vec::new(),
+         kind: 0,
+         attachments: uploaded,
+      }
+      .to_json()
    };
    let answer = ask_discord(Write {
       method: WriteMethod::Post,
       path:   format!("/channels/{}/messages", queued.channel()),
-      body:   Some(message.to_json()),
+      body:   Some(message),
    })
    .await;
    match answer {
-      Ok(answer) if (200..300).contains(&answer.status) => Sent::Done,
+      Ok(answer) if (200..300).contains(&answer.status) => {
+         Sent::Done(Value::parse(&answer.body).and_then(|sent| sent.get("id")?.unsigned()))
+      },
       Ok(answer) => {
          write(
             Level::Warn,
@@ -564,7 +897,7 @@ async fn check() {
       let sent = post(&queued).await;
       drop(FLYING.take());
       match sent {
-         Sent::Done | Sent::Refused => {
+         Sent::Done(_) | Sent::Refused => {
             settle(|waiting| waiting.retain(|other| other.id != queued.id));
          },
          Sent::Limited { .. } | Sent::NotYet => {
@@ -573,8 +906,14 @@ async fn check() {
          },
          Sent::Unknown => show_phantom(&queued),
       }
+      if let Sent::Done(Some(message)) = sent
+         && !queued.reactions.is_empty()
+      {
+         UNREACTED.with_borrow_mut(|waiting| waiting.push_back((queued.clone(), message)));
+         defer(REACT, message);
+      }
       let (text, kind) = match sent {
-         Sent::Done => {
+         Sent::Done(_) => {
             (
                format!("Scheduled message sent to {name}"),
                ToastKind::Success,
@@ -709,7 +1048,23 @@ async fn relist() {
    });
 }
 
-fn schedule() {
+/// Closes the dialog, and any that opens until then.
+async fn close_dialog() {
+   while let Some(when) = WHEN_OPEN.take() {
+      give_back(when).await;
+   }
+}
+
+/// Closes `when`. What it held goes back in the message box: the text is there
+/// already, and the files follow.
+async fn give_back(when: When) {
+   let (account, channel, files) = when.close();
+   if account == current_user() {
+      files::put_back(channel, files).await;
+   }
+}
+
+async fn schedule() {
    if WHEN_OPEN.with_borrow(|when| {
       when
          .as_ref()
@@ -718,27 +1073,31 @@ fn schedule() {
       drop(WHEN_OPEN.take());
       return;
    }
-   let added = WHEN_OPEN.with_borrow_mut(|when| {
-      let when = when.as_mut()?;
-      let added = when
-         .at()
-         .map_err(str::to_owned)
-         .and_then(|at| add(when.channel, &when.text, at));
-      if let Err(error) = added {
-         log("the dialog", when.fail(error));
-         return None;
+   // Taken out while the files are written, so a second press finds none.
+   let Some(mut when) = WHEN_OPEN.take() else {
+      return;
+   };
+   let added = match when.at() {
+      Ok(at) => add(when.channel, &when.text, &when.files, at).await,
+      Err(error) => Err(error.to_owned()),
+   };
+   if let Err(error) = added {
+      // Another message's dialog can have opened by now, and stays.
+      if WHEN_OPEN.with_borrow(Option::is_some) {
+         show_toast(&error, ToastKind::Critical);
+         give_back(when).await;
+         return;
       }
-      Some(())
-   });
-   if added.is_none() {
+      log("the dialog", when.fail(error));
+      WHEN_OPEN.set(Some(when));
       return;
    }
-   if let Some(when) = WHEN_OPEN.take()
-      && !when.text.is_empty()
+   if !when.text.is_empty()
       && in_box().is_some_and(|(place, held)| place == when.channel && held == when.text)
    {
       set_box("");
    }
+   drop(when);
    show_toast("Message scheduled!", ToastKind::Success);
 }
 
@@ -754,7 +1113,7 @@ struct ScheduledMessages;
 
 #[sunbird_sdk::plugin(
    platform: "desktop",
-   grants: [gateway, messages, discord_write, surfaces],
+   grants: [gateway, messages, discord_write, surfaces, http, files, database],
    settings: Options,
    description: "Schedule messages to be sent at a specific time or after a delay.",
    version: "1.0.1",
@@ -765,6 +1124,11 @@ impl Plugin for ScheduledMessages {
    async fn init() -> Result<(), String> {
       let button = chat_button().map_err(|err| format!("no chat bar button: {}", err.name()))?;
       CHAT_BUTTON.set(Some(button));
+      let _ = call(
+         Surface::SettingsPages.name(),
+         SettingsPagesOp::StyleFields.name(),
+         FIELDS,
+      );
       for (tag, area, kind) in [
          (
             CONTEXT,
@@ -776,14 +1140,52 @@ impl Plugin for ScheduledMessages {
             Surface::Window.name(),
             WindowKind::ChannelChanged.name(),
          ),
+         (
+            TOOLBOX,
+            Surface::PluginStore.name(),
+            PluginStoreKind::ToolboxPress.name(),
+         ),
       ] {
          match listen(tag, area, kind, "null") {
             Ok(listener) => LISTENERS.with_borrow_mut(|listeners| listeners.push(listener)),
             Err(err) => write(Level::Warn, &format!("no {kind}: {}", err.name())),
          }
       }
+      for (tag, place) in [
+         (FADED, Decoration::MessageRow),
+         (TIMER, Decoration::MessageContentMarkup),
+      ] {
+         match decorate(tag, place.name(), 0) {
+            Ok(decorator) => {
+               if tag == TIMER {
+                  TIMED.set(true);
+               }
+               DRAWN.with_borrow_mut(|drawn| drawn.push(decorator));
+            },
+            Err(err) => write(Level::Warn, &format!("no {}: {}", place.name(), err.name())),
+         }
+      }
+      REACTIONS.set(
+         [Method::Put, Method::Delete]
+            .into_iter()
+            .map(|method| {
+               intercept_requests(REACTED, &Route {
+                  method:   Some(method),
+                  endpoint: Api::Reaction.into(),
+               })
+            })
+            .collect(),
+      );
+      // A host without the toolbox's rows has none to add to.
+      let _ = call(
+         Surface::PluginStore.name(),
+         PluginStoreOp::SetToolbox.name(),
+         "{\"items\":[{\"id\":\"view\",\"label\":\"View Scheduled Messages\"}]}",
+      );
       HOOK.set(Some(hook_send(SEND)));
       WAITING.set(load());
+      files::open().await;
+      defer(TIDY, 0);
       start();
       show_phantoms();
       Ok(())
@@ -793,28 +1195,60 @@ impl Plugin for ScheduledMessages {
       if !ON.get() || is_preview() || place.channel.is_none() {
          return Verdict::Keep;
       }
-      let ask = match carries() {
+      let files = match carries() {
          Carries::Other => return Verdict::Keep,
          Carries::Files(0) if text.trim().is_empty() => return Verdict::Keep,
-         Carries::Files(0) => ASK,
-         // The contents of files can't be read, and what was to wait must not
-         // go out now.
-         Carries::Files(_) | Carries::Unknown => {
-            show_toast("Failed to schedule message", ToastKind::Critical);
-            PUT_BACK
-         },
+         Carries::Files(0) => Some(Vec::new()),
+         Carries::Files(_) => place.channel.and_then(files::sending),
+         Carries::Unknown => None,
+      };
+      // What was to wait must not go out now because a file can't be kept.
+      let ask = if files.is_some() {
+         ASK
+      } else {
+         show_toast("Failed to schedule message", ToastKind::Critical);
+         PUT_BACK
       };
       ASKED.set(Some(Asked {
          account: current_user(),
          place,
          text,
+         files: files.unwrap_or_default(),
       }));
       defer(ask, 0);
       Verdict::Drop
    }
 
+   fn render(tag: u32, id: u64) -> Option<Rendered> {
+      draw(tag, id)
+   }
+
+   fn discord_request(_tag: u32, request: Request, _body: &Body) -> RequestVerdict {
+      let waiting = request
+         .message
+         .and_then(|message| SHOWN.with_borrow(|shown| shown.get(&message).cloned()));
+      let Some(id) = waiting else {
+         return RequestVerdict::Keep;
+      };
+      // Discord has no such message.
+      if let Some(reaction) = Reaction::in_path(&request.path) {
+         react(&id, &reaction, matches!(request.method, Method::Put));
+      }
+      let last = REACTED_LAST.get().wrapping_add(1);
+      REACTED_LAST.set(last);
+      defer(REACTED, last);
+      RequestVerdict::Drop
+   }
+
    async fn deferred(tag: u32, id: u64) {
       match tag {
+         REACTED => {
+            sleep(REACTED_MS).await;
+            if REACTED_LAST.get() == id {
+               show_phantoms();
+            }
+         },
+         REACT => react_waiting().await,
          PUT_BACK => {
             if let Some(asked) = ASKED.take()
                && asked.account == current_user()
@@ -835,6 +1269,7 @@ impl Plugin for ScheduledMessages {
                account,
                place,
                text,
+               files,
             }) = ASKED.take()
             else {
                return;
@@ -846,15 +1281,23 @@ impl Plugin for ScheduledMessages {
                return;
             }
             put_back(channel, &text);
+            let Some(files) = files::load(&files) else {
+               show_toast("Failed to schedule message", ToastKind::Critical);
+               return;
+            };
             let info = places::info(channel).await;
             if account != current_user() {
                return;
             }
-            drop(WHEN_OPEN.take());
-            match When::open(account, channel, text, &info) {
+            close_dialog().await;
+            match When::open(account, channel, text, files, &info) {
                Ok(when) => WHEN_OPEN.set(Some(when)),
                Err(err) => write(Level::Warn, &format!("no dialog: {}", err.name())),
             }
+         },
+         TIDY => {
+            let gone = GONE.take();
+            files::forget(|id| all_waiting().iter().any(|queued| queued.id == id), &gone).await;
          },
          CHECK => {
             while u64::from(RUN.get()) == id {
@@ -886,6 +1329,10 @@ impl Plugin for ScheduledMessages {
          }
          return;
       }
+      if tag == TOOLBOX {
+         open_list().await;
+         return;
+      }
       let right = Value::parse(&payload)
          .and_then(|press| press.get("mouse")?.text())
          .is_some_and(|mouse| mouse == "right");
@@ -897,15 +1344,14 @@ impl Plugin for ScheduledMessages {
    async fn ui_event(tag: u32, event: Event, _place: Place) {
       match (tag, event) {
          (BUTTON, Event::Press) => turn(!ON.get()),
-         (WHEN, Event::Dismissed) | (CANCEL, Event::Press) => drop(WHEN_OPEN.take()),
+         (WHEN, Event::Dismissed) | (CANCEL, Event::Press) => close_dialog().await,
          (LIST, Event::Dismissed) | (CLOSE, Event::Press) => drop(LIST_OPEN.take()),
-         (SCHEDULE, Event::Press) => schedule(),
+         (SCHEDULE, Event::Press) => schedule().await,
          (DELAY | SPECIFIC, Event::Press) => with_when(|when| when.choose(tag == SPECIFIC)),
+         (PICKER..DELETE, Event::Press) => with_when(|when| when.pressed(tag)),
+         (PICKER..DELETE, Event::Dismissed) => with_when(When::left),
          (FIELD, Event::Input(text)) => {
-            with_when(|when| {
-               when.typed(text);
-               Ok(())
-            });
+            with_when(|when| when.typed(text));
          },
          (CLEAR, Event::Press) => {
             remove(

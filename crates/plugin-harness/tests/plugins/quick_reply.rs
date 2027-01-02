@@ -9,9 +9,12 @@ use plugin_harness::{
    Channel,
    Draft,
    Event,
+   Host,
    Message,
+   Surface,
    scenario,
 };
+use serde_json::json;
 
 /// Marks the ids of what plugins hold.
 const HELD: u64 = 1 << 63;
@@ -122,5 +125,89 @@ scenario!(
          !pings(app, 901)
       });
       assert!(opened, "the newest cached message was not opened");
+   }
+);
+
+scenario!(
+   messages_with_a_blocked_word_are_passed_over,
+   storage = None,
+   settings = &[("shouldMention", Chosen::Text("0".to_owned()))],
+   |app| {
+      let channel = app.dm().open();
+      for (id, content) in [(900, "fine"), (901, "a Spoiler here")] {
+         let message = Message::new(id).by(77).in_channel(channel.id()).saying(content);
+         app.gateway(Event::MessageCreate, &message);
+      }
+      let words = json!({ "sources": ["\\bspoiler\\b"], "ignoreCase": true, "unicode": false });
+      // BlockKeywords alone hides nothing from the keys, as in the original.
+      app.offer_shared("block-keywords", "blocked", true, &words);
+      press(app, REPLY_UP);
+      assert!(!pings(app, 901));
+      app.offer_shared("no-blocked-messages", "applyToIgnored", true, &json!(true));
+      press(app, REPLY_UP);
+      assert!(pings(app, 901));
+      assert!(!pings(app, 900));
+      app.offer_shared("block-keywords", "blocked", false, &words);
+      press(app, REPLY_UP);
+      assert!(!pings(app, 901));
+   }
+);
+
+scenario!(a_message_near_the_edge_is_jumped_to, |app| {
+   if matches!(app.host(), Host::Macos) {
+      return;
+   }
+   let channel = chat(app);
+   app.place_message(903, Some((300.0, 340.0)));
+   press(app, REPLY_UP);
+   assert!(app.opened().is_empty());
+   app.place_message(902, Some((652.0, 674.0)));
+   press(app, REPLY_UP);
+   app.place_message(901, Some((100.0, 149.0)));
+   press(app, REPLY_UP);
+   let link = |id: u64| format!("discord://-/channels/@me/{}/{id}", channel.id());
+   assert_eq!(app.opened(), [link(902), link(901)]);
+   assert_eq!(app.quiet_jumps(), 2);
+});
+
+scenario!(
+   a_jump_is_given_up_with_the_chat_or_by_escape,
+   offers = Surface::Composer,
+   |app| {
+      if matches!(app.host(), Host::Macos) {
+         return;
+      }
+      let channel = chat(app).id();
+      let draft = |channel: u64| json!({ "channel": channel.to_string(), "text": "" });
+      app.composer_event("draft-changed", &draft(channel));
+      app.hold_place(903);
+      press(app, REPLY_UP);
+      app.composer_event("draft-changed", &draft(channel + 1));
+      app.place_message(903, Some((652.0, 674.0)));
+      app.elapse(Duration::from_millis(200));
+      assert!(app.opened().is_empty(), "the chat was left");
+
+      // Back there, the keys start at the newest again.
+      app.composer_event("draft-changed", &draft(channel));
+      app.hold_place(903);
+      press(app, REPLY_UP);
+      let _ = app.composer_filter("key", &json!({ "key": "escape" }));
+      app.place_message(903, Some((652.0, 674.0)));
+      app.elapse(Duration::from_millis(200));
+      assert!(app.opened().is_empty(), "Escape closed the reply");
+   }
+);
+
+scenario!(
+   the_keys_close_the_edit_past_the_newest,
+   offers = Surface::Composer,
+   |app| {
+      chat(app);
+      press(app, EDIT_UP);
+      assert!(app.composer_calls().is_empty());
+      press(app, EDIT_UP);
+      let calls = app.composer_calls();
+      assert_eq!(calls.len(), 1);
+      assert_eq!(calls[0].0, "end-edit");
    }
 );

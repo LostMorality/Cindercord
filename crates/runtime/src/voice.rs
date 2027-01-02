@@ -46,10 +46,22 @@ pub enum OwnVoice {
    Joined(VoiceState),
 }
 
+/// What someone in a call has on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools, reason = "Discord's own flags, one by one")]
+pub struct VoiceFlags {
+   pub mute:        bool,
+   pub deaf:        bool,
+   pub self_mute:   bool,
+   pub self_deaf:   bool,
+   pub self_video:  bool,
+   /// Whether they share through Go Live.
+   pub self_stream: bool,
+}
+
 struct Entry {
    state:     VoiceState,
-   /// Whether they share through Go Live.
-   streaming: bool,
+   flags:     VoiceFlags,
    /// Grows with each join, so a channel's callers list in the order they
    /// came.
    order:     u64,
@@ -104,6 +116,12 @@ pub fn own() -> OwnVoice {
       .map_or(OwnVoice::Unknown, |calls| calls.own(front))
 }
 
+/// What `user` has on in the call they are in, if any.
+#[must_use]
+pub fn flags(user: u64) -> Option<VoiceFlags> {
+   calls().as_ref()?.flags(user)
+}
+
 /// The key of the Go Live stream the account in front runs from this client.
 #[must_use]
 pub fn own_stream() -> Option<String> {
@@ -136,7 +154,26 @@ struct State {
    channel_id:  Option<Id>,
    guild_id:    Option<Id>,
    session_id:  Option<String>,
+   mute:        Option<bool>,
+   deaf:        Option<bool>,
+   self_mute:   Option<bool>,
+   self_deaf:   Option<bool>,
+   self_video:  Option<bool>,
    self_stream: Option<bool>,
+}
+
+impl State {
+   fn flags(&self) -> VoiceFlags {
+      let on = |flag: Option<bool>| flag == Some(true);
+      VoiceFlags {
+         mute:        on(self.mute),
+         deaf:        on(self.deaf),
+         self_mute:   on(self.self_mute),
+         self_deaf:   on(self.self_deaf),
+         self_video:  on(self.self_video),
+         self_stream: on(self.self_stream),
+      }
+   }
 }
 
 #[derive(Deserialize)]
@@ -341,7 +378,7 @@ impl Calls {
             guild,
             this_client,
          },
-         streaming: state.self_stream == Some(true),
+         flags: state.flags(),
          order,
       });
    }
@@ -391,8 +428,15 @@ impl Calls {
       }
    }
 
+   fn flags(&self, user: u64) -> Option<VoiceFlags> {
+      self.users.get(&user).map(|entry| entry.flags)
+   }
+
    fn stream(&self, user: u64) -> Option<String> {
-      let entry = self.users.get(&user).filter(|entry| entry.streaming)?;
+      let entry = self
+         .users
+         .get(&user)
+         .filter(|entry| entry.flags.self_stream)?;
       let VoiceState {
          channel,
          guild,
@@ -473,6 +517,40 @@ mod tests {
       let left = r#"{"user_id":"1","channel_id":null}"#;
       let calls = after(&[("VOICE_STATE_UPDATE", joined), ("VOICE_STATE_UPDATE", left)]);
       assert_eq!(calls.own(ME), OwnVoice::Outside);
+   }
+
+   #[test]
+   fn knows_what_callers_have_on() {
+      let calls = after(&[
+         (
+            "GUILD_CREATE",
+            r#"{"id":"7","voice_states":[
+               {"user_id":"2","channel_id":"70","mute":true,"self_mute":true,"self_video":true},
+               {"user_id":"3","channel_id":"70"}]}"#,
+         ),
+         (
+            "VOICE_STATE_UPDATE",
+            r#"{"user_id":"3","channel_id":"70","guild_id":"7","deaf":true,"self_deaf":true}"#,
+         ),
+      ]);
+      assert_eq!(
+         calls.flags(2),
+         Some(VoiceFlags {
+            mute: true,
+            self_mute: true,
+            self_video: true,
+            ..VoiceFlags::default()
+         })
+      );
+      assert_eq!(
+         calls.flags(3),
+         Some(VoiceFlags {
+            deaf: true,
+            self_deaf: true,
+            ..VoiceFlags::default()
+         })
+      );
+      assert_eq!(calls.flags(4), None);
    }
 
    #[test]

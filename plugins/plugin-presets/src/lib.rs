@@ -1780,12 +1780,37 @@ fn on_preset(op: &str, preset: &Preset) -> Result<(Value, Vec<String>, Vec<Strin
    Ok((answer?, kept, blocked))
 }
 
-/// The plugins of `settings` with a change that only counts after a restart.
-fn restarts(titles: &BTreeMap<String, String>, settings: Option<Value>) -> Vec<String> {
-   settings
+/// Whether each plugin waits for a restart when it is turned on or off. Empty
+/// from a host that doesn't tell.
+fn restart_flags() -> BTreeMap<String, bool> {
+   store("list", "{}")
+      .map(|plugins| plugins.items())
+      .unwrap_or_default()
+      .into_iter()
+      .filter_map(|plugin| {
+         Some((
+            plugin.get("name")?.text()?,
+            plugin.get("restart")?.boolean()?,
+         ))
+      })
+      .collect()
+}
+
+/// What of `plan` only counts after a restart: the plugins it switches, then
+/// the ones it only changes such a setting of.
+fn restarts(titles: &BTreeMap<String, String>, plan: &Value) -> Vec<String> {
+   let flags = restart_flags();
+   let switched = [plan.get("turn_on"), plan.get("turn_off")]
+      .into_iter()
+      .flat_map(texts)
+      .filter(|plugin| flags.get(plugin) == Some(&true))
+      .collect::<Vec<_>>();
+   let settings = plan
+      .get("settings")
       .map(|settings| settings.entries())
       .unwrap_or_default()
       .into_iter()
+      .filter(|(plugin, _)| !switched.contains(plugin))
       .filter_map(|(plugin, keys)| {
          let changed = texts(Some(keys));
          let args = format!("{{\"plugin\":{}}}", json_string(&plugin));
@@ -1801,7 +1826,11 @@ fn restarts(titles: &BTreeMap<String, String>, settings: Option<Value>) -> Vec<S
                      .is_some_and(|key| changed.contains(&key))
             });
          waits.then(|| format!("{} (settings)", title_of(titles, &plugin)))
-      })
+      });
+   switched
+      .iter()
+      .map(|plugin| title_of(titles, plugin))
+      .chain(settings)
       .collect()
 }
 
@@ -1876,7 +1905,7 @@ fn preview(preset: &Preset) -> Result<(), String> {
       &marks.better,
       Tone::Warn,
    )?;
-   let restart = restarts(&titles, plan.get("settings"));
+   let restart = restarts(&titles, &plan);
    if !restart.is_empty() {
       add(
          &body,
@@ -1984,7 +2013,7 @@ async fn apply(name: &str) {
    sleep(START_MS).await;
    let titles = titles();
    let mut failed = failures(&titles, &plan);
-   let restart = restarts(&titles, plan.get("settings"));
+   let restart = restarts(&titles, &plan);
    if let Err(err) = show_applied(name, &failed, &restart) {
       write(Level::Warn, &format!("what was applied: {}", err.name()));
       good(&format!("Applied \"{name}\"."));
@@ -2027,15 +2056,17 @@ fn applied_tag() -> Option<u32> {
    })
 }
 
-/// Says how applying a preset went, and what needs a restart. Only settings
-/// tell that they do, so it never says that nothing does.
+/// Says how applying a preset went, and what needs a restart.
 fn show_applied(name: &str, failed: &[String], restart: &[String]) -> Result<(), UiError> {
    let body = column()?;
    if failed.is_empty() && restart.is_empty() {
-      add(
-         &body,
-         notice(Look::Positive, "Everything is switched over."),
-      )?;
+      // A host that doesn't tell which plugins need one can't say none do.
+      let text = if restart_flags().is_empty() {
+         "Everything is switched over."
+      } else {
+         "Everything is switched over. No restart needed."
+      };
+      add(&body, notice(Look::Positive, text))?;
    }
    if !failed.is_empty() {
       let lines = failed

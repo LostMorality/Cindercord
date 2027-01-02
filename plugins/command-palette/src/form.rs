@@ -382,6 +382,9 @@ impl Form {
 
    fn draw_words(&mut self, body: &Node, title: &str, placeholder: &str) -> Result<(), UiError> {
       let words = input(FIELD_WORDS, &self.text, placeholder, true)?;
+      if matches!(self.about, About::Dm) {
+         let _ = words.set_link_paste(true);
+      }
       let around = field(title, &[])?;
       around.insert(&words, None);
       body.insert(&around, None);

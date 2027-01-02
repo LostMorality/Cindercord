@@ -44,6 +44,7 @@ use sunbird::plugin::{
       PatternFlags,
    },
    rewrite::intercept,
+   surfaces::call,
    settings::{
       self,
       Field,
@@ -59,6 +60,8 @@ use sunbird::plugin::{
 use sunbird_sdk::{
    Api,
    Event,
+   PluginStoreOp,
+   Surface,
 };
 
 const OWN_MESSAGES_MAX: usize = 512;
@@ -203,11 +206,52 @@ fn move_old(options: &mut Options) {
    }
 }
 
+#[derive(sunbird_sdk::ToJson)]
+struct Shared {
+   /// Regular expressions, whatever the user wrote.
+   sources:     Vec<String>,
+   #[json(rename = "ignoreCase")]
+   ignore_case: bool,
+   unicode:     bool,
+}
+
+/// Lets plugins that go through messages, like QuickReply, skip those with a
+/// blocked word, unless "Ignore Blocked Messages" is off.
+fn share(options: &Options) {
+   let value = options.ignore_blocked_messages.then(|| {
+      Shared {
+         sources:     entries(options)
+            .iter()
+            .map(|entry| Matcher::source(entry, options.use_regex))
+            .collect(),
+         ignore_case: !options.case_sensitive,
+         unicode:     !options.use_regex,
+      }
+      .to_json()
+   });
+   let _ = call(
+      Surface::PluginStore.name(),
+      PluginStoreOp::Share.name(),
+      &format!(
+         "{{\"key\":\"blocked\",\"value\":{}}}",
+         value.as_deref().unwrap_or("null")
+      ),
+   );
+}
+
 struct Matcher {
    pattern: Pattern,
 }
 
 impl Matcher {
+   fn source(entry: &str, use_regex: bool) -> String {
+      if use_regex {
+         return entry.to_owned();
+      }
+      let escaped = escape_literal(entry);
+      format!(r"(?<![\p{{L}}\p{{N}}_]){escaped}(?![\p{{L}}\p{{N}}_])")
+   }
+
    fn compile(entry: &str, use_regex: bool, case_sensitive: bool) -> Result<Self, String> {
       let case_flags = if case_sensitive {
          PatternFlags::empty()
@@ -220,13 +264,7 @@ impl Matcher {
       } else {
          case_flags | PatternFlags::UNICODE
       };
-      let source = if use_regex {
-         entry.to_owned()
-      } else {
-         let escaped = escape_literal(entry);
-         format!(r"(?<![\p{{L}}\p{{N}}_]){escaped}(?![\p{{L}}\p{{N}}_])")
-      };
-      let pattern = Pattern::parse(&source, flags)?;
+      let pattern = Pattern::parse(&Self::source(entry, use_regex), flags)?;
       Ok(Self { pattern })
    }
 
@@ -520,7 +558,7 @@ struct BlockKeywords;
 #[sunbird_sdk::plugin(
    tags: Hook,
    settings: Options,
-   grants: [rewrite, discord_write],
+   grants: [rewrite, discord_write, surfaces],
    description: "Blocks messages containing specific user-defined keywords, as if the user sending them was blocked.",
    version: "1.1.1",
    author: "Toxin.Zero",
@@ -550,6 +588,7 @@ impl Plugin for BlockKeywords {
          endpoint: Api::Messages.into(),
       });
 
+      share(&options);
       STATE.set(Some(State::new(
          options,
          subscriptions,
@@ -667,6 +706,7 @@ impl Plugin for BlockKeywords {
          define_page(&options);
       }
       helper::redraw(&options);
+      share(&options);
       STATE.with_borrow_mut(|state| {
          if let Some(state) = state.as_mut() {
             state.options = options;

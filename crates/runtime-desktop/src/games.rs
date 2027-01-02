@@ -1,10 +1,13 @@
 //! The `games` surface: how many running games Discord's own game detection
-//! has, each time that changes.
+//! has, each time that changes, and the games it ever found.
 //!
 //! Detection scans the processes and hands what it found to the client's
 //! store, whose update answers whether the games changed. The detour reads the
 //! store's count after it. The update runs under the client's lock, so the
 //! listeners hear of it from a thread of their own.
+//!
+//! The games it found before are in the preferences Discord keeps for this
+//! device, under [`KEPT`].
 
 use std::{
    sync::{
@@ -34,6 +37,9 @@ use phoenix_runtime::{
 use crate::surfaces;
 
 const CHANGED: &str = "changed";
+/// The file and the key in it that hold the games, as JSON in a string.
+const PREFS: &str = "device_prefs.json";
+const KEPT: &str = "libdiscord.games";
 /// More games than anyone runs, so a count read from the wrong place is not
 /// passed on.
 const MOST: usize = 4096;
@@ -149,9 +155,54 @@ fn payload(running: usize) -> String {
    serde_json::json!({ "running": running }).to_string()
 }
 
-/// The area has no operations.
 pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
-   Err(surfaces::unhooked(Surface::Games, call.op))
+   match call.op {
+      "seen" => {
+         let files = phoenix_runtime::state()
+            .ok_or(SurfaceError::Failed)?
+            .files_dir();
+         let prefs = std::fs::read(files.join(PREFS)).map_err(|err| {
+            log::info!("seen games: {err}");
+            SurfaceError::Failed
+         })?;
+         seen(&prefs).ok_or(SurfaceError::Failed)
+      },
+      _ => Err(surfaces::unhooked(Surface::Games, call.op)),
+   }
+}
+
+/// The games in Discord's preferences `prefs`, as `seen` answers them, `None`
+/// for a file that isn't as expected. One without games yet has none of them.
+fn seen(prefs: &[u8]) -> Option<String> {
+   #[derive(serde::Deserialize)]
+   struct Kept {
+      seen: Vec<Game>,
+   }
+   #[derive(serde::Deserialize)]
+   struct Game {
+      exe_path:       String,
+      name:           Option<String>,
+      #[serde(rename = "game_name")]
+      other_name:     Option<String>,
+      application_id: Option<String>,
+   }
+
+   let prefs = serde_json::from_slice::<serde_json::Value>(prefs).ok()?;
+   let games = match prefs.as_object()?.get(KEPT) {
+      Some(kept) => serde_json::from_str::<Kept>(kept.as_str()?).ok()?.seen,
+      None => Vec::new(),
+   };
+   let games = games
+      .into_iter()
+      .map(|game| {
+         serde_json::json!({
+            "id": game.application_id,
+            "name": game.name.or(game.other_name),
+            "exe_path": game.exe_path,
+         })
+      })
+      .collect::<Vec<_>>();
+   Some(serde_json::Value::Array(games).to_string())
 }
 
 /// Starts `listener`'s events, refusing kinds this build does not hook.
@@ -181,6 +232,32 @@ mod tests {
       assert!(news(&seen, 2));
       assert!(!news(&seen, MOST + 1));
       assert!(news(&seen, 0));
+   }
+
+   #[test]
+   fn the_seen_games_come_from_discords_preferences() {
+      let kept = serde_json::json!({
+         "seen": [
+            { "exe_path": "c:/a/a.exe", "cmdline": "", "name": "A", "application_id": "11",
+              "last_focused": 5 },
+            { "exe_path": "c:/b/b.exe", "name": "B", "last_focused": 0, "added": true },
+         ],
+         "overrides": {},
+         "detection_off": [],
+      });
+      let prefs = serde_json::json!({ KEPT: kept.to_string(), "other": 1 }).to_string();
+      let games = seen(prefs.as_bytes()).expect("the games");
+      assert_eq!(
+         serde_json::from_str::<serde_json::Value>(&games).unwrap(),
+         serde_json::json!([
+            { "id": "11", "name": "A", "exe_path": "c:/a/a.exe" },
+            { "id": null, "name": "B", "exe_path": "c:/b/b.exe" },
+         ])
+      );
+      assert_eq!(seen(b"{}").as_deref(), Some("[]"));
+      for broken in ["", "[]", r#"{"libdiscord.games":1}"#, r#"{"libdiscord.games":"{}"}"#] {
+         assert_eq!(seen(broken.as_bytes()), None, "{broken}");
+      }
    }
 
    #[test]

@@ -8,7 +8,10 @@ use std::collections::{
 use crate::{
    Options,
    sunbird::plugin::{
-      gateway::voice_states,
+      gateway::{
+         voice_flags,
+         voice_states,
+      },
       host::now,
       json::Value,
    },
@@ -157,6 +160,17 @@ impl Log {
          self
             .channels
             .insert(state.user, (state.channel, state.guild));
+         // The host may be ahead of the events still on their way here.
+         if !self.flags.contains_key(&state.user)
+            && let Some(on) = voice_flags(state.user)
+         {
+            self.flags.insert(state.user, Flags {
+               mute:   on.mute,
+               deaf:   on.deaf,
+               video:  on.self_video,
+               stream: on.self_stream,
+            });
+         }
       }
    }
 

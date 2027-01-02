@@ -62,6 +62,7 @@ use phoenix_sigs::{
 };
 
 mod catalog;
+mod changelog;
 mod chrome;
 mod equicord_tab;
 mod general;
@@ -73,6 +74,7 @@ pub mod plugins;
 pub mod themes;
 mod ui_elements;
 
+pub use markup::VersionLook;
 pub use equicord_tab::turn_off_failed as turn_off_failed_equicord;
 
 use crate::{
@@ -607,16 +609,18 @@ pub enum Tab {
    Equicord,
    General,
    Updater,
+   Changelog,
 }
 
 impl Tab {
-   pub(crate) const ALL: [Self; 6] = [
+   pub(crate) const ALL: [Self; 7] = [
       Self::General,
       Self::Plugins,
       Self::Themes,
       Self::Catalog,
       Self::Equicord,
       Self::Updater,
+      Self::Changelog,
    ];
 
    pub(crate) const fn title(self) -> &'static str {
@@ -627,12 +631,13 @@ impl Tab {
          Self::Catalog => "Plugin Catalog",
          Self::Equicord => "Equicord",
          Self::Updater => "Updater",
+         Self::Changelog => "Changelog",
       }
    }
 
-   /// Whether the tab is listed: Themes only while a theme plugin is on.
+   /// Safe mode leaves the saved theme off for this session.
    pub(crate) fn shown(self) -> bool {
-      self != Self::Themes || crate::looks::themes_shown()
+      self != Self::Themes || !phoenix_runtime::safe_mode()
    }
 
    /// The tab, or General in place of one that is hidden.
@@ -648,6 +653,7 @@ impl Tab {
          Self::Catalog => "sunbird-catalog",
          Self::Equicord => "sunbird-equicord",
          Self::Updater => "sunbird-updater",
+         Self::Changelog => "sunbird-changelog",
       }
    }
 }
@@ -1631,6 +1637,12 @@ impl Style {
       }
    }
 
+   /// [`Self::text_line`] in a color of its own.
+   pub fn colored_text_line(&self, line: TextLine, thickness: f32, hsla: [f32; 4]) {
+      self.text_line(line, thickness);
+      self.hsla(line.at + line.color, hsla);
+   }
+
    pub fn shared_string(&self, field: usize, value: SharedString) {
       self.put(field, value);
    }
@@ -2340,18 +2352,37 @@ pub fn h_row(gap_px: f32, space_between: bool) -> Option<RawDiv> {
 /// Whether `div` lays its children out in a column, as [`v_stack`] does.
 #[cfg(x86_desktop)]
 pub fn is_column(div: &mut RawDiv) -> bool {
+   // SAFETY: exclusive access to a live Div.
+   unsafe { is_column_at((&raw mut *div).cast()) }
+}
+
+/// Which way the `Div` at `div` lays its children out, as a byte of its style.
+///
+/// # Safety
+/// As [`restyle`].
+#[cfg(x86_desktop)]
+unsafe fn direction_at(div: *mut u8) -> Option<u8> {
+   let mut found = None;
+   // SAFETY: the caller's live Div.
+   unsafe { restyle(div, |s| found = s.read::<u8>(s.at.flex_direction)) };
+   found
+}
+
+/// [`is_column`] for a `Div` of Discord's.
+///
+/// # Safety
+/// As [`restyle`].
+#[cfg(x86_desktop)]
+pub unsafe fn is_column_at(div: *mut u8) -> bool {
    /// The direction [`v_stack`] sets.
    static COLUMN: OnceLock<Option<u8>> = OnceLock::new();
-   fn direction(div: &mut RawDiv) -> Option<u8> {
-      let mut found = None;
-      style_div(div, |s| {
-         // SAFETY: a byte of the div's own refinement, which `s` addresses.
-         found = Some(unsafe { s.ptr.add(s.at.flex_direction).read() });
-      });
-      found
-   }
-   let column = *COLUMN.get_or_init(|| direction(&mut v_stack(0.0)?));
-   column.is_some() && direction(div) == column
+   let column = *COLUMN.get_or_init(|| {
+      let mut stack = v_stack(0.0)?;
+      // SAFETY: the live Div just made.
+      unsafe { direction_at((&raw mut stack).cast()) }
+   });
+   // SAFETY: the caller's live Div.
+   column.is_some() && unsafe { direction_at(div) } == column
 }
 
 /// A row that wraps onto more lines instead of running past its parent.
@@ -2641,6 +2672,18 @@ pub fn small_text_div(prepared: &crate::markup::Prepared, color: [f32; 4]) -> Op
    ))
 }
 
+/// `prepared` as one version of a message, see [`markup::draw_version`].
+pub fn version_div(
+   prepared: &crate::markup::Prepared,
+   look: VersionLook<'_>,
+) -> Option<RawDiv> {
+   Some(markup::draw_version(
+      &Builder::new(SYMBOLS.get()?).zoomed(),
+      prepared,
+      look,
+   ))
+}
+
 /// `prepared` at the size of a message's own text, all of it in `color` when
 /// there is one.
 pub fn message_text_div(
@@ -2681,6 +2724,23 @@ pub fn div_any(div: RawDiv) -> Option<RawAnyElement> {
    Builder::new(sym).write_any(div, any.as_mut_ptr());
    // SAFETY: `Div::into_any_element` wrote the whole element.
    Some(unsafe { any.assume_init() })
+}
+
+/// 0xRRGGBB for a color, whatever its opacity.
+pub fn hsla_to_rgb([h, s, l, _]: [f32; 4]) -> u32 {
+   let reach = s * l.min(1.0 - l);
+   let channel = |from: f32| {
+      let at = h.mul_add(12.0, from) % 12.0;
+      let share = reach.mul_add(-(at - 3.0).min(9.0 - at).clamp(-1.0, 1.0), l);
+      #[expect(
+         clippy::cast_possible_truncation,
+         clippy::cast_sign_loss,
+         reason = "clamped to a byte"
+      )]
+      let byte = (share * 255.0).round().clamp(0.0, 255.0) as u8;
+      byte
+   };
+   u32::from_be_bytes([0, channel(0.0), channel(8.0), channel(4.0)])
 }
 
 /// Converts 32-bit ARGB (`0xAARRGGBB`) into GPUI's `[h, s, l, a]`
@@ -2997,6 +3057,37 @@ pub struct Piece {
    pub owner: Option<DecorationHit>,
    /// Shown over its text while the pointer rests on it.
    pub tip:   Option<Tip>,
+   pub slant: Slant,
+}
+
+/// How a piece's text is drawn past its color.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Slant {
+   pub italic: bool,
+   /// How many percent as opaque it is, all without one.
+   pub dim:    Option<u8>,
+}
+
+impl Slant {
+   pub fn of(piece: Option<&phoenix_runtime::PieceDetail>) -> Self {
+      piece.map_or_else(Self::default, |piece| {
+         Self {
+            italic: piece.italic,
+            dim:    piece.opacity,
+         }
+      })
+   }
+
+   pub fn apply(self, s: &Style) {
+      if self.italic
+         && let Some(field) = s.at.font_style
+      {
+         s.set(field, markup::ITALIC);
+      }
+      if let Some(dim) = self.dim {
+         s.float(s.at.opacity, f32::from(dim.min(100)) / 100.0);
+      }
+   }
 }
 
 /// A tooltip's text, with a number that keeps its element's id apart from
@@ -3559,6 +3650,11 @@ pub const fn icon_px(font_px: f32) -> f32 {
    font_px + 3.0
 }
 
+/// The text size whose icons get a box of `icon` px, [`icon_px`] turned around.
+const fn icon_font_px(icon: f32) -> f32 {
+   icon - icon_px(0.0)
+}
+
 fn icon_row(b: &Builder, glyphs: &[Icon], hsla: [f32; 4], font_px: f32) -> Option<RawDiv> {
    let svg = SVG.get().filter(|_| !glyphs.is_empty())?;
    let size = icon_px(font_px);
@@ -3640,8 +3736,11 @@ fn inline_row_weighted(b: &Builder, pieces: &[Piece], font_px: f32, weight: Opti
             weight,
          )
       {
+         let mut line = line;
+         if piece.slant != Slant::default() {
+            b.style_div(&mut line, |s| piece.slant.apply(s));
+         }
          if let Some(tip) = &piece.tip {
-            let mut line = line;
             crate::double_click::listen_decoration(&mut line, piece.owner);
             row = push_tipped(b, row, line, Some(tip));
          } else {
@@ -3668,6 +3767,7 @@ fn push_tipped(b: &Builder, mut row: RawDiv, cell: RawDiv, tip: Option<&Tip>) ->
 /// How tall Discord draws the tag after a bot's name, in px. Only its text
 /// follows the zoom.
 const TAG_HEIGHT: f32 = 16.0;
+const PILL_HEIGHT: f32 = 16.0;
 
 /// `piece`'s text as Discord's tag after a bot's name: white on the brand
 /// color.
@@ -3710,6 +3810,53 @@ pub unsafe fn style_tag(style: *mut u8, fill: Option<u32>, lead: f32) -> bool {
       s.float(field, 600.0);
    }
    s.length(s.at.margin[3], gpui_px(lead));
+   true
+}
+
+/// Dresses the node whose `StyleRefinement` is at `style` as a pill after a
+/// name, filled with `fill`. One with no text in it is `bare`. Tells whether it
+/// did.
+///
+/// # Safety
+/// As for [`style_tag`].
+pub unsafe fn style_pill(style: *mut u8, fill: u32, bare: bool) -> bool {
+   let Some(sym) = SYMBOLS.get().filter(|_| !style.is_null()) else {
+      return false;
+   };
+   // SAFETY: forwarded from the caller.
+   let s = unsafe { Style::at(style, &sym.layout.style) };
+   let (before, after) = if bare { (2.0, 2.0) } else { (4.0, 6.0) };
+   s.set(s.at.display, DISPLAY_FLEX);
+   s.set(s.at.align_items, 4);
+   s.lengths(&s.at.gap, at_zoom(4.0));
+   s.length(s.at.size[1], at_zoom(PILL_HEIGHT));
+   s.length(s.at.padding[3], at_zoom(before));
+   s.length(s.at.padding[1], at_zoom(after));
+   s.lengths(&s.at.corner_radii, at_zoom(4.0));
+   s.solid_background(argb_to_hsla(fill));
+   s.float(s.at.flex_shrink, 0.0);
+   true
+}
+
+/// Dresses the node whose `StyleRefinement` is at `style` as the text of a
+/// [`style_pill`]. Tells whether it did.
+///
+/// # Safety
+/// As for [`style_tag`].
+pub unsafe fn style_pill_text(style: *mut u8, size: f32) -> bool {
+   const NOWRAP: u8 = 1;
+   let Some(sym) = SYMBOLS.get().filter(|_| !style.is_null()) else {
+      return false;
+   };
+   // SAFETY: forwarded from the caller.
+   let s = unsafe { Style::at(style, &sym.layout.style) };
+   s.length(s.at.font_size, at_zoom(size));
+   s.length(s.at.line_height, at_zoom(PILL_HEIGHT));
+   s.set(s.at.white_space, NOWRAP);
+   s.float(s.at.flex_shrink, 0.0);
+   if let Some(field) = s.at.font_weight {
+      s.float(field, 600.0);
+   }
    true
 }
 
@@ -3803,7 +3950,6 @@ unsafe fn piece_press(
    window: *const c_void,
    app: *mut u8,
 ) {
-   static WORKER: OnceLock<std::sync::mpsc::Sender<(u64, u64)>> = OnceLock::new();
    let _ = std::panic::catch_unwind(|| {
       if phase != crate::modal::PHASE_BUBBLE || !crate::modal::hovered(hitbox, window) {
          return;
@@ -3820,19 +3966,26 @@ unsafe fn piece_press(
       };
       // SAFETY: GPUI hands mouse listeners the live `&mut App`.
       unsafe { crate::modal::stop_propagation(app) };
-      let worker = WORKER.get_or_init(|| {
-         let (tx, rx) = std::sync::mpsc::channel::<(u64, u64)>();
-         let _ = std::thread::Builder::new()
-            .name("sunbird-decoration-press".to_owned())
-            .spawn(move || {
-               while let Ok((decorator, item)) = rx.recv() {
-                  phoenix_runtime::wasm_decoration_pressed(decorator, item);
-               }
-            });
-         tx
-      });
-      let _ = worker.send(press);
+      decoration_pressed(press.0, press.1);
    });
+}
+
+/// Tells the plugin of pressable `decorator` that what it drew on `item` was
+/// pressed.
+pub fn decoration_pressed(decorator: u64, item: u64) {
+   static WORKER: OnceLock<std::sync::mpsc::Sender<(u64, u64)>> = OnceLock::new();
+   let worker = WORKER.get_or_init(|| {
+      let (tx, rx) = std::sync::mpsc::channel::<(u64, u64)>();
+      let _ = std::thread::Builder::new()
+         .name("sunbird-decoration-press".to_owned())
+         .spawn(move || {
+            while let Ok((decorator, item)) = rx.recv() {
+               phoenix_runtime::wasm_decoration_pressed(decorator, item);
+            }
+         });
+      tx
+   });
+   let _ = worker.send((decorator, item));
 }
 
 thread_local! {
@@ -4281,6 +4434,7 @@ mod tests {
                press: None,
                tag:   false,
                tip:   None,
+               slant: super::Slant::default(),
             }
          })
          .collect()

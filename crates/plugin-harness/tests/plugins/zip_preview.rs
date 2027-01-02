@@ -1,7 +1,13 @@
+use std::time::{
+   Duration,
+   Instant,
+};
+
 use phoenix_runtime::Decoration;
 use plugin_harness::{
    App,
    Message,
+   Page,
    scenario,
 };
 
@@ -124,6 +130,7 @@ fn press(app: &App, words: &str) {
 
 /// Unfolds the ZIP with an answer to the question it asks.
 fn unfold(app: &App, answer: u32) {
+   app.without_boxes();
    app.draw_message(&message());
    app.pick(answer);
    press(app, "");
@@ -133,6 +140,7 @@ fn unfold(app: &App, answer: u32) {
 scenario!(leaves_other_files_alone, |app| {
    app.draw_message(&Message::new(900).decorated().file("a.zip.txt"));
 
+   assert!(app.boxes("file-card-900-1", 900).is_empty());
    assert!(
       app.decorations(Decoration::MessageContentMarkup, 900)
          .is_empty()
@@ -221,6 +229,7 @@ scenario!(
          let url = format!("https://cdn.discordapp.com/attachments/900/{at}/files.zip");
          app.web_bytes(&url, 200, &large);
       }
+      app.without_boxes();
       app.draw_message(&message);
       let toggle = |at: usize| {
          let drawn = app.decorations(Decoration::MessageContentMarkup, 900);
@@ -345,4 +354,102 @@ scenario!(says_when_a_file_does_not_unpack, |app| {
    press(app, "docs/");
    press(app, "lines.log");
    assert_eq!(under(app), "invalid block type\n");
+});
+
+fn draw(app: &App) {
+   app.draw_message(&message());
+   assert!(
+      app.decorations(Decoration::MessageContentMarkup, 900)
+         .is_empty()
+   );
+   app.wait_until("the card has a preview", |app| {
+      !app.boxes("file-card-900-1", 900).is_empty()
+   });
+}
+
+/// What is drawn in the file's own card.
+fn card(app: &App) -> Page<'_> {
+   app.boxes("file-card-900-1", 900)
+      .into_iter()
+      .next()
+      .expect("a preview in the card")
+}
+
+/// Opens the preview in the card once the original's question is answered.
+fn open_card(app: &App, answer: u32) {
+   draw(app);
+   app.pick(answer);
+   card(app).press_line("");
+   app.wait_until("the ZIP loads", |app| {
+      !card(app).lines().iter().any(|line| line == LOADING)
+   });
+}
+
+fn wait_closed(app: &App) {
+   app.elapse(Duration::from_millis(400));
+}
+
+scenario!(previews_in_the_file_card, |app| {
+   app.web_bytes(URL, 200, &ZIP);
+   draw(app);
+   assert!(card(app).lines().is_empty());
+   assert_eq!(card(app).pressable_lines(), [""]);
+
+   open_card(app, 1);
+   assert_eq!(app.fetched(), [URL]);
+   assert_eq!(card(app).lines(), [
+      "/",
+      "docs/",
+      "App.exe (2.93 KB)",
+      "dot.png (67 B)",
+      "zeta.txt (11 B)",
+   ]);
+   assert_eq!(card(app).pressable_lines(), [
+      "docs/",
+      "dot.png (67 B)",
+      "zeta.txt (11 B)",
+      "",
+   ]);
+
+   card(app).press_line("docs/");
+   card(app).press_line("deep/");
+   assert_eq!(card(app).lines(), ["/", "docs", "deep/", "read_me.md (23 B)"]);
+   card(app).press_line("read_me.md (23 B)");
+   assert_eq!(app.page().title(), "read_me.md");
+   card(app).press_line("docs");
+
+   card(app).press_line("");
+   wait_closed(app);
+   assert!(card(app).lines().is_empty());
+   card(app).press_line("");
+   assert_eq!(card(app).lines(), ["/", "docs/", "deep/", "lines.log (953 B)"]);
+   assert_eq!(app.fetched().len(), 1);
+});
+
+scenario!(says_in_the_card_why_there_is_no_preview, |app| {
+   open_card(app, 0);
+   assert_eq!(card(app).lines(), ["ZIP preview was cancelled."]);
+   card(app).press_line("");
+   wait_closed(app);
+
+   app.web_bytes(URL, 200, b"not a ZIP, though it is long enough to be one");
+   open_card(app, 1);
+   assert_eq!(card(app).lines(), ["invalid zip data"]);
+});
+
+scenario!(a_list_that_closes_again_moves_to_its_end, |app| {
+   app.web_bytes(URL, 200, &ZIP);
+   open_card(app, 1);
+   wait_closed(app);
+   // Closed, open again before that ended, and closed for good.
+   card(app).press_line("");
+   card(app).press_line("");
+   app.elapse(Duration::from_millis(120));
+   let closed = Instant::now();
+   card(app).press_line("");
+   app.elapse(Duration::from_millis(90));
+   let lines = card(app).lines().len();
+   assert!(lines > 0 || closed.elapsed() >= Duration::from_millis(180));
+   wait_closed(app);
+   assert!(card(app).lines().is_empty());
 });

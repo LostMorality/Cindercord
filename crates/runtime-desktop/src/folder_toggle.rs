@@ -22,6 +22,7 @@ use std::{
       atomic::{
          AtomicBool,
          AtomicU8,
+         AtomicU64,
          Ordering,
       },
    },
@@ -83,6 +84,10 @@ static TOGGLE: OnceLock<Toggle> = OnceLock::new();
 static ACTS: AtomicU8 = AtomicU8::new(0);
 /// Set by a press on Home until the next render.
 static HOME: AtomicBool = AtomicBool::new(false);
+/// The server the list last drew selected, 0 on Home and in DMs and
+/// [`UNDRAWN`] before the first render. Server ids are never either.
+static SERVER: AtomicU64 = AtomicU64::new(UNDRAWN);
+const UNDRAWN: u64 = u64::MAX;
 
 thread_local! {
    static SEEN: RefCell<Option<Seen>> = const { RefCell::new(None) };
@@ -131,6 +136,13 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
 /// Whether folders can be opened and closed on this build.
 pub fn ready() -> bool {
    TOGGLE.get().is_some() && crate::server_list::ready()
+}
+
+/// The server selected in the list, which redraws as soon as that changes:
+/// `None` on Home, in DMs and while the list isn't followed.
+#[cfg(x86_desktop)]
+pub fn selected_server() -> Option<u64> {
+   Some(SERVER.load(Ordering::Acquire)).filter(|&server| server != 0 && server != UNDRAWN)
 }
 
 /// Holds exactly `acts`.
@@ -203,6 +215,13 @@ unsafe fn home_press(
 /// its live `Rail` and `Context<Rail>`, before Discord's render reads them.
 pub fn apply(rail: *mut u8, cx: *mut c_void) {
    let home = HOME.swap(false, Ordering::AcqRel);
+   if !rail.is_null()
+      && let Some(toggle) = TOGGLE.get()
+   {
+      // SAFETY: the render hands its live `Rail`.
+      let server = unsafe { selected(rail, toggle.selected) };
+      SERVER.store(server.unwrap_or(0), Ordering::Release);
+   }
    if ACTS.load(Ordering::Acquire) == 0 || rail.is_null() || cx.is_null() {
       SEEN.set(None);
       return;

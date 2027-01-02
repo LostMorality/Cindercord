@@ -1246,6 +1246,73 @@ pub fn settings_page_named(ix: &Index<'_>, english: &[u8]) -> Found<u8> {
    u8::try_from(only(pages, "settings page by title")?).map_err(|err| err.to_string())
 }
 
+/// Every settings page the page-name function names, with its English title,
+/// in page order. The switch is the one [`settings_page_named`] reads; a page
+/// whose case loads no English default is left out.
+pub fn settings_page_titles(ix: &Index<'_>) -> Found<Vec<(u8, String)>> {
+   const HEAD: usize = 8;
+   const STORE_REACH: usize = 4;
+   const MOST_PAGES: u8 = 64;
+   const MOST_TITLE: usize = 64;
+
+   if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
+      return Err("the page switch is decoded on x86-64 only".to_owned());
+   }
+   let name = ix.func(settings_label(ix)?.func)?;
+   let table = name
+      .head(HEAD)
+      .windows(2)
+      .find_map(|pair| match (pair[0].op, pair[1].op) {
+         (Op::Addr { reg, target }, Op::LoadIndexed { base, scale: 4, size: 4, .. })
+            if base == reg =>
+         {
+            Some(target)
+         },
+         _ => None,
+      })
+      .ok_or("the page-name function opens with no jump table")?;
+   let steps = name.steps();
+   let title = |case: usize| {
+      let at = steps.partition_point(|step| step.at < case);
+      let first = steps.get(at).filter(|step| step.at == case)?;
+      let Op::Addr { target, .. } = first.op else {
+         return None;
+      };
+      let len = steps[at + 1..steps.len().min(at + 1 + STORE_REACH)]
+         .iter()
+         .find_map(|step| match step.op {
+            Op::Store { value: Value::Imm(len), offset: 8, size: 8, .. } => {
+               usize::try_from(len).ok()
+            },
+            _ => None,
+         })
+         .filter(|len| (1..=MOST_TITLE).contains(len))?;
+      std::str::from_utf8(ix.image.read(target, len)?)
+         .ok()
+         .map(str::to_owned)
+   };
+   let mut pages = Vec::new();
+   for page in 0..MOST_PAGES {
+      let Some(case) = ix
+         .image
+         .read(table + usize::from(page) * 4, 4)
+         .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
+         .and_then(|bytes| isize::try_from(i32::from_le_bytes(bytes)).ok())
+         .and_then(|entry| table.checked_add_signed(entry))
+         .filter(|case| (name.start..name.end).contains(case))
+      else {
+         break;
+      };
+      if let Some(title) = title(case) {
+         pages.push((page, title));
+      }
+   }
+   if pages.is_empty() {
+      return Err("the page-name function names no page".to_owned());
+   }
+   Ok(pages)
+}
+
 /// Discord's page setter and the select a sidebar row runs before it.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PageSelect {
@@ -1828,6 +1895,43 @@ pub fn user_settings_status(ix: &Index<'_>, setter: usize) -> Found<usize> {
    only(found, "status.status branch")
 }
 
+/// Where [`user_settings_set`]'s function `setter` takes `appearance.theme`,
+/// whose text is one of `dark`, `light`, `darker` and `midnight`.
+///
+/// The key's 16 bytes are compared as one constant on x86-64 and as two words
+/// on arm64. The value is read as [`user_settings_status`] has it.
+pub fn user_settings_theme(ix: &Index<'_>, setter: usize) -> Found<usize> {
+   const KEY: &[u8] = b"appearance.theme";
+   const HEAD: u64 = u64::from_le_bytes(*b"appearan");
+   const TAIL: u64 = u64::from_le_bytes(*b"ce.theme");
+   /// Longer than the branch on every build checked.
+   const BRANCH: usize = 24;
+
+   let steps = ix.func(setter)?.steps();
+   let near = |at: usize| &steps[at..steps.len().min(at + BRANCH)];
+   let takes = |at: usize| wants_text(&steps, near(at)) && reads_text(near(at));
+   let found = (0..steps.len())
+      .filter(|&at| match steps[at].op {
+         Op::Global { target, .. } => ix.image.read(target, KEY.len()) == Some(KEY),
+         op => {
+            is_imm(op, HEAD)
+               && steps[at.saturating_sub(BRANCH)..steps.len().min(at + BRANCH)]
+                  .iter()
+                  .any(|step| is_imm(step.op, TAIL))
+         },
+      })
+      .filter(|&at| {
+         let equal = near(at).iter().find_map(|step| match step.op {
+            Op::Branch(target) => steps.iter().position(|step| step.at == target),
+            _ => None,
+         });
+         takes(at) || equal.is_some_and(takes)
+      })
+      .map(|at| steps[at].at)
+      .collect();
+   only(found, "appearance.theme branch")
+}
+
 const fn is_imm(op: Op, want: u64) -> bool {
    matches!(op, Op::Imm { value, .. } if value == want)
 }
@@ -1973,5 +2077,8 @@ mod tests {
       println!("account standing page {page}");
       assert!(page < 64);
       assert!(super::settings_page_named(&ix, b"No Such Settings Page").is_err());
+      let titles = super::settings_page_titles(&ix).unwrap();
+      println!("{titles:?}");
+      assert!(titles.contains(&(page, "Account Standing".to_owned())));
    }
 }

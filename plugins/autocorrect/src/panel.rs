@@ -266,6 +266,7 @@ impl Panel {
       let line = Node::create_box(STILL, &LINE)?;
       let wide = Node::create_box(STILL, &COLUMN)?;
       let input = input(NEW_WORD, "Add a word".to_owned())?;
+      let _ = input.set_input_keys(true, false);
       wide.insert(&input, None);
       line.insert(&wide, None);
       let add = Node::create(ADD, &button("Add", ButtonStyle::Primary, true))?;

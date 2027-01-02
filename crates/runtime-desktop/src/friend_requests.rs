@@ -8,7 +8,11 @@
 //! of received or sent request rows in the new list by when the request came,
 //! newest first, before the page stores it. Every other row keeps Discord's
 //! order. A hook on the list item shim adds the date after a request row's
-//! own pieces.
+//! own pieces, and under a friend's own line since when they are one.
+//!
+//! That line is Discord's box after the one named [`NAME`], in the same
+//! column, so [`lay_out`] adds to it as the layout reaches it. The row is in a
+//! box of ours that names the friend.
 //!
 //! The dates come from the relationships Discord keeps in its local store,
 //! read off the UI thread into a cache. A request the cache does not know yet
@@ -16,6 +20,7 @@
 //! again.
 
 use std::{
+   cell::RefCell,
    collections::HashMap,
    panic::{
       self,
@@ -40,10 +45,7 @@ use std::{
 
 use phoenix_hook::image::Image;
 use phoenix_runtime::{
-   markup::{
-      Clock,
-      TimeStyle,
-   },
+   markup::Clock,
    store::Cell,
 };
 use phoenix_sigs::locate::{
@@ -58,8 +60,8 @@ use phoenix_sigs::locate::{
 
 use crate::gpui::{
    self,
-   Piece,
    RawAnyElement,
+   zoomed,
 };
 
 /// `drop_in_place::<Vec<Row>>`, which takes only `rcx`.
@@ -69,16 +71,30 @@ type DropDetour = unsafe extern "C" fn(*mut u8, usize);
 /// The list item shim, `fn(closure, state, window, cx)`.
 type ItemFn = unsafe extern "C" fn(usize, usize, usize, usize) -> usize;
 
+/// Discord's box around what a friend's row holds, which is laid out once that
+/// around the row has its size.
+const ROW: &[u8] = b"friend";
+/// Discord's box around a friend's name.
+const NAME: &[u8] = b"friend-row-name";
+/// Before a friend's id, the name of our box around their row.
+const FRIEND_ROW: &str = "sunbird-friend-row-";
+/// The original's clock.
+const CLOCK: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#fff" fill-rule="evenodd" clip-rule="evenodd" d="M12 23a11 11 0 1 0 0-22 11 11 0 0 0 0 22Zm1-18a1 1 0 1 0-2 0v7c0 .27.1.52.3.7l3 3a1 1 0 0 0 1.4-1.4L13 11.58V5Z"/></svg>"##;
+/// A friend.
+const FRIEND: u8 = 1;
 /// A received friend request.
 const RECEIVED: u8 = 3;
 /// A sent friend request.
 const SENT: u8 = 4;
+/// `.9rem`, the height of a friend's two lines.
+const LINE: f32 = 14.4;
 /// The least time between two reads of the store.
 const REREAD: Duration = Duration::from_secs(10);
-/// The pending requests and when each was sent, from the store.
+/// The friends and pending requests, since when each is one and which, from
+/// the store.
 const QUERY: &str = "select json_extract(cast(v as text), '$.user_id'), json_extract(cast(v as \
-                     text), '$.since') from relationships where json_extract(cast(v as text), \
-                     '$.type') in (3, 4)";
+                     text), '$.since'), json_extract(cast(v as text), '$.type') from \
+                     relationships where json_extract(cast(v as text), '$.type') in (1, 3, 4)";
 
 static DROP: OnceLock<DropFn> = OnceLock::new();
 static ITEM: OnceLock<ItemFn> = OnceLock::new();
@@ -96,9 +112,30 @@ static SINCE: Mutex<Since> = Mutex::new(Since {
    reading: false,
 });
 
-/// When each pending request came, by user id, in seconds since the epoch.
+thread_local! {
+   static ROWS_LAID: RefCell<Laid> = const { RefCell::new(Laid { under_way: Vec::new(), column: None }) };
+}
+
+/// The containers whose layout is under way in a friend's row.
+struct Laid {
+   /// Their `Div`s, outermost first, 0 outside a row.
+   under_way: Vec<usize>,
+   /// The one with the name and the line under it, once it reached the name,
+   /// and the friend.
+   column:    Option<(usize, u64)>,
+}
+
+/// Since when someone is a friend or their request is there, in seconds since
+/// the epoch.
+#[derive(Clone, Copy, PartialEq)]
+struct Dated {
+   friend: bool,
+   at:     i64,
+}
+
+/// What the store said last, by user id.
 struct Since {
-   by_user: Option<HashMap<u64, i64>>,
+   by_user: Option<HashMap<u64, Dated>>,
    read_at: Option<Instant>,
    reading: bool,
 }
@@ -167,12 +204,175 @@ pub fn enable_sort(on: bool) {
    }
 }
 
-/// Dates requests while `on`.
+/// Dates requests and friends while `on`.
 pub fn enable_dates(on: bool) {
    DATES_ON.store(on, Ordering::Release);
    if on {
       read_soon();
    }
+   // The hook the friends' dates go in with goes in, and out, at the next
+   // flush.
+   crate::mana_theme::request_apply();
+}
+
+/// Whether friends' rows are dated, as their layout reaches them.
+pub fn dating() -> bool {
+   DATES_ON.load(Ordering::Acquire) && dates_ready()
+}
+
+/// Notes that the layout of `div` begins and dates a friend's line under their
+/// name. True when [`laid_out`] has to follow as it ends.
+///
+/// # Safety
+/// `div` is the live `Div` named `name` whose layout begins, on the UI thread.
+/// `names` answers those of the boxes it is in.
+pub unsafe fn lay_out<'a>(
+   div: *mut u8,
+   name: Option<&[u8]>,
+   names: impl FnOnce() -> Vec<&'a [u8]>,
+) -> bool {
+   let friend = name.and_then(friend_of);
+   ROWS_LAID
+      .try_with(|laid| {
+         let Ok(mut laid) = laid.try_borrow_mut() else {
+            return false;
+         };
+         if laid.under_way.is_empty() && friend.is_none() && name != Some(ROW) {
+            return false;
+         }
+         if name == Some(NAME) {
+            // The name is in a row with its badges, and that in the column.
+            // SAFETY: containers whose layout is under way are live.
+            let column = laid
+               .under_way
+               .iter()
+               .rev()
+               .take(4)
+               .find(|&&above| unsafe { is_column(above) })
+               .copied();
+            laid.column = column.zip(names().into_iter().rev().find_map(friend_of));
+         } else if let Some((column, user)) = laid.column
+            && laid.under_way.last() == Some(&column)
+         {
+            laid.column = None;
+            if let Some(line) = since(user, true).and_then(added) {
+               // SAFETY: the caller's live `Div`, before it reads its style
+               // and children.
+               unsafe {
+                  gpui::restyle(div, |s| {
+                     s.length(s.at.line_height, zoomed(LINE));
+                     s.set(s.at.flex_wrap, crate::modal::FLEX_WRAP);
+                  });
+                  crate::views::fill(div, Vec::new(), vec![line], false);
+               }
+            }
+         }
+         laid.under_way.push(div.addr());
+         true
+      })
+      .unwrap_or(false)
+}
+
+/// Notes that the layout of the last container of [`lay_out`] ended.
+pub fn laid_out() {
+   let _ = ROWS_LAID.try_with(|laid| {
+      if let Ok(mut laid) = laid.try_borrow_mut() {
+         let ended = laid.under_way.pop();
+         laid.column.take_if(|(column, _)| Some(*column) == ended);
+      }
+   });
+}
+
+/// # Safety
+/// `div` is a live `Div` no one else touches during the call.
+unsafe fn is_column(div: usize) -> bool {
+   // SAFETY: the caller's guarantee.
+   unsafe { gpui::is_column_at(ptr::with_exposed_provenance_mut(div)) }
+}
+
+
+/// Whose row the box `name` of ours is around.
+fn friend_of(name: &[u8]) -> Option<u64> {
+   std::str::from_utf8(name)
+      .ok()?
+      .strip_prefix(FRIEND_ROW)?
+      .parse()
+      .ok()
+}
+
+/// Since when `user` is in `known` as a friend, or else as a request, which
+/// has a time of its own.
+fn dated(known: Option<&HashMap<u64, Dated>>, user: u64, friend: bool) -> Option<i64> {
+   known?
+      .get(&user)
+      .filter(|dated| dated.friend == friend)
+      .map(|dated| dated.at)
+}
+
+/// Since when `user` is a friend, or else their request is there. Asks the
+/// store again for one not known.
+fn since(user: u64, friend: bool) -> Option<i64> {
+   let known = dated(
+      SINCE
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .by_user
+         .as_ref(),
+      user,
+      friend,
+   );
+   if known.is_none() {
+      read_soon();
+   }
+   known
+}
+
+/// The original's line of when a friend was added.
+fn added(at_time: i64) -> Option<RawAnyElement> {
+   let color = crate::popout::token(
+      "input-placeholder-text",
+      crate::popout::Colors::now().muted,
+   );
+   let text_color = crate::popout::token("text-subtle", crate::popout::Colors::now().muted);
+   let mut line = gpui::h_row(4.0, false)?;
+   // A line of its own, under Discord's.
+   gpui::style_div(&mut line, |s| {
+      s.length(s.at.size[0], gpui::W_FULL);
+      s.float(s.at.flex_shrink, 0.0);
+      s.hsla(s.at.text_color, text_color);
+      s.length(s.at.font_size, zoomed(14.0));
+   });
+   if let Some(mut clock) = crate::icons::register(CLOCK)
+      .and_then(|path| gpui::svg_any(path, zoomed(8.0), color))
+   {
+      gpui::push_any(&mut line, &mut clock);
+   }
+   let text = format!("Added \u{2014} {}", Clock::local(true).date_string(at_time));
+   gpui::push_any(&mut line, &mut gpui::str_to_any(gpui::intern_str(&text))?);
+   gpui::div_any(line)
+}
+
+/// The original's date of a request, with the whole of it on hover.
+fn requested(user: u64, at_time: i64) -> Option<RawAnyElement> {
+   let clock = Clock::local(true);
+   let color = crate::popout::token("text-muted", crate::popout::Colors::now().muted);
+   let mut date = gpui::raw_div()?;
+   gpui::style_div(&mut date, |s| {
+      s.length(s.at.font_size, zoomed(12.0));
+      s.shared_string(
+         s.at.font_family,
+         gpui::SharedString::from_static(crate::modal::MONO_FONT),
+      );
+      s.hsla(s.at.text_color, color);
+      s.float(s.at.flex_shrink, 0.0);
+   });
+   let text = clock.numeric_date(at_time);
+   gpui::push_any(&mut date, &mut gpui::str_to_any(gpui::intern_str(&text))?);
+   if crate::hover_bar::has_tooltips() {
+      let id = format!("friend-request-{user}");
+      return crate::hover_bar::with_tooltip(date, &id, &clock.long_date(at_time));
+   }
+   gpui::div_any(date)
 }
 
 unsafe extern "C" fn drop_detour(old: *mut u8, frame: usize) {
@@ -235,20 +435,30 @@ unsafe fn item_target(closure: usize) -> Option<(usize, *mut RawAnyElement)> {
    (out != 0).then(|| (index, ptr::with_exposed_provenance_mut(out)))
 }
 
-/// A request row's user id and type.
+/// A person row's user id and relationship type.
 ///
 /// # Safety
 ///
 /// `row` points at a live row.
-unsafe fn request(row: *const u8) -> Option<(u64, u8)> {
+const unsafe fn person(row: *const u8) -> Option<(u64, u8)> {
    // SAFETY: the caller's row: a tag word, the id and the type inside it.
    unsafe {
       if row.cast::<u64>().read_unaligned() >= 2 {
          return None;
       }
       let kind = row.add(RELATIONSHIP).read();
-      matches!(kind, RECEIVED | SENT).then(|| (row.add(USER_ID).cast::<u64>().read_unaligned(), kind))
+      Some((row.add(USER_ID).cast::<u64>().read_unaligned(), kind))
    }
+}
+
+/// A request row's user id and type.
+///
+/// # Safety
+///
+/// As [`person`].
+unsafe fn request(row: *const u8) -> Option<(u64, u8)> {
+   // SAFETY: the caller's row.
+   unsafe { person(row) }.filter(|(_, kind)| matches!(*kind, RECEIVED | SENT))
 }
 
 /// The rows' pointer and length in the `Vec` (cap, ptr, len) at `vec`.
@@ -305,7 +515,7 @@ unsafe fn sort_vec(vec: usize) {
       let mut order = (start..end)
          .map(|at| {
             let user = kinds[at].map_or(0, |(user, _)| user);
-            let at_time = known.and_then(|known| known.get(&user)).copied();
+            let at_time = dated(known, user, false);
             missing |= at_time.is_none();
             (at, at_time.unwrap_or(i64::MAX))
          })
@@ -327,7 +537,35 @@ unsafe fn sort_vec(vec: usize) {
    }
 }
 
-/// Adds the date after the request row at `index`'s own pieces.
+/// Puts a friend's row in a box that names them, for [`lay_out`].
+///
+/// # Safety
+///
+/// `out` is the element the shim just wrote.
+unsafe fn name_row(user: u64, out: *mut RawAnyElement) {
+   if !crate::modal::supports_div_id() {
+      return;
+   }
+   let Some(mut named) = gpui::raw_div() else {
+      return;
+   };
+   gpui::style_div(&mut named, |s| s.length(s.at.size[0], gpui::W_FULL));
+   if !crate::modal::set_div_id(&mut named, &format!("{FRIEND_ROW}{user}")) {
+      return;
+   }
+   // SAFETY: the shim wrote a whole element to `out`, which moves into the
+   // box and comes back as the row's element.
+   let mut element = unsafe { ptr::read(out) };
+   if !gpui::push_any(&mut named, &mut element) {
+      // SAFETY: the element was not moved; it goes back where it came from.
+      unsafe { ptr::write(out, element) };
+      return;
+   }
+   gpui::write_any(named, out);
+}
+
+/// Adds the date after the request row at `index`'s own pieces, or names a
+/// friend's row.
 ///
 /// # Safety
 ///
@@ -340,36 +578,21 @@ unsafe fn date_row(state: usize, index: usize, out: *mut RawAnyElement) {
       return;
    }
    // SAFETY: row `index` of `len`.
-   let Some((user, _)) = (unsafe { request(rows.add(index * ROW_SIZE)) }) else {
+   let Some((user, kind)) = (unsafe { person(rows.add(index * ROW_SIZE)) }) else {
       return;
    };
-   let at_time = {
-      let since = SINCE.lock().unwrap_or_else(PoisonError::into_inner);
-      since
-         .by_user
-         .as_ref()
-         .and_then(|known| known.get(&user))
-         .copied()
-   };
-   let Some(at_time) = at_time else {
-      read_soon();
+   if kind == FRIEND {
+      // SAFETY: the caller's element.
+      unsafe { name_row(user, out) };
+      return;
+   }
+   if !matches!(kind, RECEIVED | SENT) {
+      return;
+   }
+   let Some(date) = since(user, false).and_then(|at_time| requested(user, at_time)) else {
       return;
    };
-   let text = Clock::local(false).format(at_time, TimeStyle::ShortDate, 0);
-   let pieces = [Piece {
-      text,
-      color: None,
-      theme: None,
-      icons: Vec::new(),
-      press: None,
-      tag:   false,
-      badge: false,
-      owner: None,
-      tip:   None,
-   }];
-   let Some(date) = crate::views::row(&pieces) else {
-      return;
-   };
+   let date = vec![date];
    // SAFETY: the caller's element.
    if let Some(root) = unsafe { crate::views::root_div(out) } {
       // SAFETY: `root` is the live `Div` behind the row's element.
@@ -427,8 +650,8 @@ fn read_soon() {
    }
 }
 
-/// The pending requests' dates in the store, by user id.
-fn read_store() -> Result<HashMap<u64, i64>, String> {
+/// The friends' and requests' dates in the store, by user id.
+fn read_store() -> Result<HashMap<u64, Dated>, String> {
    let state = phoenix_runtime::state().ok_or("Cindercord has not started")?;
    let database =
       phoenix_runtime::store::database(&state.files_dir()).map_err(|err| err.to_string())?;
@@ -446,7 +669,8 @@ fn read_store() -> Result<HashMap<u64, i64>, String> {
          let Cell::Text(since) = row.get(1)? else {
             return None;
          };
-         Some((user, parse_iso(since)?))
+         let friend = matches!(row.get(2)?, Cell::Integer(kind) if *kind == i64::from(FRIEND));
+         Some((user, Dated { friend, at: parse_iso(since)? }))
       })
       .collect())
 }
@@ -508,6 +732,23 @@ mod tests {
    }
 
    #[test]
+   fn a_friends_box_says_whose_it_is() {
+      let name = format!("{FRIEND_ROW}42");
+      assert_eq!(friend_of(name.as_bytes()), Some(42));
+      assert_eq!(friend_of(NAME), None);
+   }
+
+   #[test]
+   fn a_friend_is_not_dated_by_their_request() {
+      let known = HashMap::from([(1, Dated {
+         friend: false,
+         at:     10,
+      })]);
+      assert_eq!(dated(Some(&known), 1, false), Some(10));
+      assert_eq!(dated(Some(&known), 1, true), None);
+   }
+
+   #[test]
    fn sorts_request_runs_newest_first() {
       let row = |tag: u64, user: u64, kind: u8| {
          let mut row = [0_u8; ROW_SIZE];
@@ -529,7 +770,11 @@ mod tests {
       .concat();
       {
          let mut since = SINCE.lock().unwrap_or_else(PoisonError::into_inner);
-         since.by_user = Some(HashMap::from([(1, 10), (2, 30), (3, 20), (4, 5), (5, 50)]));
+         since.by_user = Some(
+            [(1, 10), (2, 30), (3, 20), (4, 5), (5, 50)]
+               .map(|(user, at)| (user, Dated { friend: false, at }))
+               .into(),
+         );
          since.read_at = Some(Instant::now());
       }
       let vec = [rows.len() / ROW_SIZE, rows.as_mut_ptr().expose_provenance(), rows.len() / ROW_SIZE];

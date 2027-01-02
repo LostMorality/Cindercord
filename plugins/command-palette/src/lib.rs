@@ -26,6 +26,7 @@ use commands::{
    Row,
    STATUSES,
    Shape,
+   THEMES,
    commands,
    rows,
 };
@@ -95,6 +96,7 @@ use sunbird_sdk::{
    Surface,
    ToastKind,
    WindowKind,
+   WindowOp,
    toast_args,
 };
 
@@ -470,10 +472,14 @@ async fn go_to_server(guild: u64) {
 
 fn open_route(index: usize) {
    let route = &ROUTES[index];
+   let page = route.tab.map_or_else(
+      || format!(r#"{{"discord":"{}"}}"#, route.route),
+      |tab| format!(r#"{{"tab":"{tab}"}}"#),
+   );
    let opened = call(
       Surface::SettingsPages.name(),
       SettingsPagesOp::Open.name(),
-      &format!(r#"{{"tab":"{}"}}"#, route.tab),
+      &page,
    );
    if opened.is_err() {
       show_toast(
@@ -539,6 +545,22 @@ fn told(done: Result<(), String>) {
    }
 }
 
+/// Goes on to the theme after the one Discord has now.
+fn toggle_theme() {
+   let area = Surface::Window.name();
+   let now = call(area, WindowOp::Theme.name(), "{}").unwrap_or_default();
+   let next = THEMES
+      .iter()
+      .position(|(name, _)| now == name.to_json())
+      .map_or(0, |at| (at + 1) % THEMES.len());
+   let (name, label) = THEMES[next];
+   let args = format!(r#"{{"theme":{}}}"#, name.to_json());
+   match call(area, WindowOp::SetTheme.name(), &args) {
+      Ok(_) => show_toast(&format!("Theme set to {label}."), ToastKind::Success),
+      Err(err) => write(Level::Warn, &format!("the theme can't be set: {err:?}")),
+   }
+}
+
 /// Does what the user picked.
 async fn act(act: Act) {
    match act {
@@ -570,6 +592,10 @@ async fn act(act: Act) {
             Err(err) => write(Level::Warn, &err),
          }
       },
+      Act::Home => {
+         let _ = ui::open_url("discord://-/channels/@me");
+      },
+      Act::Theme => toggle_theme(),
       Act::QuickCss => css::open(),
       Act::Restart => {
          if let Err(err) = appearance::restart() {

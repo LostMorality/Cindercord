@@ -1,11 +1,15 @@
 use std::time::Duration;
 
-use phoenix_runtime::MountSlot;
+use phoenix_runtime::{
+   Decoration,
+   MountSlot,
+};
 use plugin_harness::{
    Api,
    App,
    Channel,
    Draft,
+   Method,
    Surface,
    scenario,
 };
@@ -81,15 +85,29 @@ scenario!(
       assert_eq!(app.toasts(), ["Message scheduled!"]);
       assert_eq!(app.composer_calls(), [set("")]);
       let phantom = app.added().expect("it shows in the chat");
-      assert!(
-         phantom
-            .content()
-            .starts_with("see you later\n-# Scheduled for <t:")
-      );
-      assert!(
-         phantom.content().ends_with("(5m remaining)")
-            || phantom.content().ends_with("(4m remaining)")
-      );
+      assert_eq!(phantom.content(), "see you later");
+      let id = phantom.id().expect("an id");
+      let timer = &app.decorations(Decoration::MessageContentMarkup, id)[0];
+      let text = timer.text();
+      assert!(text.starts_with("Scheduled for <t:"));
+      assert!(text.ends_with("(5m remaining)") || text.ends_with("(4m remaining)"));
+      assert_eq!(timer.pieces[0].icons.len(), 1);
+      let chip = timer.detail.chip.expect("a small box");
+      assert_eq!((chip.text, chip.icon, chip.gap, chip.padding, chip.above), (12, 14, 6, [4, 8], 4));
+      let row = &app.decorations(Decoration::MessageRow, id)[0];
+      assert_eq!(row.detail.opacity, Some([50, 70]));
+      assert!(app.decorations(Decoration::MessageRow, id + 1).is_empty());
+
+      // Reactions on it stay here and are drawn on it.
+      assert!(!app.reacts(channel, id, "%F0%9F%91%8D", true));
+      app.elapse(Duration::from_millis(400));
+      let again = app.added().expect("it shows anew");
+      assert_eq!(again.reactions(), [("\u{1F44D}".to_owned(), 1)]);
+      let id = again.id().expect("an id");
+      assert!(!app.reacts(channel, id, "%F0%9F%91%8D", false));
+      app.elapse(Duration::from_millis(400));
+      assert!(app.added().expect("it shows anew").reactions().is_empty());
+      assert!(app.reacts(channel, 5, "%F0%9F%91%8D", true));
       assert!(app.requests().is_empty());
 
       list(app);
@@ -126,6 +144,33 @@ scenario!(
             .contains(&"Please select a future date and time")
       );
       app.page().type_text(0, "01/01/2090, 1:00 PM");
+      press(app, "Schedule");
+      assert_eq!(app.toasts(), ["Message scheduled!"]);
+   }
+);
+
+scenario!(
+   a_date_is_picked_from_the_month,
+   offers = Surface::Composer,
+   |app| {
+      let _channel = chat(app);
+      ask(app, "later");
+      press(app, "Specific Time");
+      assert!(app.page().texts().contains(&"yyyy"));
+      // A key at a time, as a person types.
+      for text in [" 0", " 01", " 013", " 0131", " 01312", " 013120", " 0131209", " 01312090"] {
+         app.page().type_text(0, text);
+      }
+      for part in ["01", "31", "2090", "--"] {
+         assert!(app.page().texts().contains(&part), "{part}");
+      }
+      // The button after the six parts.
+      app.page().press_box(6);
+      assert!(app.page().texts().contains(&"January 2090"));
+      // After the two buttons of the month, which starts on a Sunday.
+      app.page().press_box(10);
+      let picked = app.page().texts()[..15].join("");
+      assert!(picked.contains("01/02/2090"), "{picked}");
       press(app, "Schedule");
       assert_eq!(app.toasts(), ["Message scheduled!"]);
    }
@@ -193,6 +238,43 @@ scenario!(
       app.restart();
       app.elapse(Duration::from_millis(300));
       assert_eq!(app.requests().len(), sent);
+   }
+);
+
+scenario!(
+   reactions_do_not_hold_up_the_next_message,
+   storage = Some(
+      r#"{"ScheduledMessages_queue": [
+         {"id":"1","account":"1","channelId":"77","content":"first","scheduledTime":2,"createdAt":1,
+          "reactions":[{"name":"x","count":1}]},
+         {"id":"2","account":"1","channelId":"77","content":"second","scheduledTime":3,"createdAt":1}
+      ]}"#
+   ),
+   |app| {
+      for (content, id) in [("first", "501"), ("second", "502")] {
+         let request = Api::SendMessage {
+            channel: 77,
+            content: content.to_owned(),
+         };
+         app.reply_with(request, 200, &json!({ "id": id }));
+      }
+      app.reply(
+         Api::Other {
+            method: Method::Put,
+            path:   "/channels/77/messages/501/reactions/%78/@me".to_owned(),
+         },
+         404,
+      );
+      app.restart();
+      // The reaction is tried for 15 seconds.
+      app.elapse(Duration::from_secs(4));
+      assert_eq!(app.toasts(), ["Scheduled message sent to Unknown"; 2]);
+      let requests = app.raw_requests();
+      assert!(
+         requests
+            .iter()
+            .any(|request| request.url.contains("/501/reactions/%78"))
+      );
    }
 );
 
@@ -271,10 +353,12 @@ scenario!(
       let _channel = app.dm_at(77, app.user()).open();
       app.elapse(Duration::from_millis(900));
       let phantom = app.added().expect("it shows in the chat");
+      assert_eq!(phantom.content(), "later");
+      let id = phantom.id().expect("an id");
       assert!(
-         phantom
-            .content()
-            .starts_with("later\n-# Scheduled for <t:4102444800:S> (")
+         app.decorations(Decoration::MessageContentMarkup, id)[0]
+            .text()
+            .starts_with("Scheduled for <t:4102444800:S> (")
       );
       assert!(app.requests().is_empty());
    }
@@ -532,5 +616,153 @@ scenario!(
             .ends_with(&[message(77, "first"), message(78, "elsewhere")])
       );
       assert_eq!(app.toasts().len(), 2);
+   }
+);
+
+scenario!(
+   the_toolbox_opens_the_list,
+   offers = Surface::Composer,
+   |app| {
+      assert_eq!(app.toolbox()[0]["label"], "View Scheduled Messages");
+      app.press_toolbox("view");
+      assert_eq!(app.page().title(), "Scheduled Messages");
+   }
+);
+
+/// The start of a PNG, 7 by 5 pixels.
+const PICTURE: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x07\0\0\0\x05\x08\x06\0\0\0";
+
+/// Has the user send files with schedule mode on.
+fn ask_with_files(app: &App) {
+   app.attach(&[("a.png", PICTURE), ("b.txt", b"words")]);
+   app.button(MountSlot::ComposerActions).press();
+   let draft = Draft::new("").attachment("a.png").attachment("b.txt");
+   assert!(app.post(draft).is_none());
+   app.elapse(Duration::from_millis(100));
+   assert_eq!(app.toasts(), Vec::<String>::new());
+   assert_eq!(app.page().title(), "Schedule Message");
+}
+
+scenario!(
+   a_message_with_files_waits_with_them,
+   offers = Surface::Composer,
+   |app| {
+      let _channel = chat(app);
+      ask_with_files(app);
+      press(app, "Schedule");
+      app.wait_until("it is saved", |app| app.toasts() == ["Message scheduled!"]);
+      let phantom = app.added().expect("it shows in the chat");
+      assert_eq!(phantom.files(), ["a.png", "b.txt"]);
+      assert!(app.staged_files().is_empty(), "they went back in the box");
+   }
+);
+
+scenario!(
+   canceling_puts_the_files_back,
+   offers = Surface::Composer,
+   |app| {
+      let channel = chat(app).id();
+      ask_with_files(app);
+      press(app, "Cancel");
+      app.elapse(Duration::from_millis(300));
+      assert_eq!(app.staged_files(), [
+         (channel, "a.png".to_owned(), PICTURE.to_vec()),
+         (channel, "b.txt".to_owned(), b"words".to_vec()),
+      ]);
+   }
+);
+
+scenario!(
+   files_of_one_name_keep_what_each_holds,
+   offers = Surface::Composer,
+   |app| {
+      let channel = chat(app).id();
+      app.attach(&[("a.txt", b"one"), ("a.txt", b"two")]);
+      app.button(MountSlot::ComposerActions).press();
+      let draft = Draft::new("").attachment("a.txt").attachment("a.txt");
+      assert!(app.post(draft).is_none());
+      app.elapse(Duration::from_millis(100));
+      press(app, "Cancel");
+      app.elapse(Duration::from_millis(300));
+      assert_eq!(app.staged_files(), [
+         (channel, "a.txt".to_owned(), b"one".to_vec()),
+         (channel, "a.txt".to_owned(), b"two".to_vec()),
+      ]);
+   }
+);
+
+scenario!(
+   a_file_that_is_not_here_is_not_scheduled,
+   offers = Surface::Composer,
+   |app| {
+      let channel = chat(app);
+      holds(app, channel, "");
+      app.attach(&[("a.png", PICTURE)]);
+      app.button(MountSlot::ComposerActions).press();
+      let draft = Draft::new("look").attachment("a.png").attachment("image.png");
+      assert!(app.post(draft).is_none());
+      app.elapse(Duration::from_millis(100));
+      assert_eq!(app.toasts(), ["Failed to schedule message"]);
+      assert_eq!(app.composer_calls().last(), Some(&set("look")));
+   }
+);
+
+scenario!(
+   uploads_its_files_when_it_is_due,
+   storage = Some(
+      r#"{"ScheduledMessages_queue": [
+         {"id":"1","account":"1","channelId":"77","content":"mine","scheduledTime":2,"createdAt":1,
+          "attachments":[{"filename":"none.txt","type":"text/plain","size":0},
+                         {"filename":"lost.txt","type":"text/plain","size":9}]}
+      ]}"#
+   ),
+   |app| {
+      let place = "https://discord-attachments-uploads-prd.storage.googleapis.com/a";
+      app.reply_with(
+         Api::Other {
+            method: Method::Post,
+            path:   "/channels/77/attachments".to_owned(),
+         },
+         200,
+         &json!({"attachments": [{"upload_url": place, "upload_filename": "up/none.txt"}]}),
+      );
+      app.web(place, 200, &"");
+      app.reply(
+         Api::SendMessage {
+            channel: 77,
+            content: "mine".to_owned(),
+         },
+         200,
+      );
+      app.restart();
+      app.wait_until("it is sent", |app| !app.toasts().is_empty());
+      assert_eq!(app.toasts(), ["Scheduled message sent to Unknown"]);
+      let requests = app.raw_requests();
+      let put = requests
+         .iter()
+         .find(|request| request.method == "PUT")
+         .expect("the file is uploaded");
+      assert_eq!(put.url, place);
+      let message = requests
+         .iter()
+         .filter(|request| request.url.ends_with("/messages"))
+         .next_back()
+         .expect("a message");
+      let mut message =
+         serde_json::from_slice::<serde_json::Value>(&message.body).expect("JSON");
+      message["nonce"].take();
+      assert_eq!(
+         message,
+         json!({
+            "content": "mine",
+            "nonce": null,
+            "channel_id": "77",
+            "sticker_ids": [],
+            "type": 0,
+            "attachments": [
+               {"id": "0", "filename": "none.txt", "uploaded_filename": "up/none.txt"}
+            ],
+         })
+      );
    }
 );

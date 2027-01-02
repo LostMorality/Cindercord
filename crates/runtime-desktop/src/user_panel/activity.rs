@@ -26,7 +26,6 @@ use super::{
    button_row,
    lines,
    progress_bar,
-   token,
 };
 use crate::{
    gpui::{
@@ -152,7 +151,7 @@ fn under() -> Option<Under> {
       .collect::<Vec<_>>();
    drop(panels);
    let border = mana_theme::color_to_hsla(mana_theme::sunbird_palette().border, None);
-   let line = token("border-subtle", border);
+   let line = crate::popout::token("border-subtle", border);
    style_div(drawn.last_mut()?, |s| {
       s.length(s.at.border_widths[2], gpui_px(LINE_PX));
       s.hsla(s.at.border_color, line);

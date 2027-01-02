@@ -19,6 +19,8 @@ use std::{
       },
    },
 };
+#[cfg(any(x86_desktop, target_os = "macos"))]
+use std::time::Duration;
 
 use phoenix_hook::image::Image;
 use phoenix_runtime::MenuEntry;
@@ -47,6 +49,11 @@ use crate::{
       style_div,
    },
 };
+#[cfg(any(x86_desktop, target_os = "macos"))]
+use crate::redraw::{
+   self,
+   EntityId,
+};
 
 /// A plugin button, drawn as Discord's own select over `menu` when it has
 /// rows, or with `several` as one that takes several picks, stays open while
@@ -63,6 +70,12 @@ static LISTED: Mutex<Option<u64>> = Mutex::new(None);
 /// [`refresh`] made it.
 static PICKER: AtomicUsize = AtomicUsize::new(0);
 static REOPENING: AtomicBool = AtomicBool::new(false);
+/// The picker plugins were told is open, until it is gone.
+#[cfg(any(x86_desktop, target_os = "macos"))]
+static OPEN: Mutex<Option<EntityId>> = Mutex::new(None);
+/// How often the open picker is looked for.
+#[cfg(any(x86_desktop, target_os = "macos"))]
+const LOOK: Duration = Duration::from_millis(500);
 /// Where the press was that closed the list, which its own select doesn't take
 /// for one to open it.
 static CLOSED_AT: Mutex<Option<(f32, f32)>> = Mutex::new(None);
@@ -313,6 +326,12 @@ unsafe extern "C" fn rendered(
       let app = unsafe { cx.cast::<*mut c_void>().read() };
       crate::modal::register_dismiss("sunbird-gif-select", window, app);
    }
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   if !cx.is_null() && tells_open() && crate::composer::surface::picker_heard() {
+      // SAFETY: the render's `Context`, its `&mut App` and then the picker's
+      // `WeakEntity`, which opens with its entity id.
+      opened(unsafe { cx.byte_add(size_of::<usize>()).cast::<EntityId>().read() });
+   }
    if SEARCH_AGAIN.swap(false, Ordering::Relaxed) {
       let again = lock(&SEARCHED)
          .as_ref()
@@ -351,6 +370,57 @@ unsafe extern "C" fn rendered(
       .expect("the detour only runs once RENDER is set");
    // SAFETY: the call's own arguments.
    unsafe { orig(out, picker, window, cx) }
+}
+
+/// Whether plugins can be told when the picker opens and closes.
+#[cfg(any(x86_desktop, target_os = "macos"))]
+pub fn tells_open() -> bool {
+   RENDER.get().is_some() && redraw::available()
+}
+
+/// Whether plugins can be told when the picker opens and closes.
+#[cfg(not(any(x86_desktop, target_os = "macos")))]
+pub const fn tells_open() -> bool {
+   false
+}
+
+/// Tells plugins the picker `drawn` opened, and that it closed once GPUI has
+/// let go of it, as a closed one just stops being drawn.
+#[cfg(any(x86_desktop, target_os = "macos"))]
+fn opened(drawn: EntityId) {
+   if lock(&OPEN).replace(drawn).is_some() {
+      return;
+   }
+   crate::composer::surface::picker_shown(true);
+   let watched = std::thread::Builder::new()
+      .name("sunbird-gif-picker".to_owned())
+      .spawn(|| {
+         loop {
+            std::thread::sleep(LOOK);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let asked = redraw::with_app(Box::new(move |app| {
+               let live = (*lock(&OPEN)).is_some_and(|id| {
+                  // SAFETY: the task runs with the live App on the UI thread.
+                  unsafe { redraw::is_entity_live(app, &raw const id) }
+               });
+               if !live {
+                  *lock(&OPEN) = None;
+               }
+               let _ = tx.send(live);
+            }));
+            // Dropped unrun, the task takes its sender with it.
+            if asked && rx.recv().unwrap_or(false) {
+               continue;
+            }
+            *lock(&OPEN) = None;
+            break;
+         }
+         crate::composer::surface::picker_shown(false);
+      });
+   if watched.is_err() {
+      *lock(&OPEN) = None;
+      crate::composer::surface::picker_shown(false);
+   }
 }
 
 /// What a provider change does to the open picker: searches again for what

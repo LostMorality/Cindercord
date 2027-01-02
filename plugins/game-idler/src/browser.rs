@@ -2,7 +2,11 @@
 
 use std::cell::RefCell;
 
-use sunbird_sdk::ToastKind;
+use sunbird_sdk::{
+   GamesOp,
+   Surface,
+   ToastKind,
+};
 
 use super::{
    App,
@@ -19,11 +23,14 @@ use super::{
    notify,
    save_text,
    set_favorites,
+   report,
    sunbird::plugin::{
+      json::Value,
       log::{
          Level,
          write,
       },
+      surfaces::call,
       types::Icon,
       ui::{
          Align,
@@ -39,8 +46,10 @@ use super::{
          InputStyle,
          Justify,
          Label,
+         Layer,
          Mounted,
          Node,
+         Scroll,
          Select,
          SelectEntry,
          UiError,
@@ -59,13 +68,19 @@ const TAG_FAVORITES: u32 = 23;
 const TAG_GENRE: u32 = 24;
 const TAG_MORE: u32 = 25;
 const TAG_AGAIN: u32 = 26;
+const TAG_DETECTED: u32 = 27;
+const TAG_REPORT: u32 = 28;
 /// The card of the game [`number`]ed `n` has `TAG_CARD + n * 2` on its button
 /// and the tag after that on its star.
 const TAG_CARD: u32 = 100;
 
 const COVER: (u32, u32) = (144, 192);
-const STAR: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" d="m12 2.8 2.8 5.8 6.3.9-4.6 4.4 1.1 6.3L12 17.2l-5.6 3 1.1-6.3-4.6-4.4 6.3-.9L12 2.8Z"/></svg>"#;
-const STAR_ON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#f0b232" d="m12 1.4 3.2 6.5 7.2 1-5.2 5.1 1.2 7.2L12 17.8l-6.4 3.4 1.2-7.2-5.2-5.1 7.2-1L12 1.4Z"/></svg>"##;
+const STAR: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24"><path fill="none" stroke="#ffffff" stroke-width="2" stroke-linejoin="round" d="m12 2.8 2.8 5.8 6.3.9-4.6 4.4 1.1 6.3L12 17.2l-5.6 3 1.1-6.3-4.6-4.4 6.3-.9L12 2.8Z"/></svg>"##;
+const STAR_ON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24"><path fill="#f0b232" stroke="#f0b232" stroke-width="2" stroke-linejoin="round" d="m12 2.8 2.8 5.8 6.3.9-4.6 4.4 1.1 6.3L12 17.2l-5.6 3 1.1-6.3-4.6-4.4 6.3-.9L12 2.8Z"/></svg>"##;
+/// How near the end of the games more of them come.
+const MORE_AT: u32 = 400;
+/// Taller than any window, which has the dialog scroll by itself.
+const TALL: u32 = 10_000;
 
 const COLUMN: BoxStyle = BoxStyle {
    row:          false,
@@ -95,10 +110,23 @@ const ROW: BoxStyle = BoxStyle {
    ..COLUMN
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+   All,
+   Favorites,
+   Detected,
+}
+
+const TABS: [(Tab, u32); 3] = [
+   (Tab::All, TAG_ALL),
+   (Tab::Favorites, TAG_FAVORITES),
+   (Tab::Detected, TAG_DETECTED),
+];
+
 pub struct Browser {
    _mounted:  Mounted,
    subtitle:  Node,
-   tabs:      [Node; 2],
+   tabs:      Vec<(Tab, Node)>,
    /// Holds the genres, which come with the games.
    genres:    Node,
    genre_box: Option<Node>,
@@ -106,8 +134,13 @@ pub struct Browser {
    shown:     Option<Node>,
    query:     String,
    genre:     String,
-   starred:   bool,
+   tab:       Tab,
+   /// The applications of the games Discord's own detection found on this PC,
+   /// `None` where the client can't say.
+   detected:  Option<Vec<String>>,
    limit:     usize,
+   /// More games come as the end of these does.
+   endless:   bool,
    failed:    bool,
 }
 
@@ -221,7 +254,17 @@ fn cover(app: &App) -> Result<Node, UiError> {
       )
    };
    if let Some(hash) = &app.cover {
-      return picture(hash, 300, COVER);
+      let picture = picture(hash, 300, COVER)?;
+      let _ = picture.set_image_radius(6);
+      let cover = boxed(&BoxStyle {
+         gap: 0,
+         fill: false,
+         width: Some(COVER.0),
+         height: Some(COVER.1),
+         ..COLUMN
+      })?;
+      cover.insert(&picture, None);
+      return Ok(cover);
    }
    let blank = boxed(&BoxStyle {
       align: Align::Center,
@@ -244,6 +287,65 @@ fn cover(app: &App) -> Result<Node, UiError> {
    };
    blank.insert(&inside, None);
    Ok(blank)
+}
+
+/// `inside` on `around`, `edge` from two of its sides, or nothing where the
+/// host lays nothing over a box.
+fn laid(inside: &Node, around: &Node, top: Option<i32>, edge: i32) -> bool {
+   let layer = Layer {
+      top,
+      right: top.map(|_| edge),
+      bottom: top.is_none().then_some(edge),
+      left: top.is_none().then_some(edge),
+      floats: false,
+   };
+   let laid = inside.set_layer(Some(layer)).is_ok();
+   if laid {
+      around.insert(inside, None);
+   }
+   laid
+}
+
+/// The star in the corner of a cover, which shows while the pointer is over
+/// the card unless the game is a favorite.
+fn star(tag: u32, starred: bool) -> Result<Node, UiError> {
+   let star = Node::create_box(tag, &BoxStyle {
+      gap: 0,
+      fill: false,
+      width: Some(26),
+      height: Some(26),
+      padding: (4, 4),
+      radius: 13,
+      background: Some("#0000008c".to_owned()),
+      pressable: true,
+      ..ROW
+   })?;
+   let art = if starred { STAR_ON } else { STAR };
+   star.insert(
+      &Node::create(
+         TAG_PAGE,
+         &Component::Icon(Icon::Svg(art.to_owned())),
+      )?,
+      None,
+   );
+   if !starred {
+      // Always there where the host can't tell what the pointer is over.
+      let _ = star.set_hover_shown(true);
+   }
+   Ok(star)
+}
+
+fn badge() -> Result<Node, UiError> {
+   let badge = boxed(&BoxStyle {
+      gap: 0,
+      fill: false,
+      padding: (6, 2),
+      radius: 4,
+      background: Some("status-positive".to_owned()),
+      ..ROW
+   })?;
+   badge.insert(&words("Idling", 12, 600, "#ffffff")?, None);
+   Ok(badge)
 }
 
 fn card(app: &App, idling: bool, starred: bool) -> Result<Node, UiError> {
@@ -271,7 +373,15 @@ fn card(app: &App, idling: bool, starred: bool) -> Result<Node, UiError> {
       }),
       ..COLUMN
    })?;
-   card.insert(&cover(app)?, None);
+   let cover = cover(app)?;
+   card.insert(&cover, None);
+   if idling {
+      laid(&badge()?, &cover, None, 6);
+   }
+   // On the card, whose padding is around the cover, as the pointer anywhere on
+   // it brings the star.
+   let star = star(tag.saturating_add(1), starred)?;
+   let on_cover = laid(&star, &card, Some(8 + 6), 8 + 6);
    let line = boxed(&BoxStyle {
       gap: 4,
       justify: Justify::Between,
@@ -280,10 +390,12 @@ fn card(app: &App, idling: bool, starred: bool) -> Result<Node, UiError> {
    let name = boxed(&BoxStyle {
       gap: 0,
       fill: false,
-      width: Some(COVER.0 - 32),
+      width: Some(if on_cover { COVER.0 } else { COVER.0 - 32 }),
       ..COLUMN
    })?;
-   name.insert(&words(&app.name, 14, 600, "text-default")?, None);
+   let title = words(&app.name, 14, 600, "text-default")?;
+   let _ = title.set_tooltip(Some(&app.name));
+   name.insert(&title, None);
    let genres = app
       .themes
       .iter()
@@ -294,24 +406,9 @@ fn card(app: &App, idling: bool, starred: bool) -> Result<Node, UiError> {
    let genres = if genres.is_empty() { " " } else { &genres };
    name.insert(&words(genres, 12, 400, "text-muted")?, None);
    line.insert(&name, None);
-   line.insert(
-      &Node::create(
-         tag.saturating_add(1),
-         &Component::Button(Button {
-            label:    if starred {
-               "Remove from favorites"
-            } else {
-               "Add to favorites"
-            }
-            .to_owned(),
-            icon:     Some(Icon::Svg(if starred { STAR_ON } else { STAR }.to_owned())),
-            style:    ButtonStyle::Icon,
-            active:   false,
-            disabled: false,
-         }),
-      )?,
-      None,
-   );
+   if !on_cover {
+      line.insert(&star, None);
+   }
    card.insert(&line, None);
    card.insert(
       &if idling {
@@ -324,15 +421,27 @@ fn card(app: &App, idling: bool, starred: bool) -> Result<Node, UiError> {
    Ok(card)
 }
 
-fn tab_labels(starred: usize) -> [String; 2] {
-   [
-      "All Games".to_owned(),
-      if starred == 0 {
-         "Favorites".to_owned()
-      } else {
-         format!("Favorites ({starred})")
-      },
-   ]
+fn tab_label(tab: Tab, starred: usize) -> String {
+   match tab {
+      Tab::All => "All Games".to_owned(),
+      Tab::Favorites if starred > 0 => format!("Favorites ({starred})"),
+      Tab::Favorites => "Favorites".to_owned(),
+      Tab::Detected => "Detected".to_owned(),
+   }
+}
+
+/// The applications of the games Discord found on this PC.
+fn detected() -> Option<Vec<String>> {
+   let games = call(Surface::Games.name(), GamesOp::Seen.name(), "{}")
+      .inspect_err(|err| write(Level::Info, &format!("no detected games: {}", err.name())))
+      .ok()?;
+   Some(
+      Value::parse(&games)?
+         .items()
+         .into_iter()
+         .filter_map(|game| game.get("id")?.text())
+         .collect(),
+   )
 }
 
 const fn tab_style(on: bool) -> ButtonStyle {
@@ -366,6 +475,15 @@ fn genre_select(apps: &[App], picked: &str) -> Select {
 }
 
 impl Browser {
+   /// Whether the open tab has the game `id`.
+   fn lists(&self, id: &String, starred: &[String]) -> bool {
+      match self.tab {
+         Tab::All => true,
+         Tab::Favorites => starred.contains(id),
+         Tab::Detected => self.detected.as_ref().is_some_and(|all| all.contains(id)),
+      }
+   }
+
    /// The games to show, the idling ones first, and how many there are.
    fn pick(&self, apps: &[App], order: &[usize], games: &str, starred: &[String]) -> (Vec<App>, usize) {
       let query = self.query.trim().to_lowercase();
@@ -374,7 +492,7 @@ impl Browser {
       for app in order.iter().filter_map(|index| apps.get(*index)) {
          if is_idling(app, games) {
             pinned.push(app);
-         } else if (!self.starred || starred.contains(&app.id))
+         } else if self.lists(&app.id, starred)
             && (self.genre.is_empty() || app.themes.contains(&self.genre))
             && matches(app, &query)
          {
@@ -400,14 +518,11 @@ impl Browser {
       if let Some(apps) = apps {
          starred.retain(|id| apps.iter().any(|app| app.id == *id));
       }
-      let labels = tab_labels(starred.len());
-      for ((tab, label), on) in self
-         .tabs
-         .iter()
-         .zip(&labels)
-         .zip([!self.starred, self.starred])
-      {
-         tab.update(&button_of(label, tab_style(on)))?;
+      for (tab, node) in &self.tabs {
+         node.update(&button_of(
+            &tab_label(*tab, starred.len()),
+            tab_style(*tab == self.tab),
+         ))?;
       }
       if self.genre_box.is_none()
          && let Some(apps) = apps
@@ -437,8 +552,10 @@ impl Browser {
             "Couldn't load Discord's game list."
          } else if apps.is_none() {
             "Loading games..."
-         } else if self.starred && starred.is_empty() {
+         } else if self.tab == Tab::Favorites && starred.is_empty() {
             "No favorites yet. Click the star on a game to add it here."
+         } else if self.tab == Tab::Detected && self.detected.as_ref().is_none_or(Vec::is_empty) {
+            "Discord hasn't detected any games on this PC yet."
          } else {
             "No games match your search."
          };
@@ -466,7 +583,7 @@ impl Browser {
             grid.insert(&card, None);
          }
          body.insert(&grid, None);
-         if shown.len() < count {
+         if shown.len() < count && !self.endless {
             let line = boxed(&BoxStyle {
                justify: Justify::Center,
                ..ROW
@@ -520,15 +637,21 @@ fn build() -> Result<Browser, UiError> {
       })
    };
    let row = holder(6, None)?;
-   let [all, starred] = tab_labels(0);
-   let tabs = [
-      button(TAG_ALL, &all, tab_style(true))?,
-      button(TAG_FAVORITES, &starred, tab_style(false))?,
-   ];
-   for tab in &tabs {
-      row.insert(tab, None);
+   let detected = detected();
+   let mut tabs = Vec::new();
+   for (tab, tag) in TABS {
+      if tab == Tab::Detected && detected.is_none() {
+         continue;
+      }
+      let node = button(tag, &tab_label(tab, 0), tab_style(tab == Tab::All))?;
+      row.insert(&node, None);
+      tabs.push((tab, node));
    }
    toolbar.insert(&row, None);
+   toolbar.insert(
+      &button(TAG_REPORT, "Copy Report", ButtonStyle::Secondary)?,
+      None,
+   );
    let search = boxed(&BoxStyle {
       fill: false,
       width: Some(320),
@@ -551,9 +674,20 @@ fn build() -> Result<Browser, UiError> {
       ..COLUMN
    })?;
    toolbar.insert(&genres, None);
-   root.insert(&toolbar, None);
+   let scroll = Node::create(
+      TAG_MORE,
+      &Component::Scroll(Scroll {
+         max_height: Some(TALL),
+         columns:    1,
+      }),
+   )?;
+   let endless = scroll.set_scroll_end(Some(MORE_AT)).is_ok();
+   let all = boxed(&BoxStyle { gap: 16, ..COLUMN })?;
+   all.insert(&toolbar, None);
    let results = boxed(&COLUMN)?;
-   root.insert(&results, None);
+   all.insert(&results, None);
+   scroll.insert(&all, None);
+   root.insert(&scroll, None);
    let mounted = open_wide_dialog(
       &Dialog {
          title:    String::new(),
@@ -574,8 +708,10 @@ fn build() -> Result<Browser, UiError> {
       shown: None,
       query: String::new(),
       genre: String::new(),
-      starred: false,
+      tab: Tab::All,
+      detected,
       limit: PAGE_SIZE,
+      endless,
       failed: false,
    })
 }
@@ -663,13 +799,16 @@ fn toggle_star(app: &App) {
    set_favorites(&starred);
 }
 
-pub fn dismissed() {
+pub fn dismissed(tag: u32) {
+   if report::is_root(tag) {
+      return report::dismissed();
+   }
    let old = STATE.with_borrow_mut(|state| state.browser.take());
    drop(old);
 }
 
 pub const fn is_root(tag: u32) -> bool {
-   tag == TAG_DIALOG
+   tag == TAG_DIALOG || report::is_root(tag)
 }
 
 pub fn typed(tag: u32, value: String) {
@@ -683,12 +822,35 @@ pub fn typed(tag: u32, value: String) {
 }
 
 pub async fn pressed(tag: u32) {
+   if report::pressed(tag) {
+      return;
+   }
    match tag {
-      TAG_ALL => look(|browser| browser.starred = false),
-      TAG_FAVORITES => look(|browser| browser.starred = true),
+      TAG_ALL => look(|browser| browser.tab = Tab::All),
+      TAG_FAVORITES => look(|browser| browser.tab = Tab::Favorites),
+      TAG_DETECTED => {
+         look(|browser| {
+            browser.tab = Tab::Detected;
+            // Discord may have found another since the window opened.
+            if let Some(now) = detected() {
+               browser.detected = Some(now);
+            }
+         });
+      },
+      TAG_REPORT => report::open().await,
       TAG_MORE => {
-         set(|browser| browser.limit += PAGE_SIZE);
-         refresh();
+         let more = STATE.with_borrow_mut(|state| {
+            let count = state.apps.as_ref().map_or(0, Vec::len);
+            let browser = state.browser.as_mut()?;
+            let more = browser.limit < count;
+            if more {
+               browser.limit += PAGE_SIZE;
+            }
+            more.then_some(())
+         });
+         if more.is_some() {
+            refresh();
+         }
       },
       TAG_AGAIN => load().await,
       TAG_CARD.. => {

@@ -86,12 +86,26 @@ impl<'a> Stack<'a> {
       }
    }
 
+   /// A stack of the one ID at `id`.
+   ///
+   /// # Safety
+   /// `id` is a live `ElementId`.
+   #[cfg(x86_desktop)]
+   pub const unsafe fn of_one(id: *const u8, at: &IdStack, names: &'a Names) -> Self {
+      Self {
+         // SAFETY: the caller's `ElementId`, as many bytes as one takes there.
+         bytes: unsafe { slice::from_raw_parts(id, at.entry) },
+         entry: at.entry,
+         names,
+      }
+   }
+
    pub const fn len(&self) -> usize {
       self.bytes.len() / self.entry
    }
 
    /// The number beside the name of the last entry, where it has both.
-   #[cfg(all(windows, x86_desktop))]
+   #[cfg(x86_desktop)]
    pub fn number(&self) -> Option<usize> {
       let last = self.len().checked_sub(1)?;
       let entry = self.bytes.get(last * self.entry..)?;

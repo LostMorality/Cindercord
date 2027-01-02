@@ -1,8 +1,9 @@
 //! Port of Equicord's DraftNavigator by rot.
 //! https://github.com/Equicord/Equicord/tree/main/src/equicordplugins/draftNavigator
 //!
-//! Discord's own store of drafts can't be read, so the plugin remembers what
-//! each message box it has seen still holds.
+//! The drafts are those Discord keeps in its cache. It writes them there a
+//! while after they are typed, so the plugin also remembers what each message
+//! box it has seen still holds.
 
 mod panel;
 mod places;
@@ -39,6 +40,10 @@ use sunbird::plugin::{
       define_page,
    },
    storage,
+   stores::{
+      Cell as Stored,
+      sql,
+   },
    surfaces::{
       Listener,
       call,
@@ -62,6 +67,8 @@ use sunbird::plugin::{
 use sunbird_sdk::{
    ComposerKind,
    ComposerOp,
+   PluginStoreKind,
+   PluginStoreOp,
    Slot,
    Surface,
 };
@@ -82,6 +89,7 @@ const SEARCH: u32 = 3;
 const CLOSE: u32 = 4;
 const DRAFT: u32 = 5;
 const SAVE: u32 = 6;
+const TOOLBOX: u32 = 7;
 
 #[derive(Clone, PartialEq, sunbird_sdk::FromJson, sunbird_sdk::ToJson)]
 struct Draft {
@@ -98,11 +106,15 @@ struct Drafts {
    refused: bool,
    /// Channels whose draft went since the last write.
    cleared: BTreeSet<u64>,
+   /// When the message box of a channel was last seen empty, which Discord's
+   /// cache may not know of yet.
+   emptied: BTreeMap<u64, u64>,
 }
 
 thread_local! {
    static MOUNTED: RefCell<Option<(Node, Mounted)>> = const { RefCell::new(None) };
    static LISTENER: RefCell<Option<Listener>> = const { RefCell::new(None) };
+   static PRESSES: RefCell<Option<Listener>> = const { RefCell::new(None) };
    /// Of the account in front, and of others with drafts still to be saved.
    static DRAFTS: RefCell<Vec<Drafts>> = const { RefCell::new(Vec::new()) };
    static SAVING: Cell<bool> = const { Cell::new(false) };
@@ -139,6 +151,7 @@ impl Drafts {
          unsaved: false,
          refused: false,
          cleared: BTreeSet::new(),
+         emptied: BTreeMap::new(),
       }
    }
 
@@ -183,6 +196,7 @@ impl Drafts {
    /// Whether this changed what is held.
    fn hold(&mut self, channel: u64, text: &str) -> bool {
       if text.trim().is_empty() {
+         self.emptied.insert(channel, now());
          self.cleared.insert(channel);
          return self.held.remove(&channel).is_some();
       }
@@ -199,6 +213,65 @@ impl Drafts {
       });
       true
    }
+
+   /// Takes in what Discord keeps, where nothing newer is known.
+   fn keep(&mut self, stored: Vec<(u64, Draft)>) {
+      for (channel, draft) in stored {
+         let newer = self
+            .held
+            .get(&channel)
+            .map(|held| held.at)
+            .max(self.emptied.get(&channel).copied())
+            .is_some_and(|at| at >= draft.at);
+         if !newer && !draft.text.trim().is_empty() {
+            self.unsaved = true;
+            self.held.insert(channel, draft);
+         }
+      }
+   }
+}
+
+/// The message box drafts in Discord's cache, by channel. Their keys are the
+/// channel and the kind of draft, which is 0 for a channel's own.
+async fn stored() -> Vec<(u64, Draft)> {
+   let query = "SELECT k, CAST(v AS TEXT) FROM drafts WHERE k LIKE '%:0'";
+   let found = match sql(query.to_owned(), Vec::new()).await {
+      Ok(found) => found.rows,
+      Err(err) => {
+         write(
+            Level::Info,
+            &format!("Discord's own drafts can't be read: {err}"),
+         );
+         return Vec::new();
+      },
+   };
+   found
+      .iter()
+      .filter_map(|row| {
+         let [Stored::Text(key), Stored::Text(draft)] = row.as_slice() else {
+            return None;
+         };
+         let channel = key.strip_suffix(":0")?.rsplit(':').next()?.parse().ok()?;
+         let draft = Value::parse(draft)?;
+         Some((channel, Draft {
+            text: draft.get("draft")?.text()?,
+            at:   draft.get("timestamp_ms")?.unsigned()?,
+         }))
+      })
+      .collect()
+}
+
+/// The drafts of the account in front, with what Discord keeps by now.
+async fn gather() -> BTreeMap<u64, Draft> {
+   let account = current_user();
+   let stored = stored().await;
+   mine(|drafts| {
+      if Some(drafts.account) == account {
+         drafts.keep(stored);
+      }
+      drafts.held.clone()
+   })
+   .unwrap_or_default()
 }
 
 /// Runs `act` on the drafts of the account in front.
@@ -299,8 +372,7 @@ fn log(what: &str, result: Result<(), UiError>) {
 async fn refresh() {
    let turn = READS.get() + 1;
    READS.set(turn);
-   let held = mine(|drafts| drafts.held.clone()).unwrap_or_default();
-   let entries = places::name(held).await;
+   let entries = places::name(gather().await).await;
    if READS.get() != turn {
       return;
    }
@@ -317,8 +389,7 @@ async fn open() {
    }
    let turn = READS.get() + 1;
    READS.set(turn);
-   let held = mine(|drafts| drafts.held.clone()).unwrap_or_default();
-   let entries = places::name(held).await;
+   let entries = places::name(gather().await).await;
    if READS.get() != turn {
       return;
    }
@@ -383,6 +454,21 @@ impl Plugin for DraftNavigator {
       )
       .map_err(|err| format!("the message box can't be read: {}", err.name()))?;
       LISTENER.set(Some(listener));
+      // A host without the toolbox's rows has none to add to.
+      let presses = listen(
+         TOOLBOX,
+         Surface::PluginStore.name(),
+         PluginStoreKind::ToolboxPress.name(),
+         "null",
+      );
+      if let Ok(presses) = presses {
+         PRESSES.set(Some(presses));
+         let _ = call(
+            Surface::PluginStore.name(),
+            PluginStoreOp::SetToolbox.name(),
+            "{\"items\":[{\"id\":\"open\",\"label\":\"Open Draft Navigator\"}]}",
+         );
+      }
       match chat_button() {
          Ok(button) => MOUNTED.set(Some(button)),
          Err(err) => write(Level::Warn, &format!("no chat bar button: {}", err.name())),
@@ -415,7 +501,9 @@ impl Plugin for DraftNavigator {
    }
 
    async fn surface_event(tag: u32, _area: String, _kind: String, payload: String) {
-      if tag == DRAFT && follow(&payload).await && SHOWN.with_borrow(Option::is_some) {
+      if tag == TOOLBOX {
+         open().await;
+      } else if tag == DRAFT && follow(&payload).await && SHOWN.with_borrow(Option::is_some) {
          refresh().await;
       }
    }

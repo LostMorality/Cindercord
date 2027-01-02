@@ -88,10 +88,12 @@ enum Quick {
    Flip(&'static str, &'static str),
 }
 
+type QuickActions = (&'static str, &'static str, &'static [(&'static str, Quick)]);
+
 /// The quick actions Equicord's plugins add to the toolbox: the plugin here
 /// (lowercase, letters and digits only), the one of Equicord's that adds them,
 /// and each as `(label, what it does)`.
-const QUICK: [(&str, &str, &[(&str, Quick)]); 9] = [
+const QUICK: [QuickActions; 9] = [
    ("globalbadges", "BadgeAPI", &[(
       "Refetch Badges",
       Quick::Press("refetch"),
@@ -140,15 +142,15 @@ const QUICK: [(&str, &str, &[(&str, Quick)]); 9] = [
 /// get a submenu each.
 const QUICK_INLINE: usize = 5;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum View {
    Root,
    Themes,
    QuickCss,
    Plugins,
    Plugin(usize),
-   /// The quick actions of the plugin at this place in `QUICK`.
-   Quick(usize),
+   /// The quick actions of the plugin with this name.
+   Quick(String),
 }
 
 /// What a row of the view showing does.
@@ -196,6 +198,53 @@ enum Action {
    },
    /// Presses the button of plugin `plugin` in the app header.
    PressHeader(String),
+   /// Presses row `id` that plugin `plugin` brought.
+   Row {
+      plugin: String,
+      id:     String,
+   },
+   /// The radio rows of plugin `plugin`, each with its id as its value.
+   Rows(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowKind {
+   Button,
+   Check,
+   Radio,
+}
+
+/// A row a plugin brought to the toolbox. One with `children` holds them in a
+/// submenu.
+struct Row {
+   id:       String,
+   label:    String,
+   kind:     RowKind,
+   on:       bool,
+   children: Vec<Self>,
+}
+
+impl Row {
+   fn all(list: Option<Value>) -> Vec<Self> {
+      list
+         .map(|list| list.items())
+         .unwrap_or_default()
+         .into_iter()
+         .filter_map(|item| {
+            Some(Self {
+               id:       item.get("id")?.text()?,
+               label:    item.get("label")?.text()?,
+               kind:     match item.get("kind").and_then(|kind| kind.text()).as_deref() {
+                  Some("check") => RowKind::Check,
+                  Some("radio") => RowKind::Radio,
+                  _ => RowKind::Button,
+               },
+               on:       item.get("checked").and_then(|on| on.boolean()) == Some(true),
+               children: Self::all(item.get("children")),
+            })
+         })
+         .collect()
+   }
 }
 
 #[derive(Clone)]
@@ -464,19 +513,49 @@ impl Built {
 
 /// The quick actions of a plugin that is on.
 struct QuickGroup {
-   /// Its place in `QUICK`.
-   at:     usize,
    /// The plugin's name here.
    plugin: String,
-   shown:  &'static str,
-   rows:   &'static [(&'static str, Quick)],
+   shown:  String,
+   rows:   QuickRows,
+}
+
+enum QuickRows {
+   Known(&'static [(&'static str, Quick)]),
+   Brought(Vec<Row>),
+}
+
+/// The rows plugins bring themselves, which a host before them has none of.
+fn brought_groups() -> Vec<QuickGroup> {
+   let Ok(answer) = call(
+      Surface::PluginStore.name(),
+      PluginStoreOp::Toolbox.name(),
+      "{}",
+   ) else {
+      return Vec::new();
+   };
+   Value::parse(&answer)
+      .map(|list| list.items())
+      .unwrap_or_default()
+      .into_iter()
+      .filter_map(|item| {
+         let plugin = item.get("plugin")?.text()?;
+         let rows = Row::all(item.get("items"));
+         (!rows.is_empty()).then(|| {
+            QuickGroup {
+               shown: shown_name(&item, &plugin),
+               plugin,
+               rows: QuickRows::Brought(rows),
+            }
+         })
+      })
+      .collect()
 }
 
 fn quick_groups() -> Vec<QuickGroup> {
    let Ok(list) = store(PluginStoreOp::List, "{}") else {
       return Vec::new();
    };
-   let mut groups = Vec::new();
+   let mut groups = brought_groups();
    for item in list.items() {
       let Some(name) = item.get("name").and_then(|name| name.text()) else {
          continue;
@@ -488,20 +567,24 @@ fn quick_groups() -> Vec<QuickGroup> {
       {
          continue;
       }
-      let squashed = squash(&name);
-      for (at, (_, shown, rows)) in QUICK
+      if groups
          .iter()
-         .enumerate()
-         .filter(|(_, (plugin, ..))| *plugin == squashed)
+         .any(|group| group.plugin == name && matches!(group.rows, QuickRows::Brought(_)))
+      {
+         continue;
+      }
+      let squashed = squash(&name);
+      for (_, shown, rows) in QUICK
+         .iter()
+         .filter(|(plugin, ..)| *plugin == squashed)
       {
          if *shown == "SaveFavoriteGIFs" && hides_row(&name) {
             continue;
          }
          groups.push(QuickGroup {
-            at,
             plugin: name.clone(),
-            shown: *shown,
-            rows: *rows,
+            shown: (*shown).to_owned(),
+            rows: QuickRows::Known(rows),
          });
       }
    }
@@ -539,7 +622,7 @@ fn build_quick(body: &Node, built: &mut Built, menu: bool) -> Result<(), UiError
    if groups.len() <= QUICK_INLINE {
       for group in &groups {
          body.insert(&divider()?, None);
-         build_quick_group(body, built, group)?;
+         build_quick_group(body, built, group, menu)?;
       }
       return Ok(());
    }
@@ -547,19 +630,104 @@ fn build_quick(body: &Node, built: &mut Built, menu: bool) -> Result<(), UiError
    for group in &groups {
       if menu {
          let (tag, _) = built.tag(Action::OpenSettings(group.plugin.clone()));
-         let held = submenu(tag, group.shown)?;
-         build_quick_group(&held, built, group)?;
+         let held = submenu(tag, &group.shown)?;
+         build_quick_group(&held, built, group, menu)?;
          body.insert(&held, None);
       } else {
-         built.submenu(body, group.shown, View::Quick(group.at))?;
+         built.submenu(body, &group.shown, View::Quick(group.plugin.clone()))?;
       }
    }
    Ok(())
 }
 
-fn build_quick_group(body: &Node, built: &mut Built, group: &QuickGroup) -> Result<(), UiError> {
-   body.insert(&text(group.shown, TextStyle::Muted)?, None);
-   for (label, quick) in group.rows {
+/// `rows` that `plugin` brought. A submenu of a `menu` shows beside it, one of
+/// a page below its name.
+fn build_rows(
+   body: &Node,
+   built: &mut Built,
+   plugin: &str,
+   rows: &[Row],
+   menu: bool,
+) -> Result<(), UiError> {
+   let mut rest = rows;
+   while let Some((row, after)) = rest.split_first() {
+      let radios = rest
+         .iter()
+         .take_while(|row| row.kind == RowKind::Radio && row.children.is_empty())
+         .count();
+      if radios > 0 {
+         let (group, after) = rest.split_at(radios);
+         build_radio_rows(body, built, plugin, group)?;
+         rest = after;
+         continue;
+      }
+      rest = after;
+      let press = Action::Row {
+         plugin: plugin.to_owned(),
+         id:     row.id.clone(),
+      };
+      if row.children.is_empty() {
+         if row.kind == RowKind::Check {
+            built.check(body, &row.label, row.on, press)?;
+         } else {
+            built.row(body, &row.label, press)?;
+         }
+      } else if menu {
+         let held = submenu(TAG_INERT, &row.label)?;
+         build_rows(&held, built, plugin, &row.children, menu)?;
+         body.insert(&held, None);
+      } else {
+         body.insert(&text(row.label.clone(), TextStyle::Muted)?, None);
+         build_rows(body, built, plugin, &row.children, menu)?;
+      }
+   }
+   Ok(())
+}
+
+fn build_radio_rows(
+   body: &Node,
+   built: &mut Built,
+   plugin: &str,
+   rows: &[Row],
+) -> Result<(), UiError> {
+   let (tag, _) = built.tag(Action::Rows(plugin.to_owned()));
+   let radio = Node::create_radio(tag, &Select {
+      entries:  rows
+         .iter()
+         .map(|row| {
+            SelectEntry {
+               value: row.id.clone(),
+               label: row.label.clone(),
+            }
+         })
+         .collect(),
+      selected: rows.iter().find(|row| row.on).map(|row| row.id.clone()),
+   });
+   if let Ok(radio) = radio {
+      body.insert(&radio, None);
+      return Ok(());
+   }
+   for row in rows {
+      built.check(body, &row.label, row.on, Action::Row {
+         plugin: plugin.to_owned(),
+         id:     row.id.clone(),
+      })?;
+   }
+   Ok(())
+}
+
+fn build_quick_group(
+   body: &Node,
+   built: &mut Built,
+   group: &QuickGroup,
+   menu: bool,
+) -> Result<(), UiError> {
+   body.insert(&text(group.shown.clone(), TextStyle::Muted)?, None);
+   let rows = match &group.rows {
+      QuickRows::Known(rows) => *rows,
+      QuickRows::Brought(rows) => return build_rows(body, built, &group.plugin, rows, menu),
+   };
+   for (label, quick) in rows {
       let plugin = group.plugin.clone();
       match *quick {
          Quick::Press(key) => {
@@ -578,7 +746,7 @@ fn build_quick_group(body: &Node, built: &mut Built, group: &QuickGroup) -> Resu
          },
          Quick::Flip(key, while_on) => {
             let on = switched_on(&plugin, key);
-            built.row(body, if on { while_on } else { *label }, Action::Flip {
+            built.row(body, if on { while_on } else { label }, Action::Flip {
                plugin,
                key: key.to_owned(),
                on: !on,
@@ -927,10 +1095,10 @@ fn show(view: View) -> Result<(), String> {
       View::Root => build_root(&body, &mut built)?,
       View::Themes => themes = Some(build_themes(&body, &mut built)?),
       View::QuickCss => css = Some(build_quick_css(&body, &mut built)?),
-      View::Quick(at) => {
+      View::Quick(ref plugin) => {
          built.back(&body, View::Root)?;
-         if let Some(group) = quick_groups().iter().find(|group| group.at == at) {
-            build_quick_group(&body, &mut built, group)?;
+         if let Some(group) = quick_groups().iter().find(|group| group.plugin == *plugin) {
+            build_quick_group(&body, &mut built, group, false)?;
          }
       },
       View::Plugins => build_plugins(&body, &mut built, &entries, &query)?,
@@ -1354,6 +1522,18 @@ fn press(plugin: &str, by: &str, button: &str) {
    }
 }
 
+/// Presses row `id` that `plugin` brought.
+fn press_row(plugin: &str, id: &str) {
+   let args = format!(
+      "{{\"plugin\":{},\"id\":{}}}",
+      json_string(plugin),
+      json_string(id)
+   );
+   if let Err(err) = store(PluginStoreOp::PressToolbox, &args) {
+      toast(&format!("{plugin}: {err}"));
+   }
+}
+
 fn act(index: usize, on: Option<bool>) {
    let Some(action) = STATE.with_borrow(|state| state.actions.get(index).cloned()) else {
       return;
@@ -1390,6 +1570,12 @@ fn act(index: usize, on: Option<bool>) {
       ) => pick(entry, option, choice),
       (Action::OpenSettings(name), None) => open_plugin_settings(&name),
       (Action::Press { plugin, key }, None) => press(&plugin, "key", &key),
+      (Action::Row { plugin, id }, on) => {
+         if on.is_none() {
+            close();
+         }
+         press_row(&plugin, &id);
+      },
       (Action::PressHeader(plugin), None) => press(&plugin, "slot", "header-actions"),
       (Action::Flip { plugin, key, on }, None) => {
          close();
@@ -1470,6 +1656,16 @@ impl Plugin for EquicordToolbox {
          (tag, Event::Press) if tag >= TAG_ACTIONS => act((tag - TAG_ACTIONS) as usize, None),
          (tag, Event::Input(value)) if tag >= TAG_ACTIONS => {
             let index = (tag - TAG_ACTIONS) as usize;
+            let brought = STATE.with_borrow(|state| {
+               match state.actions.get(index) {
+                  Some(Action::Rows(plugin)) => Some(plugin.clone()),
+                  _ => None,
+               }
+            });
+            if let Some(plugin) = brought {
+               press_row(&plugin, &value);
+               return;
+            }
             let slid = STATE.with_borrow(|state| {
                match state.actions.get(index) {
                   Some(Action::Slide { plugin, key }) => Some((plugin.clone(), key.clone())),

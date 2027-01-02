@@ -234,3 +234,38 @@ scenario!(
       assert!(!app.page().texts().contains(&"of the second"));
    }
 );
+
+scenario!(
+   opens_from_the_toolbox,
+   offers = Surface::Composer,
+   |app| {
+      assert_eq!(app.toolbox()[0]["label"], "Open Draft Navigator");
+      app.press_toolbox("open");
+      assert_eq!(app.page().title(), "Draft Navigator");
+   }
+);
+
+scenario!(
+   discords_own_drafts_are_listed_too,
+   offers = Surface::Composer,
+   |app| {
+      let server = app.server();
+      let (seen, kept) = (server.channel(), server.channel());
+      app.keeps_draft(kept.id(), 0, &"word ".repeat(200), 1_000);
+      app.keeps_draft(kept.id(), 2, "of a new thread", 3_000);
+      app.keeps_draft(seen.id(), 0, "an older text", 2_000);
+      hold(app, seen.id(), "what the box holds");
+      open(app);
+      let start = format!("{}\u{2026}", "word ".repeat(100));
+      let page = app.page();
+      let texts = page.texts();
+      assert_eq!(texts[0], "2 drafts");
+      assert!(texts.contains(&start.as_str()), "{texts:?}");
+      assert!(texts.contains(&"what the box holds"));
+      assert_eq!(App::has_line_limit(&page, &start), Some(3));
+
+      // Sent, which Discord's cache doesn't know of yet.
+      hold(app, seen.id(), "");
+      assert_eq!(app.page().texts()[0], "1 draft");
+   }
+);

@@ -251,6 +251,68 @@ pub fn focus(ix: &Index<'_>) -> Found<RichTextFocus> {
    })
 }
 
+/// Where an element's `Interactivity` keeps the focus it follows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct FollowedFocus {
+   /// `Interactivity::tracked_focus_handle`, whose `FocusHandle` opens with
+   /// its 8-byte `FocusId`.
+   pub handle: usize,
+   /// The handle's `tab_stop`, which reads [`Self::NONE`] without a handle.
+   pub tag:    usize,
+}
+
+impl FollowedFocus {
+   pub const NONE: u8 = 2;
+}
+
+/// `Interactivity::prepaint` asks whether its handle has the window's focus.
+///
+/// Past the test for a handle it reads both halves of that one's id, and
+/// the window's `focused`, each through an argument of its own.
+pub fn followed(ix: &Index<'_>, focused: usize) -> Found<FollowedFocus> {
+   if !matches!(ix.isa, Isa::X86_64 { .. }) {
+      return Err("an element's focus needs x86-64 code".into());
+   }
+   let focused = isize::try_from(focused).map_err(|err| err.to_string())?;
+   let mut found = Vec::new();
+   for func in ix.source("div.rs").iter() {
+      let mut halves = Vec::new();
+      let mut tags = Vec::new();
+      trace(ix, &func.steps(), |step, regs| {
+         let (base, offset, list) = match step.op {
+            Op::Load { base, offset, size: 4, .. } => (base, offset, &mut halves),
+            Op::CmpMem { base, offset, size: 1, value }
+               if value == u64::from(FollowedFocus::NONE) =>
+            {
+               (base, offset, &mut tags)
+            },
+            _ => return,
+         };
+         if let Expr::Arg(owner) = regs.get(base) {
+            list.push((owner, offset));
+         }
+      });
+      let windows = halves
+         .iter()
+         .filter(|(_, offset)| *offset == focused)
+         .map(|(owner, _)| *owner)
+         .collect::<Vec<_>>();
+      found.extend(tags.iter().filter_map(|&(owner, tag)| {
+         let handle = tag - 0x18;
+         let reads = |offset| halves.contains(&(owner, offset));
+         (windows.iter().any(|window| *window != owner) && reads(handle) && reads(handle + 4))
+            .then(|| {
+               Some(FollowedFocus {
+                  handle: usize::try_from(handle).ok()?,
+                  tag:    usize::try_from(tag).ok()?,
+               })
+            })
+            .flatten()
+      }));
+   }
+   unique(found, "an element's followed focus handle")
+}
+
 /// A call to `target` cloning the `&WeakEntity` the captures in the first
 /// parameter hold, as `(offset in the captures, target, the clone's source
 /// argument)`. arm64 returns the clone through x8, so its source comes first.

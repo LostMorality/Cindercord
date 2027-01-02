@@ -6,9 +6,11 @@ use crate::{
    CHANGES_LIMIT,
    Change,
    Entry,
+   ToJson as _,
    UNUSED_AUTHOR_FIELDS,
    UNUSED_FIELDS,
    rows::sent,
+   still_gone,
    sunbird::plugin::json::{
       Kind,
       Value,
@@ -112,6 +114,13 @@ fn rename(value: &Value, old: &str, new: &str) {
 /// ones Discord sends.
 fn restored(message: &Value) -> Option<Value> {
    let copy = Value::parse(&message.to_text())?;
+   if copy.get("attachments").is_some() {
+      let attachments = list(&copy, "attachments");
+      for attachment in &attachments {
+         attachment.remove("deleted");
+      }
+      copy.set("attachments", &attachments.to_json());
+   }
    for (old, new) in [
       ("editedTimestamp", "edited_timestamp"),
       ("mentionEveryone", "mention_everyone"),
@@ -225,6 +234,15 @@ fn entry(record: &Value) -> Option<(u64, Entry)> {
          .map(|message| files(&list(message, "attachments")))
          .unwrap_or_default()
    };
+   // The original marks those an edit took off in the message.
+   let gone = message
+      .as_ref()
+      .map(|message| list(message, "attachments"))
+      .unwrap_or_default()
+      .iter()
+      .filter(|file| file.get("deleted").and_then(|on| on.boolean()) == Some(true))
+      .filter_map(|file| id(file, "id"))
+      .collect::<Vec<_>>();
    let guild = id(record, "guild_id").or_else(|| {
       let message = message.as_ref()?;
       id(message, "guildId").or_else(|| id(message, "guild_id"))
@@ -233,6 +251,7 @@ fn entry(record: &Value) -> Option<(u64, Entry)> {
       content: text(record, "content")
          .or_else(|| text(message.as_ref()?, "content"))
          .unwrap_or_default(),
+      gone: still_gone(&gone, &attachments),
       attachments,
       changes,
       deleted_at,

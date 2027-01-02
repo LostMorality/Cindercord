@@ -5,6 +5,7 @@
 #[cfg(desktop_locators)] pub mod autocomplete;
 #[cfg(desktop_locators)] pub mod autocomplete_surface;
 #[cfg(desktop_locators)] pub mod badge;
+#[cfg(desktop_locators)] pub mod badge_window;
 #[cfg(desktop_locators)] pub mod blocked_users;
 #[cfg(desktop_locators)] pub mod build_expiry;
 #[cfg(desktop_locators)] pub mod call_grid;
@@ -28,11 +29,14 @@
 #[cfg(desktop_locators)] pub mod embed_script;
 #[cfg(desktop_locators)] pub mod favorite_media;
 #[cfg(desktop_locators)] pub mod fields;
+#[cfg(desktop_locators)] pub mod file_card;
 #[cfg(desktop_locators)] pub mod floor_relative_time;
 #[cfg(desktop_locators)] pub mod folder_icon;
 #[cfg(desktop_locators)] pub mod folder_toggle;
 #[cfg(desktop_locators)] pub mod folds;
 #[cfg(desktop_locators)] pub mod forward;
+#[cfg(desktop_locators)] pub mod forward_dialog;
+#[cfg(desktop_locators)] pub mod forward_footer;
 #[cfg(desktop_locators)] pub mod forward_to_self;
 #[cfg(desktop_locators)] pub mod frames;
 #[cfg(desktop_locators)] pub mod games;
@@ -196,6 +200,10 @@ pub mod still_typing_dots;
 #[cfg(desktop_locators)]
 pub mod remove_activity_section;
 #[cfg(desktop_locators)]
+pub mod own_activity_buttons;
+#[cfg(desktop_locators)]
+pub mod user_panel_roll;
+#[cfg(desktop_locators)]
 pub mod remove_channel_suggestions;
 #[cfg(desktop_locators)]
 pub mod channel_rows;
@@ -210,6 +218,8 @@ pub mod menu_places;
 #[cfg(desktop_locators)]
 pub mod menu_row;
 #[cfg(desktop_locators)]
+pub mod more_menus;
+#[cfg(desktop_locators)]
 pub mod avatar_zoom;
 #[cfg(desktop_locators)]
 pub mod max_accounts;
@@ -217,6 +227,10 @@ pub mod max_accounts;
 pub mod profile;
 #[cfg(desktop_locators)]
 pub mod profile_openers;
+#[cfg(desktop_locators)]
+pub mod connection_links;
+#[cfg(desktop_locators)]
+pub mod spell_words;
 #[cfg(desktop_locators)]
 pub mod audio;
 #[cfg(desktop_locators)]
@@ -807,6 +821,30 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "element focus",
+      families: DESKTOP,
+      run:      |ix| {
+         let focus = gpui::composer_input::focus(ix)?;
+         let fields = fields::text_fields(ix)?;
+         hookable(ix, fields.text_input_new)?;
+         gpui::composer_input::followed(ix, focus.focused).map(|found| format!("{found:x?}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "custom status dialog",
+      families: DESKTOP,
+      run:      |ix| {
+         let found = gpui::gpui(ix)?;
+         let layout = gpui_layout::gpui_layouts(ix, &found)?;
+         let modal = modal::modal(ix, found.div_into_any, &layout.div)?;
+         let form = gpui::custom_status::status_form(ix, modal.modal_footer_button)?;
+         hookable(ix, form.render)?;
+         Ok(format!("{form:x?}, footer +{:#x}", modal.layout.footer))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "message header",
       families: DESKTOP,
       run:      |ix| header::message_header(ix).map(|found| format!("{found:x?}")),
@@ -873,6 +911,22 @@ pub const LOCATORS: &[Locator] = &[
             }
             Ok(format!("{shown:x?}"))
          })
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "member name style",
+      families: DESKTOP,
+      run:      |ix| {
+         let row = rows::member_row(ix)?;
+         let rows::MemberName::Builder { copies, .. } = &row.name else {
+            return Ok("rows build no name nodes".to_owned());
+         };
+         std::iter::once(&row.func)
+            .chain(copies)
+            .map(|&func| names::member_style(ix, func).map(|found| format!("{found:x?}")))
+            .collect::<Found<Vec<_>>>()
+            .map(|found| found.join(", "))
       },
    },
    #[cfg(desktop_locators)]
@@ -1058,6 +1112,35 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "user panel roll",
+      families: DESKTOP,
+      run:      user_panel_roll::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "own activity buttons",
+      families: DESKTOP,
+      run:      own_activity_buttons::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "connection links",
+      families: DESKTOP,
+      run:      |ix| hookable(ix, connection_links::connection_links(ix)?.func),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "spellcheck words",
+      families: DESKTOP,
+      run:      |ix| {
+         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
+            return Ok("Windows x86-64 only".to_owned());
+         }
+         spell_words::spell_words(ix).map(|found| format!("{found:x?}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "gif send",
       families: DESKTOP,
       run:      |ix| gif_picker::gif_send(ix).and_then(|func| hookable(ix, func)),
@@ -1119,6 +1202,20 @@ pub const LOCATORS: &[Locator] = &[
       run:      |ix| {
          let found = codecs::codec_list(ix)?;
          Ok(format!("{} {found:x?}", hookable(ix, found.serialize)?))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "forward dialog opener",
+      families: DESKTOP,
+      run:      |ix| {
+         if ix.image.format != phoenix_hook::image::Format::Pe
+            || ix.isa == crate::index::Isa::Aarch64
+         {
+            return Ok("Windows x86-64 only".to_owned());
+         }
+         let found = forward_dialog::opener(ix)?;
+         Ok(format!("{} {found:x?}", hookable(ix, found.func)?))
       },
    },
    #[cfg(desktop_locators)]
@@ -1213,6 +1310,21 @@ pub const LOCATORS: &[Locator] = &[
       run:      |ix| {
          on_role_colors_target(ix, || {
             role_colors::voice_name(ix).map(|found| format!("{found:x?}"))
+         })
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "voice user view",
+      families: DESKTOP,
+      run:      |ix| {
+         on_profiles_target(ix, || {
+            role_colors::voice_view(ix).map(|found| {
+               found.map_or_else(
+                  || "drawn by the row".to_owned(),
+                  |found| format!("{found:x?}"),
+               )
+            })
          })
       },
    },
@@ -1422,6 +1534,16 @@ pub const LOCATORS: &[Locator] = &[
          let item = menu::message_context_menu(ix)?.layout.size;
          let menus = menu::target_menus(ix, item)?;
          menu::user_location(ix, menus.user?.named()).map(|found| format!("{found:x?}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "menu message item drop",
+      families: DESKTOP,
+      run:      |ix| {
+         let item = menu::message_context_menu(ix)?.layout.size;
+         let menus = menu::target_menus(ix, item)?;
+         menu::message_item_drop(ix, &menus).map(|found| format!("{found:#x}"))
       },
    },
    #[cfg(desktop_locators)]
@@ -2229,6 +2351,15 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "user settings theme",
+      families: DESKTOP,
+      run:      |ix| {
+         settings::user_settings_theme(ix, settings::user_settings_set(ix)?)
+            .map(|at| format!("{at:#x}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "running games",
       families: DESKTOP,
       run:      |ix| games::running_games(ix).map(|found| format!("{found:x?}")),
@@ -2920,6 +3051,16 @@ pub const LOCATORS: &[Locator] = &[
       name:     "media viewer zoom",
       families: DESKTOP,
       run:      |ix| on_profiles_target(ix, || hookable(ix, media_viewer::set_zoom(ix)?)),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "media viewer lens source",
+      families: DESKTOP,
+      run:      |ix| {
+         on_profiles_target(ix, || {
+            media_viewer::lens_source(ix).map(|found| format!("{found:x?}"))
+         })
+      },
    },
    #[cfg(desktop_locators)]
    Locator {
@@ -3639,6 +3780,18 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "file card",
+      families: DESKTOP,
+      run:      file_card::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "forwarded footer",
+      families: DESKTOP,
+      run:      forward_footer::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "blocked accounts rows",
       families: DESKTOP,
       run:      blocked_users::probe,
@@ -3732,6 +3885,35 @@ pub const LOCATORS: &[Locator] = &[
       name:     "media viewer menu",
       families: DESKTOP,
       run:      menu_places::probe_viewer,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "badge window",
+      families: DESKTOP,
+      run:      |ix| {
+         if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
+            return Ok("x86-64 only".to_owned());
+         }
+         badge_window::badge_window(ix).map(|window| format!("{window:x?}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "server settings role menu",
+      families: DESKTOP,
+      run:      more_menus::probe_role,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "older emoji picker menu",
+      families: DESKTOP,
+      run:      more_menus::probe_emoji,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "hosted menus",
+      families: DESKTOP,
+      run:      more_menus::probe_hosted,
    },
    #[cfg(desktop_locators)]
    Locator {

@@ -1,10 +1,24 @@
 //! Port of Equicord's EquiTweaks.
 //! https://github.com/Equicord/Equicord/tree/main/src/equicordplugins/equiTweaks
+//!
+//! Two of its options have nothing to switch here: JSON Gateway, as this
+//! client's gateway already speaks JSON, and Enable Auto Correct, whose
+//! browser correction Discord's own message box has none of.
 
-use std::cell::RefCell;
+use std::cell::{
+   Cell,
+   RefCell,
+};
 
 use exports::sunbird::plugin::messages_handler;
 use sunbird::plugin::{
+   commands::{
+      Command,
+      CommandShape,
+      Invocation,
+      Outcome,
+      declare_command,
+   },
    discord::{
       Endpoint,
       Interceptor,
@@ -13,9 +27,16 @@ use sunbird::plugin::{
       Request,
       Response,
       Route,
+      get,
    },
-   discord_write::intercept_responses,
+   discord_write::{
+      Write,
+      WriteMethod,
+      intercept_responses,
+      send,
+   },
    entities::Body,
+   host::sleep,
    json::{
       Kind,
       Value,
@@ -28,13 +49,27 @@ use sunbird::plugin::{
       SendHook,
       hook_send,
    },
+   rewrite::enqueue,
    sounds::{
       SoundSource,
       names,
       replace,
    },
-   tweaks::Held,
+   surfaces::{
+      Listener,
+      listen,
+   },
+   tweaks::{
+      Held,
+      take,
+   },
    types::Place,
+   ui::current_place,
+};
+use sunbird_sdk::{
+   ComposerKind,
+   Surface,
+   Tweak,
 };
 
 /// Every option is a switch. The native ones hold their tweak while on, which
@@ -61,6 +96,22 @@ struct Options {
       tweak = RemoveActivitySection
    )]
    remove_activity_section:      bool,
+   #[setting(
+      key = "showYourOwnActivityButtons",
+      title = "Show Your Own Activity Buttons",
+      description = "Discord hides your own activity buttons for some reason",
+      default = false,
+      tweak = OwnActivityButtons
+   )]
+   own_activity_buttons:         bool,
+   #[setting(
+      key = "refreshSlashCommands",
+      title = "Refresh Slash Commands",
+      description = "Refreshes Slash Commands to show newly added commands without restarting your \
+                     client.",
+      default = false
+   )]
+   refresh_slash_commands:       bool,
    #[setting(
       key = "forceRoleIcon",
       title = "Force Role Icon",
@@ -146,18 +197,34 @@ struct Options {
       tweak = ShowAllBadges
    )]
    show_all_badges:              bool,
+   #[setting(
+      key = "gifPickerTyping",
+      title = "Gif Picker Typing",
+      description = "Shows you as typing while the GIF picker is open",
+      default = false
+   )]
+   gif_picker_typing:            bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
    Send,
    Onboarding,
+   Refresh,
+   GifPicker,
 }
 
 struct Hooks {
    _send:       SendHook,
    _onboarding: Interceptor,
+   /// Clickable Xbox and Epic Games accounts.
+   _links:      Option<Held>,
 }
+
+/// How often Discord hears of typing again while the GIF picker is open.
+const TYPING_MS: u32 = 8000;
+/// The gateway event that says a server's commands have another version.
+const COMMANDS_CHANGED: &str = "GUILD_APPLICATION_COMMAND_INDEX_UPDATE";
 
 /// Every sound a soundpack plays, and the usual sound it stands in for.
 const PACK_SOUNDS: [(&str, &str); 25] = [
@@ -192,6 +259,93 @@ thread_local! {
    /// The soundpack sounds playing as the usual ones, given back when dropped.
    static CLASSIC: RefCell<Vec<Held>> = const { RefCell::new(Vec::new()) };
    static HOOKS: RefCell<Option<Hooks>> = const { RefCell::new(None) };
+   static REFRESH: RefCell<Option<Command>> = const { RefCell::new(None) };
+   static PICKER: RefCell<Option<Listener>> = const { RefCell::new(None) };
+   /// Counts the GIF picker's openings and closings, so typing stops with the
+   /// one it began for.
+   static OPENED: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Has /refresh-commands while `on`.
+fn sync_refresh(on: bool) {
+   if !on {
+      REFRESH.set(None);
+      return;
+   }
+   if REFRESH.with_borrow(Option::is_some) {
+      return;
+   }
+   match declare_command(
+      Hook::Refresh.into(),
+      "refresh-commands",
+      "Refresh Slash Commands",
+      None,
+      &CommandShape::Options(Vec::new()),
+   ) {
+      Ok(command) => REFRESH.set(Some(command)),
+      Err(err) => write(Level::Warn, &format!("no /refresh-commands: {err:?}")),
+   }
+}
+
+/// Hears of the GIF picker while `on`.
+fn sync_picker(on: bool) {
+   OPENED.set(OPENED.get() + 1);
+   if !on {
+      PICKER.set(None);
+      return;
+   }
+   if PICKER.with_borrow(Option::is_some) {
+      return;
+   }
+   match listen(
+      Hook::GifPicker.into(),
+      Surface::Composer.name(),
+      ComposerKind::GifPicker.name(),
+      "null",
+   ) {
+      Ok(listener) => PICKER.set(Some(listener)),
+      Err(err) => write(Level::Warn, &format!("no typing in the GIF picker: {}", err.name())),
+   }
+}
+
+/// Shows the user as typing in `channel` until the picker of `opening` goes.
+async fn keep_typing(channel: u64, opening: u64) {
+   while OPENED.get() == opening {
+      let typing = Write {
+         method: WriteMethod::Post,
+         path:   format!("/channels/{channel}/typing"),
+         body:   None,
+      };
+      if let Err(err) = send(typing).await {
+         write(Level::Info, &format!("typing in {channel}: {err:?}"));
+      }
+      sleep(TYPING_MS).await;
+   }
+}
+
+/// Tells Discord the version its server's commands have by now, so it loads
+/// them again where its own are older.
+async fn refresh_commands(guild: u64) -> Result<(), String> {
+   let answer = get(format!("/guilds/{guild}/application-command-index"))
+      .await
+      .map_err(|err| format!("{err:?}"))?;
+   if !(200..300).contains(&answer.status) {
+      return Err(format!("Discord answered {}", answer.status));
+   }
+   let version = Value::parse(&answer.body)
+      .and_then(|index| {
+         let version = index.get("version")?;
+         version
+            .text()
+            .or_else(|| Some(version.unsigned()?.to_string()))
+      })
+      .filter(|version| !version.is_empty() && version.bytes().all(|byte| byte.is_ascii_digit()))
+      .ok_or("the commands came without a version")?;
+   enqueue(
+      COMMANDS_CHANGED,
+      &format!(r#"{{"guild_id":"{guild}","version":"{version}"}}"#),
+   )
+   .map_err(|err| format!("{err:?}"))
 }
 
 /// Has every soundpack sound this build bundles play as the usual one while
@@ -262,7 +416,7 @@ struct EquiTweaks;
 #[sunbird_sdk::plugin(
    platform: "desktop",
    settings: Options,
-   grants: [discord_write, messages],
+   grants: [discord_write, gateway, messages, rewrite, surfaces],
    description: "A collection of small tweaks and fixes for Discord.",
    version: "1.0.4",
    min_sunbird: "2026.12.20.1823",
@@ -281,14 +435,59 @@ impl Plugin for EquiTweaks {
       HOOKS.set(Some(Hooks {
          _send:       hook_send(Hook::Send.into()),
          _onboarding: onboarding,
+         _links:      take(Tweak::ConnectionLinks.name())
+            .inspect_err(|err| {
+               write(
+                  Level::Info,
+                  &format!("Xbox and Epic Games accounts stay plain: {}", err.name()),
+               );
+            })
+            .ok(),
       }));
-      sync_soundpack(Options::load().no_holiday_notifications);
+      let options = Options::load();
+      sync_soundpack(options.no_holiday_notifications);
+      sync_refresh(options.refresh_slash_commands);
+      sync_picker(options.gif_picker_typing);
       Ok(())
    }
 
    async fn setting_changed(key: OptionsKey, options: Options) {
-      if key == OptionsKey::NoHolidayNotifications {
-         sync_soundpack(options.no_holiday_notifications);
+      match key {
+         OptionsKey::NoHolidayNotifications => sync_soundpack(options.no_holiday_notifications),
+         OptionsKey::RefreshSlashCommands => sync_refresh(options.refresh_slash_commands),
+         OptionsKey::GifPickerTyping => sync_picker(options.gif_picker_typing),
+         _ => {},
+      }
+   }
+
+   async fn invoked(_tag: Hook, _invocation: Invocation, place: Place) -> Outcome {
+      let refreshed = match place.guild {
+         Some(guild) => refresh_commands(guild).await,
+         None => Err("only a server's commands can be refreshed".to_owned()),
+      };
+      Outcome::Reply(match refreshed {
+         Ok(()) => "Slash Commands refreshed successfully.".to_owned(),
+         Err(err) => {
+            write(
+               Level::Error,
+               &format!("[refreshSlashCommands] Failed to refresh commands: {err}"),
+            );
+            "Failed to refresh commands. Check console for details.".to_owned()
+         },
+      })
+   }
+
+   async fn surface_event(tag: Hook, _area: String, _kind: String, payload: String) {
+      if tag != Hook::GifPicker {
+         return;
+      }
+      let opening = OPENED.get() + 1;
+      OPENED.set(opening);
+      let open = Value::parse(&payload).and_then(|payload| payload.get("open")?.boolean());
+      if open == Some(true)
+         && let Some(channel) = current_place().channel
+      {
+         keep_typing(channel, opening).await;
       }
    }
 

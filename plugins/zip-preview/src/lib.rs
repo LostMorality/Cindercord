@@ -2,6 +2,7 @@
 //! https://github.com/Equicord/Equicord/tree/main/src/equicordplugins/zipPreview
 
 mod archive;
+mod card;
 mod dialog;
 
 use std::{
@@ -45,6 +46,8 @@ use sunbird::plugin::{
 };
 use sunbird_sdk::{
    Decoration,
+   DecorationPart,
+   DecorationParts,
    DecorationsOp,
    Detail,
    PieceDetail,
@@ -73,7 +76,7 @@ const FOLDER: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 
 const DOWN: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5.3 9.3a1 1 0 0 1 1.4 0l5.3 5.29 5.3-5.3a1 1 0 1 1 1.4 1.42l-6 6a1 1 0 0 1-1.4 0l-6-6a1 1 0 0 1 0-1.42Z"/></svg>"#;
 const UP: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5.3 14.7a1 1 0 0 0 1.4 0l5.3-5.29 5.3 5.3a1 1 0 1 0 1.4-1.42l-6-6a1 1 0 0 0-1.4 0l-6 6a1 1 0 0 0 0 1.42Z"/></svg>"#;
 
-#[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Hook {
    Card,
    Click,
@@ -83,6 +86,53 @@ enum Hook {
    Copy,
    Download,
    Still,
+   Mount,
+   /// Something to press in a card.
+   Slot(u32),
+}
+
+impl Hook {
+   const PLAIN: [Self; 9] = [
+      Self::Card,
+      Self::Click,
+      Self::Load,
+      Self::Window,
+      Self::NextWindow,
+      Self::Copy,
+      Self::Download,
+      Self::Still,
+      Self::Mount,
+   ];
+   /// How many slots have tags of their own.
+   const SLOTS: u32 = u32::MAX - 9;
+}
+
+impl From<Hook> for u32 {
+   fn from(hook: Hook) -> Self {
+      match hook {
+         Hook::Card => 0,
+         Hook::Click => 1,
+         Hook::Load => 2,
+         Hook::Window => 3,
+         Hook::NextWindow => 4,
+         Hook::Copy => 5,
+         Hook::Download => 6,
+         Hook::Still => 7,
+         Hook::Mount => 8,
+         Hook::Slot(slot) => 9 + slot,
+      }
+   }
+}
+
+impl TryFrom<u32> for Hook {
+   type Error = ();
+
+   fn try_from(tag: u32) -> Result<Self, ()> {
+      Ok(match tag.checked_sub(9) {
+         Some(slot) => Self::Slot(slot),
+         None => Self::PLAIN[tag as usize],
+      })
+   }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,6 +179,8 @@ struct Previews {
    shown: HashMap<(u64, usize), Shown>,
    /// Addresses to load.
    asked: Vec<String>,
+   /// By message, the ids and addresses of ZIPs whose cards get a preview.
+   cards: HashMap<u64, Vec<(u64, String)>>,
 }
 
 struct Held {
@@ -149,13 +201,25 @@ fn is_zip(name: &str) -> bool {
       .is_some_and(|end| end.eq_ignore_ascii_case(".zip"))
 }
 
-/// The name and address of each ZIP on `message` and on what it forwards.
-fn zips_of(message: &Message) -> Vec<(String, String)> {
+struct ZipFile {
+   id:   Option<u64>,
+   name: String,
+   url:  String,
+}
+
+/// Each ZIP on `message` and on what it forwards.
+fn zips_of(message: &Message) -> Vec<ZipFile> {
    let of = |attachments: Vec<Attachment>| {
       attachments.into_iter().filter_map(|file| {
          let name = file.filename().or_else(|| file.title())?;
          let url = file.url().or_else(|| file.proxy_url())?;
-         is_zip(&name).then_some((name, url))
+         is_zip(&name).then(|| {
+            ZipFile {
+               id: file.id(),
+               name,
+               url,
+            }
+         })
       })
    };
    of(message.attachments())
@@ -627,7 +691,19 @@ impl Drawing {
    }
 }
 
+/// Whether previews go in the files' own cards.
+fn in_cards() -> bool {
+   !card::refused()
+      && call(
+         Surface::Decorations.name(),
+         DecorationsOp::Supports.name(),
+         "null",
+      )
+      .is_ok_and(|parts| DecorationParts::new(parts).has(DecorationPart::FileCards))
+}
+
 fn redraw(message: u64) {
+   card::refresh(message);
    HELD.with_borrow(|held| {
       if let Some(held) = held {
          held.card.invalidate(Some(message));
@@ -674,6 +750,30 @@ fn open_file(message: u64, at: usize, file: usize) {
    }
 }
 
+async fn press_card(slot: u32) {
+   let Some((message, at, press)) = card::pressed(slot) else {
+      return;
+   };
+   match press {
+      card::Press::Toggle => {
+         let loads = PREVIEWS.with_borrow_mut(|previews| {
+            let (_, url) = previews.cards.get(&message)?.get(at)?.clone();
+            Some(previews.toggle(message, at, url))
+         });
+         if loads == Some(true) {
+            defer(Hook::Load.into(), message);
+         }
+         redraw(message);
+         card::settle(&[message]).await;
+      },
+      card::Press::Go(path) => {
+         PREVIEWS.with_borrow_mut(|previews| previews.go(message, at, path));
+         redraw(message);
+      },
+      card::Press::File(file) => open_file(message, at, file),
+   }
+}
+
 struct ZipPreview;
 
 #[sunbird_sdk::plugin(
@@ -707,9 +807,25 @@ impl Plugin for ZipPreview {
       if zips.is_empty() {
          return None;
       }
+      if in_cards()
+         && let Some(files) = zips
+            .iter()
+            .map(|zip| Some((zip.id?, zip.url.clone())))
+            .collect::<Option<Vec<_>>>()
+      {
+         let new = PREVIEWS.with_borrow_mut(|previews| {
+            let known = previews.cards.get(&id) == Some(&files);
+            previews.cards.insert(id, files);
+            !known
+         });
+         if new {
+            defer(Hook::Mount.into(), id);
+         }
+         return None;
+      }
       let mut drawing = Drawing::default();
       PREVIEWS.with_borrow(|previews| {
-         for (at, (name, url)) in zips.iter().enumerate() {
+         for (at, ZipFile { name, url, .. }) in zips.iter().enumerate() {
             let shown = previews
                .shown
                .get(&(id, at))
@@ -747,7 +863,7 @@ impl Plugin for ZipPreview {
       let row = number();
       match (what, row) {
          ("toggle", _) => {
-            let Some((_, url)) = zips_of(message).into_iter().nth(at) else {
+            let Some(ZipFile { url, .. }) = zips_of(message).into_iter().nth(at) else {
                return false;
             };
             if PREVIEWS.with_borrow_mut(|previews| previews.toggle(id, at, url)) {
@@ -793,7 +909,19 @@ impl Plugin for ZipPreview {
       true
    }
 
-   async fn deferred(_tag: Hook, _id: u64) {
+   async fn deferred(tag: Hook, id: u64) {
+      if tag == Hook::Mount {
+         let files = PREVIEWS.with_borrow(|previews| previews.cards.get(&id).cloned());
+         let shown = files
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+            .all(|(at, (file, url))| card::show((id, at), *file, url));
+         if !shown {
+            redraw(id);
+         }
+         return;
+      }
       let Some(url) = PREVIEWS.with_borrow_mut(|previews| previews.asked.pop()) else {
          return;
       };
@@ -816,7 +944,8 @@ impl Plugin for ZipPreview {
          messages.extend(previews.trim());
          messages
       });
-      messages.into_iter().for_each(redraw);
+      messages.iter().copied().for_each(redraw);
+      card::settle(&messages).await;
    }
 
    async fn ui_event(tag: Hook, event: Event, _place: Place) {
@@ -824,6 +953,7 @@ impl Plugin for ZipPreview {
          (Hook::Window | Hook::NextWindow, Event::Dismissed) => dialog::close(tag),
          (Hook::Copy, Event::Press) => dialog::copy_text(),
          (Hook::Download, Event::Press) => dialog::download().await,
+         (Hook::Slot(slot), Event::Press) => press_card(slot).await,
          _ => {},
       }
    }

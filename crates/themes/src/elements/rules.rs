@@ -175,6 +175,17 @@ impl Index {
       self.ending_in(target).next().is_some()
    }
 
+   /// Whether a container rule ends in the ID `name`.
+   #[must_use]
+   pub fn has_name(&self, name: &[u8]) -> bool {
+      self.by_name.contains_key(name)
+   }
+
+   /// Whether one ends in an ID that `is` answers for.
+   pub fn any_name(&self, is: impl Fn(&[u8]) -> bool) -> bool {
+      self.by_name.keys().any(|name| is(name))
+   }
+
    #[must_use]
    pub fn has_containers(&self) -> bool {
       !self.by_name.is_empty() || !self.patterns.is_empty()
@@ -195,6 +206,9 @@ mod tests {
       assert_eq!(candidates(b"a"), [0, 1, 3, 4]);
       assert_eq!(candidates(b"zzz"), [1, 4]);
       assert_eq!(candidates(b""), [1]);
+      assert!(index.has_name(b"a") && !index.has_name(b"b") && !index.has_name(b"xy"));
+      assert!(index.any_name(|name| name.starts_with(b"c")));
+      assert!(!index.any_name(|name| name.starts_with(b"b")));
    }
 
    #[test]

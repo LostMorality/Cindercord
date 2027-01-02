@@ -1011,7 +1011,7 @@ pub fn wide(text: &str, size: f32) -> f32 {
 }
 
 /// `label` with dots for what does not fit in `room`.
-fn cut(label: &str, size: f32, room: f32) -> String {
+pub fn cut(label: &str, size: f32, room: f32) -> String {
    if wide(label, size) <= room {
       return label.to_owned();
    }

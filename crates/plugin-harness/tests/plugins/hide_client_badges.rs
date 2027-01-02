@@ -88,3 +88,11 @@ scenario!(keeps_only_vencord_and_equicord_contributors, |app| {
 
    assert_eq!(shown(app, app.user()), ["Vencord Contributor", "Nitro"]);
 });
+
+scenario!(shares_whether_to_leave_out_the_donor_lists, |app| {
+   assert_eq!(app.shared("blockDonorLists"), Some(false.into()));
+   app.setting("blockDonorLists").switch(true);
+   assert_eq!(app.shared("blockDonorLists"), Some(true.into()));
+   app.setting("blockDonorLists").switch(false);
+   assert_eq!(app.shared("blockDonorLists"), Some(false.into()));
+});

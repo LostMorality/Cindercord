@@ -1174,8 +1174,14 @@ impl Host {
       choices_path: &Path,
       bundled: BTreeMap<String, Vec<u8>>,
    ) -> Vec<String> {
+      let retired = |name: &str| {
+         crate::js::RETIRED.iter().any(|(old, _)| *old == name) || crate::js::GONE.contains(&name)
+      };
       let mut found = BTreeMap::new();
       for (name, bytes) in bundled {
+         if retired(&name) {
+            continue;
+         }
          let source = self.store_bundled(&bytes);
          lock(&self.bundled).insert(name.clone(), source.clone());
          found.insert(name, Ok((source, bytes)));
@@ -1190,8 +1196,7 @@ impl Host {
             .file_stem()
             .and_then(|stem| stem.to_str())
             .filter(|_| path.extension().is_some_and(|ext| ext == "wasm"))
-            .filter(|name| !crate::js::RETIRED.iter().any(|(old, _)| old == name))
-            .filter(|name| !crate::js::GONE.contains(name))
+            .filter(|name| !retired(name))
             .map(str::to_owned)
          else {
             continue;
@@ -1619,6 +1624,14 @@ pub struct Choices {
    chosen:             BTreeMap<String, Chosen>,
 }
 
+impl Choices {
+   /// A saved setting, before the plugin applies its defaults.
+   #[must_use]
+   pub fn setting(&self, key: &str) -> Option<&Chosen> {
+      self.chosen.get(key)
+   }
+}
+
 #[derive(Default, serde::Deserialize)]
 struct SavedChoices {
    #[serde(default)]
@@ -1848,6 +1861,20 @@ mod platform_tests {
       bytes.push(u8::try_from(section.len()).unwrap());
       bytes.extend(section);
       bytes
+   }
+
+   #[test]
+   fn a_retired_plugin_is_skipped_on_disk_and_in_bundles() {
+      let dir = std::env::temp_dir().join(format!("sunbird-retired-{}", std::process::id()));
+      std::fs::create_dir_all(&dir).unwrap();
+      let host = start(&dir).unwrap();
+      let bytes = foreign_component("retired");
+      std::fs::write(dir.join("friends-since.wasm"), &bytes).unwrap();
+      let bundled = BTreeMap::from([("friends-since".to_owned(), bytes)]);
+      host.load_installed(&dir, &dir.join("plugins.json"), bundled);
+      assert!(host.plugin("friends-since").is_none());
+      assert!(host.bundled("friends-since").is_none());
+      let _ = std::fs::remove_dir_all(dir);
    }
 
    #[test]

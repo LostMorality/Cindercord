@@ -7,10 +7,18 @@
 //! and each following `|` group holds words counted about 10^(L/4), L
 //! dropping by one per group.
 
-use std::collections::{
-   HashMap,
-   HashSet,
+use std::{
+   cmp::Reverse,
+   collections::{
+      HashMap,
+      HashSet,
+   },
 };
+
+/// Words and pairs of words with how often they were written.
+type Learned<'a> = (Vec<(&'a str, u32)>, Vec<(String, u32)>);
+/// Words within a bound with their costs, and completion seeds, by index.
+type Found = (Vec<(usize, f64)>, Vec<(usize, usize, f64)>);
 
 const CORE_WORDS: &str = include_str!("core_words.txt");
 
@@ -511,9 +519,9 @@ impl Engine {
          }
       }
       let tokens: Vec<&str> = CONTRACTIONS.split_whitespace().collect();
-      for pair in tokens.chunks_exact(2) {
-         if let Ok(rank) = pair[0].parse::<usize>() {
-            base.lift(pair[1], at(rank));
+      for [rank, word] in tokens.as_chunks::<2>().0 {
+         if let Ok(rank) = rank.parse::<usize>() {
+            base.lift(word, at(rank));
          }
       }
 
@@ -771,7 +779,7 @@ impl Engine {
             continue;
          }
          // A short consonant-vowel-consonant stem doubles its last letter (stopped, planned), so "stoped" is a typo.
-         if doubling && short_stem(&stem_chars, |c| consonant(c) && !matches!(c, 'w' | 'x' | 'y')) {
+         if doubling && short_stem(&stem_chars, |c| consonant(c) && !matches!(c, 'w'..='y')) {
             continue;
          }
          // truly, duly, basically, publicly: "truely" and "basicly" are typos.
@@ -898,7 +906,7 @@ impl Engine {
    fn prune(&mut self) {
       if self.user_uni.len() > MAX_LEARNED_WORDS {
          let mut all: Vec<(String, u32)> = self.user_uni.drain().collect();
-         all.sort_by(|a, b| b.1.cmp(&a.1));
+         all.sort_by_key(|(_, n)| Reverse(*n));
          all.truncate(MAX_LEARNED_WORDS * 3 / 4);
          self.user_total = all.iter().map(|(_, n)| u64::from(*n)).sum();
          self.user_uni = all.into_iter().collect();
@@ -911,7 +919,7 @@ impl Engine {
             .drain()
             .flat_map(|(prev, next)| next.into_iter().map(move |(word, n)| (prev.clone(), word, n)))
             .collect();
-         all.sort_by(|a, b| b.2.cmp(&a.2));
+         all.sort_by_key(|(_, _, n)| Reverse(*n));
          all.truncate(MAX_LEARNED_PAIRS * 3 / 4);
          self.user_bi_total.clear();
          self.pair_count = 0;
@@ -951,7 +959,7 @@ impl Engine {
    }
 
    /// `(unigrams, bigrams)`, bigrams keyed `"prev word"`.
-   pub fn learned(&self) -> (Vec<(&str, u32)>, Vec<(String, u32)>) {
+   pub fn learned(&self) -> Learned<'_> {
       let words = self.user_uni.iter().map(|(word, n)| (word.as_str(), *n)).collect();
       let pairs = self
          .user_bi
@@ -1139,7 +1147,7 @@ impl Engine {
 
    /// Every dictionary word within `bound`, and the completion seeds, both by
    /// index. Words that start alike share the rows of those letters.
-   fn search(&self, t: &[u8], ins: &[f64], bound: f64, compl: f64) -> (Vec<(usize, f64)>, Vec<(usize, usize, f64)>) {
+   fn search(&self, t: &[u8], ins: &[f64], bound: f64, compl: f64) -> Found {
       let n = t.len();
       let mut hits = Vec::new();
       let mut seeds = Vec::new();

@@ -42,6 +42,7 @@ pub struct Track {
    pub artist:   String,
    pub album:    Option<String>,
    pub cover:    Option<String>,
+   pub url:      Option<String>,
    /// Seconds.
    pub duration: f64,
 }
@@ -53,6 +54,8 @@ pub struct Player {
    pub shuffle: bool,
    /// 0 for off, 1 for everything and 2 for the song.
    pub repeat:  u64,
+   /// In percent, `None` until the player says.
+   pub volume:  Option<f64>,
    position:    f64,
    since:       u64,
 }
@@ -210,6 +213,7 @@ fn track(fields: &Value, track: &Value) -> Track {
       artist,
       album: track.get("album").and_then(|album| text(&album, "title")),
       cover: text(fields, "coverUrl"),
+      url: text(track, "url"),
       duration: if duration > 0.0 {
          duration
       } else {
@@ -257,6 +261,9 @@ fn take(message: &str) -> bool {
       if let Some(shuffle) = fields.get("shuffle").and_then(|on| on.boolean()) {
          player.shuffle = shuffle;
       }
+      if let Some(volume) = fields.get("volume").and_then(|volume| volume.number()) {
+         player.volume = Some(volume);
+      }
       if let Some(repeat) = fields.get("repeatMode").and_then(|mode| mode.unsigned()) {
          player.repeat = repeat;
       }
@@ -297,6 +304,26 @@ pub async fn previous(restarts: bool) {
       r#"{"action":"previous"}"#
    };
    tell(message.to_owned()).await;
+}
+
+/// Shows the song `ms` in, ahead of the player.
+pub fn show_at(ms: u64) {
+   STATE.with_borrow_mut(|state| {
+      state.player.position = ms as f64;
+      state.player.since = now();
+   });
+}
+
+pub async fn seek(ms: u64) {
+   let seconds = ms.saturating_add(500) / 1000;
+   tell(format!(r#"{{"action":"seek","time":{seconds}}}"#)).await;
+}
+
+pub async fn set_volume(percent: u32) {
+   let volume = percent.clamp(1, 100);
+   if tell(format!(r#"{{"action":"volume","volume":{volume}}}"#)).await {
+      STATE.with_borrow_mut(|state| state.player.volume = Some(f64::from(volume)));
+   }
 }
 
 pub async fn repeat() {

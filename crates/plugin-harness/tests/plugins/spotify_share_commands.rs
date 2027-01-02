@@ -6,7 +6,9 @@ use phoenix_runtime::{
    },
 };
 use plugin_harness::{
+   Api,
    App,
+   Method,
    scenario,
 };
 use serde_json::{
@@ -83,4 +85,70 @@ scenario!(says_so_when_the_song_names_no_album, |app| {
    shares(app, "track", "", "https://open.spotify.com/track/track1");
    assert_eq!(app.command("album", ""), CommandOutcome::Nothing);
    assert_eq!(app.command("artist", ""), CommandOutcome::Nothing);
+});
+
+const PLAYER: &str = "https://api.spotify.com/v1/me/player";
+
+/// Links a Spotify account whose player answers `status` and `player`.
+fn connects(app: &App, status: u16, player: &Value) {
+   for (path, body) in [
+      (
+         "/users/@me/connections",
+         json!([
+            {"type": "steam", "id": "1"}, {"type": "spotify", "id": "me", "revoked": false}
+         ]),
+      ),
+      (
+         "/users/@me/connections/spotify/me/access-token",
+         json!({"access_token": "tok"}),
+      ),
+   ] {
+      app.reply_with(
+         Api::Other {
+            method: Method::Get,
+            path:   path.to_owned(),
+         },
+         200,
+         &body,
+      );
+   }
+   app.web(PLAYER, status, player);
+}
+
+fn player(id: &Value, playing: bool) -> Value {
+   json!({
+      "is_playing": playing,
+      "item": {
+         "type": "track",
+         "id": id,
+         "album": {"id": "album2"},
+         "artists": [{"id": "artist3"}, {"id": "artist4"}],
+      },
+   })
+}
+
+scenario!(asks_spotify_before_any_status_is_sent, |app| {
+   connects(app, 200, &player(&json!("track2"), true));
+
+   shares(app, "track", "hi", "hi https://open.spotify.com/track/track2");
+   shares(app, "album", "", "https://open.spotify.com/album/album2");
+   shares(app, "artist", "", "https://open.spotify.com/artist/artist3");
+});
+
+scenario!(a_player_at_rest_or_a_local_file_sends_nothing, |app| {
+   plays(&json!([song()]));
+   connects(app, 200, &player(&json!("track2"), false));
+   assert_eq!(app.command("track", ""), CommandOutcome::Nothing);
+
+   connects(app, 200, &player(&Value::Null, true));
+   assert_eq!(app.command("track", ""), CommandOutcome::Nothing);
+});
+
+scenario!(the_status_stands_in_for_a_player_that_fails, |app| {
+   plays(&json!([song()]));
+   connects(app, 429, &Value::Null);
+
+   shares(app, "track", "", "https://open.spotify.com/track/track1");
+   shares(app, "track", "", "https://open.spotify.com/track/track1");
+   assert_eq!(app.fetched().len(), 1, "Spotify was asked again at once");
 });

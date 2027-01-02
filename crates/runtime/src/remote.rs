@@ -1072,8 +1072,9 @@ impl<'a> From<&'a PluginInfo> for PluginJson<'a> {
    }
 }
 
-/// Whether `url` is a link Discord opens inside its own window: a user, a
-/// channel with an optional message, or the Quests page with an optional quest.
+/// Whether `url` is a link Discord opens inside its own window: a user, the
+/// friends page, a channel with an optional message, or the Quests page with an
+/// optional quest.
 #[must_use]
 pub fn in_app(url: &str) -> bool {
    let id =
@@ -1082,7 +1083,7 @@ pub fn in_app(url: &str) -> bool {
       return false;
    };
    match path.split('/').collect::<Vec<_>>()[..] {
-      ["quest-home"] => true,
+      ["quest-home"] | ["channels", "@me"] => true,
       [quest] if let Some(quest) = quest.strip_prefix("quest-home#") => id(quest),
       ["users", user] => id(user),
       ["channels", guild, channel] => (guild == "@me" || id(guild)) && id(channel),
@@ -1386,6 +1387,7 @@ mod tests {
    fn opens_only_links_inside_discord() {
       for url in [
          "users/1",
+         "channels/@me",
          "channels/@me/2",
          "channels/3/4",
          "channels/3/4/5",

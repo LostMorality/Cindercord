@@ -64,16 +64,13 @@ fn on(role: u64) -> Value {
 scenario!(shows_the_highest_role, |app| {
    let (server, user) = both(app, false);
    let shown = app.decorations(Decoration::AuthorName, user.id());
-   // A header draws no text of a drawing which has an icon.
-   let [shield, label] = &shown[..] else {
-      panic!("the shield and the name: {shown:?}");
-   };
-   let (icon, name) = (&shield.pieces[0], &label.pieces[0]);
-   assert!(name.icons.is_empty());
-   assert_eq!(icon.detail.tooltip.as_deref(), Some("Admin"));
-   assert_eq!(icon.icons[0].color, Some(0xFF12_3456));
-   assert_eq!(name.text, "Admin");
-   assert_eq!(name.detail.tooltip.as_deref(), Some("Admin"));
+   assert_eq!(shown.len(), 1, "one pill: {shown:?}");
+   let piece = &shown[0].pieces[0];
+   assert_eq!((piece.text.as_str(), piece.icons.len()), ("Admin", 1));
+   assert_eq!(piece.icons[0].color, Some(0xFF12_3456));
+   assert_eq!(piece.detail.tooltip.as_deref(), Some("Admin"));
+   assert_eq!(piece.detail.color.as_deref(), Some("text-default"));
+   assert_eq!(shown[0].detail.background.as_deref(), Some("background-mod-strong"));
 
    app.setting("useRoleColor").switch(false);
    let shown = app.decorations(Decoration::AuthorName, user.id());
@@ -87,7 +84,7 @@ scenario!(bots_show_theirs_only_when_asked, |app| {
    let (_, user) = both(app, true);
    assert!(drawn(app, user).is_empty());
    app.setting("showBots").switch(true);
-   assert_eq!(drawn(app, user), ["", "Admin"]);
+   assert_eq!(drawn(app, user), ["Admin"]);
 });
 
 scenario!(a_hidden_role_makes_room_for_the_next, |app| {
@@ -95,7 +92,7 @@ scenario!(a_hidden_role_makes_room_for_the_next, |app| {
    let rows = app.menu_rows("role", &on(ADMIN));
    assert_eq!(rows[0]["label"], "Hide Role in Chat");
    app.press_menu_row("role", &on(ADMIN), &["toggle"]);
-   assert_eq!(drawn(app, user), ["", "Member"]);
+   assert_eq!(drawn(app, user), ["Member"]);
    assert_eq!(
       app.menu_rows("role", &on(ADMIN))[0]["label"],
       "Show Role in Chat"
@@ -112,10 +109,21 @@ scenario!(a_hidden_role_makes_room_for_the_next, |app| {
    );
 });
 
-scenario!(long_names_are_cut, |app| {
+scenario!(the_role_menu_in_server_settings_has_the_row, |app| {
+   let (_, user) = both(app, false);
+   let context = json!({ "role_id": ADMIN.to_string() });
+   let rows = app.menu_rows("settings-role", &context);
+   assert_eq!(rows[0]["label"], "Hide Role in Chat");
+   assert_eq!(rows[0]["icon"], "EyeSlash");
+   app.press_menu_row("settings-role", &context, &["toggle"]);
+   assert_eq!(drawn(app, user), ["Member"]);
+   assert_eq!(app.menu_rows("settings-role", &context)[0]["label"], "Show Role in Chat");
+});
+
+scenario!(long_names_are_left_to_the_pill_to_cut, |app| {
    let (server, user) = both(app, false);
    role(app, server, ADMIN, "A role with quite a long name", 0, 2);
-   assert_eq!(drawn(app, user)[1], "A role with quite a \u{2026}");
+   assert_eq!(drawn(app, user), ["A role with quite a long name"]);
 });
 
 scenario!(compact_messages_show_the_shield_alone, |app| {
@@ -149,7 +157,7 @@ scenario!(someone_not_said_to_be_a_bot_is_a_person, |app| {
          "roles": [MEMBER.to_string()],
       }),
    );
-   assert_eq!(drawn(app, user), ["", "Member"]);
+   assert_eq!(drawn(app, user), ["Member"]);
 });
 
 scenario!(roles_of_another_server_have_no_row, |app| {
@@ -157,4 +165,19 @@ scenario!(roles_of_another_server_have_no_row, |app| {
    let of = |guild: u64| json!({ "role_id": ADMIN.to_string(), "guild_id": guild.to_string() });
    assert_eq!(app.menu_rows("role", &of(server.id())).len(), 1);
    assert!(app.menu_rows("role", &of(server.id() + 1)).is_empty());
+});
+
+scenario!(the_pill_has_a_menu_of_its_own, |app| {
+   app.offers(Surface::Decorations);
+   let (_, user) = both(app, false);
+   let message = 400_000_000_000_000_009;
+   assert_eq!(app.header_menu(message, user.id(), None), ["Hide Role in Chat"]);
+   let _ = app.header_menu(message, user.id(), Some(&format!("toggle-{ADMIN}")));
+   assert_eq!(drawn(app, user), ["Member"]);
+   assert_eq!(app.header_menu(message, user.id(), None), [
+      "Hide Role in Chat",
+      "Unhide Roles in Chat",
+   ]);
+   let _ = app.header_menu(message, user.id(), Some(&format!("unhide-{ADMIN}")));
+   assert_eq!(drawn(app, user), ["Admin"]);
 });

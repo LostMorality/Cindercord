@@ -5,18 +5,21 @@ use crate::{
    cache::Direct,
    sunbird::plugin::ui::{
       Align,
+      BoxShadow,
       BoxStyle,
       Justify,
       Label,
       Mounted,
       Node,
       UiError,
-      open_overlay,
+      open_dimmed_overlay,
    },
 };
 
 const CARD_WIDTH: u32 = 168;
 const CARD_GAP: u32 = 12;
+/// How dark Discord gets behind the panel, in percent.
+const BACKDROP: u8 = 38;
 
 const PLAIN: BoxStyle = BoxStyle {
    row:          false,
@@ -44,6 +47,18 @@ fn frame(style: &BoxStyle) -> Result<Node, UiError> {
    Node::create_box(Hook::Overlay.into(), style)
 }
 
+/// A shadow straight below what casts it.
+fn below(y: i32, blur: i32, color: &str) -> BoxShadow {
+   BoxShadow {
+      x: 0,
+      y,
+      blur,
+      spread: 0,
+      color: color.to_owned(),
+      inset: false,
+   }
+}
+
 /// What to draw: the page of `list` that `picked` is on, `per_page` at a time.
 pub struct View<'a> {
    pub list:     &'a [Direct],
@@ -60,10 +75,23 @@ impl View<'_> {
          height: Some(95),
          radius: 10,
          background: Some("background-floating".to_owned()),
-         border: picked.then(|| "brand-500".to_owned()),
-         border_width: if picked { 2 } else { 0 },
          ..PLAIN
       })?;
+      if picked {
+         card.set_box_shadow(&[
+            BoxShadow {
+               x:      0,
+               y:      0,
+               blur:   0,
+               spread: 2,
+               color:  "brand-500".to_owned(),
+               inset:  true,
+            },
+            below(4, 12, "#00000040"),
+         ])?;
+      } else {
+         card.set_box_shadow(&[below(2, 8, "#00000026")])?;
+      }
       if let Some(url) = direct.picture.as_ref().filter(|_| self.pictures) {
          card.insert(&Node::create_avatar(Hook::Overlay.into(), url, 48)?, None);
       }
@@ -92,9 +120,10 @@ impl View<'_> {
          gap: 8,
          padding: (16, 12),
          radius: 12,
-         background: Some("background-floating".to_owned()),
+         background: Some("background-floating/85".to_owned()),
          ..PLAIN
       })?;
+      all.set_box_shadow(&[below(6, 24, "#00000040")])?;
       let cards = frame(&BoxStyle {
          row: true,
          gap: CARD_GAP,
@@ -153,7 +182,7 @@ impl Overlay {
       let drawn = view.draw()?;
       root.insert(&drawn, None);
       Ok(Self {
-         _shown: open_overlay(&root)?,
+         _shown: open_dimmed_overlay(&root, BACKDROP)?,
          root,
          drawn,
       })

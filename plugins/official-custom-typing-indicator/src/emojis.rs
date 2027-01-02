@@ -1,7 +1,10 @@
 //! The emoji to pick from: Discord's own by the names it gives them, and those
 //! of the account's servers.
 
-use std::cell::RefCell;
+use std::{
+   cell::RefCell,
+   cmp::Reverse,
+};
 
 use crate::{
    Emoji,
@@ -262,6 +265,31 @@ pub fn found(query: &str) -> Vec<Emoji> {
    })
 }
 
+/// What Discord calls `emoji`, or the emoji itself where that was typed in.
+pub fn label(emoji: &Emoji) -> String {
+   KNOWN.with_borrow(|known| {
+      let name = match emoji {
+         Emoji::Custom(id, _) => {
+            known
+               .customs
+               .iter()
+               .find(|custom| custom.id == *id)
+               .map(|custom| custom.name.as_str())
+         },
+         Emoji::Unicode(text) => {
+            unicode()
+               .find(|(plain, _)| plain == text || known.unicode(plain) == *emoji)
+               .and_then(|(_, names)| names.split(' ').next())
+         },
+      };
+      match (name, emoji) {
+         (Some(name), _) => format!(":{name}:"),
+         (None, Emoji::Unicode(text)) => text.clone(),
+         (None, Emoji::Custom(..)) => String::new(),
+      }
+   })
+}
+
 /// What a surprise is drawn from.
 pub fn surprises() -> Vec<Emoji> {
    KNOWN.with_borrow(|known| {
@@ -460,7 +488,7 @@ fn frequent_in(bytes: &[u8]) -> Option<Vec<String>> {
          Some((number(item, 3), number(item, 1), name))
       })
       .collect::<Vec<_>>();
-   used.sort_by(|one, two| (two.0, two.1).cmp(&(one.0, one.1)));
+   used.sort_by_key(|&(one, two, ..)| Reverse((one, two)));
    used.truncate(FREQUENT);
    Some(used.into_iter().map(|(.., name)| name).collect())
 }

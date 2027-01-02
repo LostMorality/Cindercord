@@ -169,7 +169,7 @@ fn body() -> Result<Node, UiError> {
          &Node::create(
             TAG_RECONNECT,
             &Component::Button(Button {
-               label:    "Restart now".to_owned(),
+               label:    "Reconnect now".to_owned(),
                icon:     None,
                style:    ButtonStyle::Secondary,
                active:   false,

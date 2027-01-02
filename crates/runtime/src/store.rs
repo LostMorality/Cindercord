@@ -183,6 +183,15 @@ fn cache_of(files: &Path, front: Option<&str>) -> Result<PathBuf, StoreError> {
 /// on a run that can't, so the newer copy wins.
 #[must_use]
 pub fn front_account(files: &Path) -> Option<String> {
+   let (roaming, own) = roaming_of(files);
+   front_in(files, roaming.as_deref(), own, |user| {
+      crate::platform().is_some_and(|platform| platform.runs_account(user))
+   })
+}
+
+/// The folder Desktop keeps what roams in, and whether it is only the
+/// install's whose data is in `files`.
+fn roaming_of(files: &Path) -> (Option<PathBuf>, bool) {
    let explicit = env::var_os("LIBDISCORD_ROAMING_DIR")
       .filter(|dir| !dir.is_empty())
       .map(PathBuf::from);
@@ -199,8 +208,60 @@ pub fn front_account(files: &Path) -> Option<String> {
          .filter(|dir| !dir.is_empty())
          .map(|dir| PathBuf::from(dir).join("DiscordPhoenix"))
    });
-   front_in(files, roaming.as_deref(), own, |user| {
-      crate::platform().is_some_and(|platform| platform.runs_account(user))
+   (roaming, own)
+}
+
+/// Discord's Reduced Motion switch as `user` last left it, `None` while it
+/// follows the computer or was never touched.
+#[must_use]
+pub fn reduced_motion(files: &Path, user: Option<u64>) -> Option<bool> {
+   let (roaming, own) = roaming_of(files);
+   reduced_in([Some(files), roaming.as_deref().filter(|_| own)], user)
+}
+
+fn reduced_in(folders: [Option<&Path>; 2], user: Option<u64>) -> Option<bool> {
+   let account = user.map(|user| format!("accounts/{user}/account_prefs.json"));
+   let names = ["roaming_prefs.json", "device_prefs.json"]
+      .into_iter()
+      .chain(account.as_deref());
+   names
+      .flat_map(|name| folders.into_iter().flatten().map(move |dir| dir.join(name)))
+      .filter_map(|path| {
+         let written = fs::metadata(&path).ok()?.modified().ok()?;
+         let prefs = serde_json::from_slice::<serde_json::Value>(&fs::read(&path).ok()?).ok()?;
+         Some((written, motion_in(&prefs)?))
+      })
+      .max_by_key(|(written, _)| *written)
+      .and_then(|(_, switch)| {
+         match switch {
+            Switch::Is(reduced) => Some(reduced),
+            Switch::FollowsComputer => None,
+         }
+      })
+}
+
+/// How Discord's Reduced Motion switch was left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Switch {
+   FollowsComputer,
+   Is(bool),
+}
+
+/// The switch among `prefs`, each JSON of its own or text of it.
+fn motion_in(prefs: &serde_json::Value) -> Option<Switch> {
+   let switch = |part: &serde_json::Value| {
+      let flag = |name| part.get(name).and_then(serde_json::Value::as_bool);
+      match (flag("reduced_motion"), flag("sync_reduced_motion")) {
+         (None, None) => None,
+         (_, Some(true)) | (None, _) => Some(Switch::FollowsComputer),
+         (Some(reduced), _) => Some(Switch::Is(reduced)),
+      }
+   };
+   prefs.as_object()?.values().find_map(|part| {
+      match part.as_str() {
+         Some(text) => switch(&serde_json::from_str(text).ok()?),
+         None => switch(part),
+      }
    })
 }
 
@@ -469,21 +530,25 @@ pub struct RoleColor {
 /// The RGB of a role header or the top colored role of a server member.
 /// Run off the UI thread. DMs and uncolored roles have no result.
 #[cfg(feature = "sqlite")]
-#[must_use]
-pub fn role_color(database: &Path, guild: u64, id: u64, is_role: bool) -> Option<RoleColor> {
+pub fn role_color(
+   database: &Path,
+   guild: u64,
+   id: u64,
+   is_role: bool,
+) -> Result<Option<RoleColor>, StoreError> {
    if guild == 0 || id == 0 {
-      return None;
+      return Ok(None);
    }
    let member = if is_role { String::new() } else { format!("{guild:020}:{id:020}") };
-   let rows = sqlite(database, ROLE_COLOR, &[format!("{guild:020}"), member, id.to_string()]).ok()?;
+   let rows = sqlite(database, ROLE_COLOR, &[format!("{guild:020}"), member, id.to_string()])?;
    let rgb = |name| {
       let Cell::Integer(value) = rows.first(name)? else { return None };
       u32::try_from(*value).ok().filter(|&value| value <= 0xFF_FFFF)
    };
-   Some(RoleColor {
-      primary: rgb("rgb")?,
+   Ok(rgb("rgb").map(|primary| RoleColor {
+      primary,
       stops:   [rgb("secondary"), rgb("tertiary")],
-   })
+   }))
 }
 
 // json_each handles roles stored either as an array or an object keyed by id.
@@ -685,6 +750,20 @@ mod tests {
       fs::remove_dir_all(&files).unwrap();
    }
 
+   #[test]
+   fn reduced_motion_is_read_from_the_newest_prefs() {
+      let of = |prefs: &str| super::motion_in(&serde_json::from_str(prefs).unwrap());
+      assert_eq!(of(r#"{"a":"{\"font_size\":20}","b":"x","c":3}"#), None);
+      assert_eq!(of(r#"{"a":"{\"reduced_motion\":true}"}"#), Some(super::Switch::Is(true)));
+      assert_eq!(of(r#"{"a":{"reduced_motion":false}}"#), Some(super::Switch::Is(false)));
+      assert_eq!(
+         of(r#"{"a":{"reduced_motion":true,"sync_reduced_motion":true}}"#),
+         Some(super::Switch::FollowsComputer)
+      );
+      let nowhere = std::env::temp_dir().join("sunbird-no-such-folder");
+      assert_eq!(super::reduced_in([Some(&nowhere), None], Some(1)), None);
+   }
+
    #[cfg(feature = "sqlite")]
    #[test]
    fn role_colors_respect_membership_and_server() {
@@ -703,21 +782,22 @@ mod tests {
             ('00000000000000000002:00000000000000000008','{"roles":[9]}');
       "#).unwrap();
       assert_eq!(
-         role_color(&db, 1, 8, false),
+         role_color(&db, 1, 8, false).unwrap(),
          Some(RoleColor { primary: 3, stops: [Some(0), Some(6)] })
       );
       assert_eq!(
-         role_color(&db, 2, 8, false),
+         role_color(&db, 2, 8, false).unwrap(),
          Some(RoleColor { primary: 5, stops: [None, None] })
       );
       assert_eq!(
-         role_color(&db, 1, 12, true),
+         role_color(&db, 1, 12, true).unwrap(),
          Some(RoleColor { primary: 4, stops: [Some(7), None] })
       );
-      assert_eq!(role_color(&db, 1, 11, true), None);
-      assert_eq!(role_color(&db, 1, 9, false), None);
-      assert_eq!(role_color(&db, 0, 8, false), None);
-      fs::remove_file(db).unwrap();
+      assert_eq!(role_color(&db, 1, 11, true).unwrap(), None);
+      assert_eq!(role_color(&db, 1, 9, false).unwrap(), None);
+      assert_eq!(role_color(&db, 0, 8, false).unwrap(), None);
+      fs::remove_file(&db).unwrap();
+      assert!(role_color(&db, 1, 8, false).is_err());
    }
 
    #[cfg(feature = "sqlite")]

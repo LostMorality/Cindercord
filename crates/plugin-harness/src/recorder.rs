@@ -30,10 +30,15 @@ use std::{
    },
 };
 
+use base64::{
+   Engine as _,
+   prelude::BASE64_STANDARD,
+};
 use phoenix_hook::image::Image;
 use phoenix_runtime::{
    AccountStatus,
    BannerPicture,
+   BoxPlace,
    ButtonSpec,
    ChoiceSpec,
    CommandRefusal,
@@ -231,6 +236,8 @@ struct State {
    selected: Option<String>,
    /// The messages a plugin opened the thread window for.
    threaded: Vec<u64>,
+   /// Every surface operation the host has, as the plugin called it.
+   surface_calls: Vec<(Surface, String, serde_json::Value)>,
    /// How many plays of Discord's sounds a plugin left out.
    skipped:  usize,
    /// Those of them a plugin still waits for.
@@ -247,12 +254,31 @@ struct State {
    popouts:  Vec<serde_json::Value>,
    /// How often a plugin had Discord leave idle.
    idle_exits: usize,
+   reconnects: usize,
+   /// The files on this computer behind a message's attachments, by name.
+   attached: Vec<(String, Vec<u8>)>,
    /// How often a plugin had the voice state sent again.
    voice_resends: usize,
    /// The pictures the plugins had the client keep, by the names it gave.
    pictures: Vec<(String, serde_json::Value)>,
    /// Whether the client's voice panel takes no text.
    bare_voice: bool,
+   /// The client's user panel takes no nodes.
+   plain_panels: bool,
+   /// Where the text of each message shows, as `message-bounds` answers it.
+   bounds:   BTreeMap<u64, serde_json::Value>,
+   /// Discord's own theme, once known.
+   theme:    Option<String>,
+   /// What the plugin shares with others, by key.
+   shared:   BTreeMap<String, serde_json::Value>,
+   /// What other plugins share and whether they are on, by plugin and key.
+   offered:  BTreeMap<(String, String), (bool, serde_json::Value)>,
+   /// The rows the plugin adds to the toolbox.
+   toolbox:  serde_json::Value,
+   /// The themes the plugin store lists.
+   themes:   serde_json::Value,
+   /// The games Discord's detection found before.
+   seen_games: serde_json::Value,
    /// What the audio surface plays: the sound's id, its plugin, and what it
    /// was started with.
    playing:  Vec<(u64, String, serde_json::Value)>,
@@ -266,11 +292,15 @@ struct State {
    header:   Vec<(String, serde_json::Value)>,
    /// The node trees on that page, with the notice each stands in for.
    cards:    Vec<(u64, Option<String>, PageSpec)>,
+   /// The node trees in Discord's own boxes.
+   boxed:    Vec<(u64, BoxPlace, PageSpec)>,
    /// The files added to a chat's upload prompt: its channel, whether they
    /// count as pasted, and where they are.
    staged:   Vec<(u64, bool, Vec<PathBuf>)>,
    /// The chat's upload tray is not found in this build.
    no_tray:  bool,
+   /// Nodes can't go in Discord's own boxes in this build.
+   no_boxes: bool,
    /// The emojis drawn from the system's font.
    emojis:   Vec<String>,
    /// The rows of the menu a plugin opened over a box of Discord's.
@@ -409,6 +439,7 @@ pub fn record(line: String) {
 }
 
 impl Recorder {
+   #[expect(clippy::too_many_lines, reason = "one line per thing recorded")]
    fn with<R>(&self, run: impl FnOnce(&mut State) -> R) -> R {
       let mut state: MutexGuard<'_, Option<State>> =
          self.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -476,6 +507,7 @@ impl Recorder {
             quiet_jumps: 0,
             selected: None,
             threaded: Vec::new(),
+            surface_calls: Vec::new(),
             skipped:  0,
             skipping: 0,
             reactors: BTreeMap::new(),
@@ -484,16 +516,28 @@ impl Recorder {
             members:  Vec::new(),
             popouts:  Vec::new(),
             idle_exits: 0,
+            reconnects: 0,
+            attached: Vec::new(),
             voice_resends: 0,
             pictures: Vec::new(),
             bare_voice: false,
+            plain_panels: false,
+            bounds:   BTreeMap::new(),
+            theme:    None,
+            shared:   BTreeMap::new(),
+            offered:  BTreeMap::new(),
+            toolbox:  serde_json::json!([]),
+            themes:   serde_json::json!([]),
+            seen_games: serde_json::json!([]),
             playing:  Vec::new(),
             notices:  Vec::new(),
             fields:   BTreeMap::new(),
             header:   Vec::new(),
             cards:    Vec::new(),
+            boxed:    Vec::new(),
             staged:   Vec::new(),
             no_tray:  false,
+            no_boxes: false,
             emojis:   Vec::new(),
             pin_menu: serde_json::Value::Null,
             settings: false,
@@ -752,8 +796,23 @@ impl Recorder {
       self.with(|state| state.bare_voice = true);
    }
 
+   pub fn plain_panels(&self) {
+      self.with(|state| state.plain_panels = true);
+   }
+
    pub fn pictures(&self) -> Vec<(String, serde_json::Value)> {
       self.with(|state| state.pictures.clone())
+   }
+
+   /// Has the files a message carries be `files`.
+   pub fn attach(&self, files: Vec<(String, Vec<u8>)>) {
+      self.with(|state| state.attached = files);
+   }
+
+   /// How often plugins had the gateway sign in as a new session since this
+   /// was last asked.
+   pub fn reconnects(&self) -> usize {
+      self.with(|state| std::mem::take(&mut state.reconnects))
    }
 
    pub fn idle_exits(&self) -> usize {
@@ -783,6 +842,17 @@ impl Recorder {
       self.with(|state| state.selected = Some(text.to_owned()));
    }
 
+   pub fn surface_calls(&self, area: Surface) -> Vec<(String, serde_json::Value)> {
+      self.with(|state| {
+         state
+            .surface_calls
+            .iter()
+            .filter(|(called, ..)| *called == area)
+            .map(|(_, op, args)| (op.clone(), args.clone()))
+            .collect()
+      })
+   }
+
    pub fn threaded(&self) -> Vec<u64> {
       self.with(|state| state.threaded.clone())
    }
@@ -803,6 +873,42 @@ impl Recorder {
 
    pub fn skipping_sounds(&self) -> usize {
       self.with(|state| state.skipping)
+   }
+
+   pub fn shared(&self, key: &str) -> Option<serde_json::Value> {
+      self.with(|state| state.shared.get(key).cloned())
+   }
+
+   pub fn offer_shared(&self, plugin: &str, key: &str, on: bool, value: serde_json::Value) {
+      self.with(|state| {
+         state
+            .offered
+            .insert((plugin.to_owned(), key.to_owned()), (on, value));
+      });
+   }
+
+   pub fn place_message(&self, message: u64, bounds: serde_json::Value) {
+      self.with(|state| state.bounds.insert(message, bounds));
+   }
+
+   pub fn see_games(&self, games: serde_json::Value) {
+      self.with(|state| state.seen_games = games);
+   }
+
+   pub fn theme(&self) -> Option<String> {
+      self.with(|state| state.theme.clone())
+   }
+
+   pub fn toolbox(&self) -> serde_json::Value {
+      self.with(|state| state.toolbox.clone())
+   }
+
+   pub fn themes(&self) -> serde_json::Value {
+      self.with(|state| state.themes.clone())
+   }
+
+   pub fn hold_themes(&self, themes: serde_json::Value) {
+      self.with(|state| state.themes = themes);
    }
 
    pub fn button_text(&self) -> Option<String> {
@@ -844,6 +950,11 @@ impl Recorder {
       self.with(|state| state.cards.clone())
    }
 
+   /// The node trees in Discord's own boxes, by page.
+   pub fn boxed(&self) -> Vec<(u64, BoxPlace, PageSpec)> {
+      self.with(|state| state.boxed.clone())
+   }
+
    /// Takes sound `id` out of what plays, answering whether it was there.
    pub fn finish(&self, id: u64) -> bool {
       self.with(|state| {
@@ -864,6 +975,7 @@ impl Recorder {
                | Surface::Games
                | Surface::Menus
                | Surface::Notices
+               | Surface::PluginStore
                | Surface::Presence
                | Surface::Profile
                | Surface::Reactions
@@ -884,6 +996,10 @@ impl Recorder {
 
    pub fn without_upload_tray(&self) {
       self.with(|state| state.no_tray = true);
+   }
+
+   pub fn without_boxes(&self) {
+      self.with(|state| state.no_boxes = true);
    }
 
    pub fn pin_menu(&self) -> serde_json::Value {
@@ -1053,6 +1169,9 @@ fn decoration_parts(host: Host) -> Vec<&'static str> {
       "pin-menu",
       "gif-multi-select",
       "menu-sliders",
+      "versions",
+      "row-opacity",
+      "boxes",
    ];
    // Discord's Mac build is arm64, whose name builders stay unhooked.
    let named = [
@@ -1063,7 +1182,10 @@ fn decoration_parts(host: Host) -> Vec<&'static str> {
       "mention-name",
       "hide-tag",
       "media-blur",
+      "text-blur",
       "viewer-menu",
+      "header-pill",
+      "header-menu",
    ];
    let named = (!matches!(host, Host::Macos)).then_some(named);
    anywhere
@@ -1074,7 +1196,7 @@ fn decoration_parts(host: Host) -> Vec<&'static str> {
 
 impl Platform for Recorder {
    fn pressable_decorations(&self, decoration: Decoration) -> bool {
-      decoration == Decoration::IncomingCall
+      matches!(decoration, Decoration::IncomingCall | Decoration::AuthorName)
    }
 
    fn publish_presence(&self, application: &str) -> Result<(), DiscordError> {
@@ -1578,6 +1700,8 @@ impl Platform for Recorder {
       self.with(|state| {
          if let Some(card) = state.cards.iter_mut().find(|(card, ..)| *card == id) {
             card.2 = page.clone();
+         } else if let Some(boxed) = state.boxed.iter_mut().find(|(held, ..)| *held == id) {
+            boxed.2 = page.clone();
          } else {
             state.page = Some((id, page.clone()));
          }
@@ -1589,6 +1713,7 @@ impl Platform for Recorder {
       self.free(&format!("page {id}"));
       self.with(|state| {
          state.cards.retain(|(card, ..)| *card != id);
+         state.boxed.retain(|(held, ..)| *held != id);
          state.page.take_if(|(open, _)| *open == id);
       });
    }
@@ -1770,7 +1895,7 @@ impl Platform for Recorder {
       if !look.overlay {
          return Err(UiRefusal::NotOnThisPlatform);
       }
-      self.asked(format!("open_overlay {id:?}"), Host::desktop_ui)?;
+      self.asked(format!("open_overlay {id:?} {}", look.dim), Host::desktop_ui)?;
       self.keep(format!("page {id}"));
       self.with(|state| state.page = Some((id, page.clone())));
       Ok(())
@@ -1795,6 +1920,37 @@ impl Platform for Recorder {
       )?;
       self.keep(format!("page {id}"));
       self.with(|state| state.cards.push((id, place.map(str::to_owned), page.clone())));
+      Ok(())
+   }
+
+   fn mount_user_panel(&self, id: u64, page: &PageSpec) -> Result<(), UiRefusal> {
+      let plain = self.with(|state| state.plain_panels);
+      self.asked(format!("mount_user_panel {id:?} {page:?}"), |host| {
+         host.desktop_ui()?;
+         if plain {
+            return Err(UiRefusal::NotFoundInThisBuild);
+         }
+         Ok(())
+      })?;
+      self.keep(format!("page {id}"));
+      self.with(|state| {
+         state
+            .cards
+            .push((id, Some("user-panel".to_owned()), page.clone()));
+      });
+      Ok(())
+   }
+
+   fn mount_in_box(&self, id: u64, place: &BoxPlace, page: &PageSpec) -> Result<(), UiRefusal> {
+      let lacking = self.with(|state| state.no_boxes);
+      self.asked(format!("mount_in_box {id:?} {place:?} {page:?}"), |host| {
+         if lacking {
+            return Err(UiRefusal::NotFoundInThisBuild);
+         }
+         host.desktop_ui()
+      })?;
+      self.keep(format!("page {id}"));
+      self.with(|state| state.boxed.push((id, place.clone(), page.clone())));
       Ok(())
    }
 
@@ -2183,7 +2339,13 @@ impl Platform for Recorder {
    fn surface_call(&self, call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
       self.has_surface(format!("surface_call {:?} {}", call.area, call.op), call.area)?;
       let args: serde_json::Value = serde_json::from_str(call.args).map_err(|_| SurfaceError::Invalid)?;
+      self.with(|state| {
+         state
+            .surface_calls
+            .push((call.area, call.op.to_owned(), args.clone()));
+      });
       match (call.area, call.op) {
+
          (Surface::Audio, "play") => {
             Ok(self.with(|state| {
                let id = state.next();
@@ -2212,6 +2374,7 @@ impl Platform for Recorder {
                Ok("null".to_owned())
             })
          },
+         (Surface::Games, "seen") => Ok(self.with(|state| state.seen_games.to_string())),
          (Surface::Notices, "toast" | "notify" | "show-bar") => {
             Ok(self.with(|state| {
                let id = state.next();
@@ -2249,7 +2412,46 @@ impl Platform for Recorder {
             self.with(|state| state.fields.insert(call.plugin.to_owned(), args["fields"].clone()));
             Ok("null".to_owned())
          },
+         (Surface::PluginStore, "share") => {
+            let key = args["key"].as_str().ok_or(SurfaceError::Invalid)?;
+            self.with(|state| state.shared.insert(key.to_owned(), args["value"].clone()));
+            Ok("null".to_owned())
+         },
+         (Surface::PluginStore, "shared") => {
+            let plugin = args["plugin"].as_str().ok_or(SurfaceError::Invalid)?;
+            let key = args["key"].as_str().ok_or(SurfaceError::Invalid)?;
+            let (enabled, value) = self
+               .with(|state| {
+                  state
+                     .offered
+                     .get(&(plugin.to_owned(), key.to_owned()))
+                     .cloned()
+               })
+               .unwrap_or_default();
+            Ok(serde_json::json!({ "enabled": enabled, "value": value }).to_string())
+         },
+         (Surface::PluginStore, "set-toolbox") => {
+            self.with(|state| state.toolbox = args["items"].clone());
+            Ok("null".to_owned())
+         },
+         (Surface::PluginStore, "themes") => {
+            Ok(self.with(|state| state.themes.to_string()))
+         },
+         (Surface::PluginStore, "set-theme") => {
+            self.with(|state| {
+               for theme in state.themes.as_array_mut().into_iter().flatten() {
+                  // One theme is on at a time, so turning one on turns off the rest.
+                  if theme["name"] == args["name"] {
+                     theme["enabled"] = args["enabled"].clone();
+                  } else if args["enabled"] == true {
+                     theme["enabled"] = false.into();
+                  }
+               }
+            });
+            Ok("null".to_owned())
+         },
          (Surface::Profile, "refresh")
+         | (Surface::SettingsPages, "open")
          | (Surface::Window, "panels-under-activity") => Ok("null".to_owned()),
          (Surface::Window, "selected-text") => {
             Ok(serde_json::json!(self.with(|state| state.selected.clone())).to_string())
@@ -2260,9 +2462,36 @@ impl Platform for Recorder {
             self.with(|state| state.threaded.push(message));
             Ok("null".to_owned())
          },
+         (Surface::Window, "message-bounds") => {
+            let message = args["message"].as_str().and_then(|id| id.parse::<u64>().ok());
+            let message = message.ok_or(SurfaceError::Invalid)?;
+            self
+               .with(|state| state.bounds.get(&message).map(ToString::to_string))
+               .ok_or(SurfaceError::Failed)
+         },
+         (Surface::Window, "reduced-motion") => Ok("false".to_owned()),
+         (Surface::Window, "user-panel-width") => Ok("240.0".to_owned()),
+         (Surface::Window, "theme") => {
+            Ok(self.with(|state| serde_json::json!(state.theme).to_string()))
+         },
+         (Surface::Window, "set-theme") => {
+            let theme = args["theme"].as_str().ok_or(SurfaceError::Invalid)?;
+            if !["dark", "light", "darker", "midnight"].contains(&theme) {
+               return Err(SurfaceError::Invalid);
+            }
+            self.with(|state| state.theme = Some(theme.to_owned()));
+            Ok("null".to_owned())
+         },
          (Surface::Window, "no-flash") => {
             self.with(|state| state.quiet_jumps += 1);
             Ok("null".to_owned())
+         },
+         // The tile with the hash 5 is of the tier "tier-5".
+         (Surface::Profile, "show-badge-tier") => {
+            Ok(args["tile"].as_str().map_or_else(
+               || "null".to_owned(),
+               |tile| serde_json::json!({ "key": format!("tier-{tile}") }).to_string(),
+            ))
          },
          (Surface::Profile, "places") => {
             Ok(r#"["row","banner","actions","roles","name"]"#.to_owned())
@@ -2298,7 +2527,15 @@ impl Platform for Recorder {
             Ok("null".to_owned())
          },
          (Surface::Decorations, "supports") => {
-            let parts = decoration_parts(self.with(|state| state.host));
+            let (host, no_boxes) = self.with(|state| (state.host, state.no_boxes));
+            let mut parts = decoration_parts(host);
+            parts.retain(|part| *part != "boxes" || !no_boxes);
+            if parts.contains(&"boxes") {
+               parts.push("file-cards");
+            }
+            if matches!(host, Host::Windows) {
+               parts.push("forward-dialog");
+            }
             serde_json::to_string(&parts).map_err(|_| SurfaceError::Failed)
          },
          (Surface::Decorations, "pin-menu") => {
@@ -2343,12 +2580,60 @@ impl Platform for Recorder {
             self.with(|state| state.voice_resends += 1);
             Ok("null".to_owned())
          },
+         (Surface::Presence, "reconnect") => {
+            self.with(|state| state.reconnects += 1);
+            Ok("true".to_owned())
+         },
          (Surface::Presence, "exit-idle") => {
             self.with(|state| state.idle_exits += 1);
             Ok("null".to_owned())
          },
          (Surface::Composer, "sending") => {
             Ok(phoenix_runtime::sending::now().unwrap_or_else(|| "null".to_owned()))
+         },
+         (Surface::Composer, "sending-files") => {
+            let Some(names) = phoenix_runtime::sending::attachments() else {
+               return Ok("null".to_owned());
+            };
+            self.with(|state| {
+               if state.attached.is_empty() {
+                  return Err(SurfaceError::NotFoundInThisBuild);
+               }
+               let files = names
+                  .iter()
+                  .enumerate()
+                  .map(|(place, name)| {
+                     // Files of one name go in the order they are attached.
+                     let before = names[..place].iter().filter(|other| *other == name).count();
+                     let same = state.attached.iter().enumerate().filter(|(_, (held, _))| held == name);
+                     let at = same.map(|(at, _)| at).nth(before);
+                     serde_json::json!({
+                        "name": name,
+                        "size": at.map(|at| state.attached[at].1.len()),
+                        "file": at.map(|at| at.to_string()),
+                     })
+                  })
+                  .collect::<Vec<_>>();
+               Ok(serde_json::Value::from(files).to_string())
+            })
+         },
+         (Surface::Composer, "read-file") => {
+            let whole = |key: &str| {
+               args[key]
+                  .as_u64()
+                  .and_then(|number| usize::try_from(number).ok())
+                  .ok_or(SurfaceError::Invalid)
+            };
+            let (offset, length) = (whole("offset")?, whole("length")?);
+            let file = args["file"].as_str().and_then(|file| file.parse::<usize>().ok());
+            self.with(|state| {
+               let (_, bytes) = file
+                  .and_then(|file| state.attached.get(file))
+                  .ok_or(SurfaceError::Invalid)?;
+               let part = bytes.get(offset..).unwrap_or_default();
+               let part = &part[..part.len().min(length)];
+               Ok(serde_json::json!(BASE64_STANDARD.encode(part)).to_string())
+            })
          },
          (Surface::Composer, "set-button-text") => {
             let text = args["text"].as_str().ok_or(SurfaceError::Invalid)?.to_owned();
@@ -2365,10 +2650,14 @@ impl Platform for Recorder {
             | "set-overlay"
             | "set-popup"
             | "set-strip"
+            | "set-mark"
             | "set-pager"
             | "set-reply"
             | "hold-tooltip"
             | "set-upload-button"
+            | "spell-learn"
+            | "spell-unlearn"
+            | "end-edit"
             | "set-hold-shortcut"),
          ) => {
             Ok(self.with(|state| {
@@ -2419,26 +2708,43 @@ impl Platform for Recorder {
       let SurfaceListener { area, kind, .. } = listener;
       self.has_surface(format!("surface_listened {area:?} {kind}"), *area)?;
       match (area, kind.as_str()) {
+         // The host refuses a pin that neither draws nor changes anything.
+         (Surface::Decorations, "pin")
+            if serde_json::from_str::<serde_json::Value>(&listener.options).is_ok_and(|pin| {
+               let filled = pin["fill"] == true && !pin["background"].is_null();
+               let empty = pin["icon"].as_array().is_none_or(Vec::is_empty) && pin["text"].is_null();
+               let changes = pin["hide"] == true || pin["menu"] == true || !pin["paint"].is_null();
+               empty && !filled && !changes
+            }) =>
+         {
+            Err(SurfaceError::Invalid)
+         },
          (Surface::Audio, "playback-ended" | "playback-error")
          | (Surface::Menus, "rows")
          | (Surface::Menus | Surface::Profile, "pressed")
-         | (Surface::Profile, "buttons" | "overflow-rows" | "server-rows")
+         | (Surface::Profile, "badge-shown" | "buttons" | "overflow-rows" | "server-rows")
          | (Surface::Window, "click" | "channel-changed")
-         | (Surface::Decorations, "pin")
+         | (Surface::Decorations, "pin" | "header-menu" | "box")
          | (
             Surface::Composer,
             "draft-changed" | "key" | "paste" | "autocomplete" | "time-mention" | "reply"
-            | "button-context" | "upload-button" | "hold" | "popup",
+            | "button-context" | "upload-button" | "custom-status" | "hold" | "popup"
+            | "gif-picker" | "spell-changed",
          )
          | (Surface::Notices, "pressed" | "closed")
-         | (Surface::Presence, "members-chunk" | "idle-return")
+         | (Surface::PluginStore, "shared-changed" | "toolbox-press")
+         | (Surface::Presence, "identify" | "members-chunk" | "idle-return")
          | (Surface::Reactions, "drawn")
-         | (Surface::SettingsPages, "header-button-pressed") => {
+         | (
+            Surface::SettingsPages,
+            "header-button-pressed" | "own-opened" | "own-closed",
+         ) => {
             self.with(|state| state.surfaces.push(listener.clone()));
             Ok(())
          },
-         // Only the Windows client says what its Download button is about.
-         (Surface::Menus, "download") if self.with(|state| matches!(state.host, Host::Windows)) => {
+         // Only the Windows client says what its Download button and its forward
+         // dialog are about.
+         (Surface::Menus, "download") | (Surface::Decorations, "forward-dialog") if self.with(|state| matches!(state.host, Host::Windows)) => {
             self.with(|state| state.surfaces.push(listener.clone()));
             Ok(())
          },

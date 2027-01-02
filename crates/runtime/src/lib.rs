@@ -109,9 +109,13 @@ pub use platform::{
    Align,
    BannerPicture,
    BoxHover,
+   BoxPlace,
+   BoxShadow,
+   BoxSide,
    BoxStyle,
    ButtonSpec,
    ButtonStyle,
+   Chip,
    ChoiceSpec,
    CommandOutcome,
    CommandRefusal,
@@ -141,7 +145,9 @@ pub use platform::{
    IconSpec,
    ImageLens,
    Justify,
+   LabelLines,
    LabelStyle,
+   Layer,
    Look,
    LookError,
    MarkupLook,
@@ -151,7 +157,10 @@ pub use platform::{
    MenuSide,
    MenuTarget,
    MessageFold,
+   Motion,
+   MotionKind,
    MountSlot,
+   NodeExtras,
    Notice,
    OpenChoice,
    PageControl,
@@ -171,9 +180,11 @@ pub use platform::{
    Platform,
    ProgressSpec,
    Rendered,
+   Reveal,
    RoleColorPlace,
    RowAlign,
    RowLook,
+   Run,
    SecretError,
    SelectEntry,
    Share,
@@ -181,6 +192,7 @@ pub use platform::{
    ShareSources,
    ShortcutSpec,
    ShortcutWait,
+   SliderBar,
    SliderMark,
    SoundFile,
    SoundSource,
@@ -803,6 +815,12 @@ pub fn wasm_decorates(decoration: Decoration) -> bool {
    wasm::decorations::active(decoration)
 }
 
+/// Whether a wasm plugin hears presses on what it draws at `decoration`.
+#[must_use]
+pub fn wasm_pressable(decoration: Decoration) -> bool {
+   wasm::decorations::pressable(decoration)
+}
+
 /// What every wasm decorator at `decoration` draws for `id`, by priority.
 /// Blocks on each plugin, so call it off Discord's UI threads.
 #[must_use]
@@ -963,6 +981,12 @@ pub fn wasm_shortcut_repeated(id: u64, handled: impl Send + 'static) {
 /// The key of wasm shortcut `id` was let go after it was pressed.
 pub fn wasm_shortcut_released(id: u64) {
    wasm::imports::released(id);
+}
+
+/// The plugin whose decorator `decorator` is.
+#[must_use]
+pub fn wasm_decorator_plugin(decorator: u64) -> Option<String> {
+   wasm::decorations::plugin_of(decorator)
 }
 
 /// A press on what pressable wasm decorator `decorator` drew on item `id`.

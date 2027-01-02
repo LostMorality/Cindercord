@@ -8,6 +8,8 @@
 //! [`Slot`], [`Decoration`] and [`AccountSwitch`] type the names this SDK
 //! knows, and [`SendOp`] the opcodes.
 
+pub mod date_time;
+
 pub use sunbird_sdk_macros::{
    Choice,
    FromJson,
@@ -229,6 +231,17 @@ names! {
       /// A newly opened GIF picker shows your favorites. Its back button goes to the categories.
       /// Desktop.
       GifPickerFavorites = "gif-picker-favorites",
+      /// An Xbox or Epic Games account on a profile opens its page, as accounts Discord has a page
+      /// for do. Desktop.
+      ConnectionLinks = "connection-links",
+      /// The user's own activity card has its buttons, as everyone else's has. x86-64 Desktop.
+      OwnActivityButtons = "own-activity-buttons",
+      /// The account panel shows the username in place of the status, as with the pointer over it.
+      /// x86-64 Desktop.
+      AlwaysShowUsername = "always-show-username",
+      /// Names in the member list have no font, effect or gradient of their own. A role's plain
+      /// color stays. x86-64 Desktop.
+      PlainMemberNames = "plain-member-names",
       /// The theme's see-through surfaces show opaque over Discord's own background. Desktop.
       SolidSurfaces = "solid-surfaces",
       /// A server's onboarding leaves its welcome cover at once instead of after 3 seconds.
@@ -289,6 +302,11 @@ names! {
       /// A channel's permission page leaves out the simplified permissions card. Desktop; not found
       /// in this build until its patch lands.
       HideSimplifiedPermissions = "hide-simplified-permissions",
+      /// That card folds away under a "Simplified permissions" title with a caret, open at first.
+      /// Desktop, on x86-64.
+      CollapseSimplifiedPermissions = "collapse-simplified-permissions",
+      /// The same, folded at first each time the page opens.
+      CollapseSimplifiedPermissionsClosed = "collapse-simplified-permissions:closed",
       /// Role and permission edits skip the lockout prevention check ("Pretty sure you don't want
       /// to do this"). Desktop; not found in this build until its patch lands.
       NoPermissionLockout = "no-permission-lockout",
@@ -580,6 +598,25 @@ names! {
       /// has `"viewer":true`.
       ViewerMenu = "viewer-menu",
       Badge = "badge",
+      /// `versions` and `current` at `message-edits`.
+      Versions = "versions",
+      /// `background` at `author-name` in a message's header: the drawing's icon and text share a
+      /// pill of that color, its text cut at 120 pixels.
+      HeaderPill = "header-pill",
+      /// [`DecorationsKind::HeaderMenu`] listeners.
+      HeaderMenu = "header-menu",
+      /// `filter: blur(5px) brightness(30%)` on `::text` and `::image` in element rules, off while
+      /// the container around it paints with a whole percent of opacity.
+      TextBlur = "text-blur",
+      /// `opacity` at `message-row`.
+      RowOpacity = "row-opacity",
+      /// `ui.mount-in-box` and [`DecorationsKind::Box`] listeners.
+      Boxes = "boxes",
+      /// Boxes named `file-card-{message}-{file}`, at the foot of the cards
+      /// of files in messages.
+      FileCards = "file-cards",
+      /// [`DecorationsKind::ForwardDialog`] listeners.
+      ForwardDialog = "forward-dialog",
    }
 }
 
@@ -620,6 +657,64 @@ pub struct Detail<'a> {
    pub badge:           bool,
    pub background:      Option<&'a str>,
    pub border:          Option<&'a str>,
+   /// The earlier versions of a `message-edits` drawing as runs of markdown, drawn instead of its
+   /// pieces where `supports` has [`DecorationPart::Versions`].
+   pub versions:        &'a [Vec<Run>],
+   /// The message's own text as runs, drawn in place of it with `versions`.
+   pub current:         &'a [Run],
+   /// At `message-media`, the attachments it is about alone, each by its id and by its place
+   /// among the message's from 0. Empty is all of the message's pictures.
+   pub only:            &'a [u64],
+   /// Draws the box of a `message-content-markup` drawing as wide as its content.
+   pub chip:            Option<Chip>,
+   /// At `message-row`, how opaque the message is in percent, and under the pointer.
+   pub opacity:         Option<[u8; 2]>,
+}
+
+/// The sizes of a small box under a message, in pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Chip {
+   pub text:    u8,
+   pub icon:    u8,
+   /// Between an icon and the text.
+   pub gap:     u8,
+   /// Above and below, then beside.
+   pub padding: [u8; 2],
+   /// Between it and the message.
+   pub above:   u8,
+}
+
+/// A run of markdown in a version of a message.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Run {
+   pub text:  String,
+   /// A theme color's name or `#rrggbb`, which also washes over its emojis.
+   pub color: Option<&'static str>,
+}
+
+impl Run {
+   #[must_use]
+   pub fn plain(text: &str) -> Self {
+      Self {
+         text:  text.to_owned(),
+         color: None,
+      }
+   }
+
+   /// `runs` as `ui.node.create-version-text` takes them.
+   #[must_use]
+   pub fn list(runs: &[Self]) -> String {
+      let runs = runs
+         .iter()
+         .map(|run| {
+            let mut out = Fields::default();
+            out.text("text", Some(&run.text));
+            out.text("color", run.color);
+            out.end()
+         })
+         .collect::<Vec<_>>();
+      format!("[{}]", runs.join(","))
+   }
 }
 
 /// One piece of a [`Detail`].
@@ -636,6 +731,9 @@ pub struct PieceDetail<'a> {
    pub cards:   &'a [ProfileCard],
    /// Addresses of pictures drawn round before its icons, in channel rows.
    pub images:  &'a [&'a str],
+   /// How many percent as opaque its text is, from 1 to 100. This and `italic` go for texts drawn
+   /// in lines of their own, as in a message's header, and `italic` also for markup.
+   pub opacity: Option<u8>,
 }
 
 names! {
@@ -670,6 +768,30 @@ impl Detail<'_> {
       out.flag("badge", self.badge);
       out.text("background", self.background);
       out.text("border", self.border);
+      if !self.versions.is_empty() {
+         let versions = self.versions.iter().map(|runs| Run::list(runs)).collect::<Vec<_>>();
+         out.raw("versions", &format!("[{}]", versions.join(",")));
+      }
+      if !self.current.is_empty() {
+         out.raw("current", &Run::list(self.current));
+      }
+      if !self.only.is_empty() {
+         let only = self.only.iter().map(u64::to_string).collect::<Vec<_>>();
+         out.raw("only", &format!("[{}]", only.join(",")));
+      }
+      if let Some(chip) = self.chip {
+         let [tall, wide] = chip.padding;
+         out.raw(
+            "chip",
+            &format!(
+               r#"{{"text":{},"icon":{},"gap":{},"padding":[{tall},{wide}],"above":{}}}"#,
+               chip.text, chip.icon, chip.gap, chip.above
+            ),
+         );
+      }
+      if let Some([still, hovered]) = self.opacity {
+         out.raw("opacity", &format!("[{still},{hovered}]"));
+      }
       out.end()
    }
 }
@@ -693,6 +815,9 @@ impl PieceDetail<'_> {
       if !self.images.is_empty() {
          let images = self.images.iter().map(|url| quoted(url)).collect::<Vec<_>>();
          out.raw("images", &format!("[{}]", images.join(",")));
+      }
+      if let Some(opacity) = self.opacity {
+         out.raw("opacity", &opacity.to_string());
       }
       out.end()
    }
@@ -746,12 +871,30 @@ pub struct Pin<'a> {
    pub text:       Option<&'a str>,
    /// The text's font weight, 500 without one.
    pub weight:     Option<f32>,
-   /// A theme color's name or `#rrggbb`, as `background` and those of `icon`.
+   /// A theme color's name or `#rrggbb`, as `background` and those of `icon`. It is that many
+   /// percent as opaque with `/45` after it.
    pub color:      Option<&'a str>,
    pub background: Option<&'a str>,
    /// Makes `background` a gradient from the bottom up, by two pairs of a share of the way and how
    /// opaque it is there.
    pub fade:       Option<[[f32; 2]; 2]>,
+   /// How opaque `background` is, from 0 to 1, and how opaque under the pointer.
+   pub alpha:      Option<f32>,
+   pub hover:      Option<f32>,
+   /// A line around it, by its color and how opaque that is.
+   pub border:     Option<(&'a str, f32)>,
+   /// How wide that line is in pixels, 1 without one and in older clients.
+   pub line:       Option<f32>,
+   /// Pixels between the icon and the text.
+   pub gap:        f32,
+   /// Its height in pixels, with what it holds in the middle.
+   pub height:     Option<f32>,
+   /// The text's size in pixels, 12 without one.
+   pub text_size:  Option<f32>,
+   /// Puts it, [`PinPlace::Over`] the box, in one row with the pins of the same `inset` that have
+   /// this too, in the order they came and so many pixels apart. An older client draws them over
+   /// each other.
+   pub row:        Option<f32>,
    /// What the box itself is filled with, a color as above.
    pub paint:      Option<&'a str>,
    pub tooltip:    Option<&'a str>,
@@ -760,6 +903,8 @@ pub struct Pin<'a> {
    /// Whether presses with the right button on the box are the pin's, whose event then says
    /// `"menu":true`. [`DecorationsOp::PinMenu`] opens one there.
    pub menu:       bool,
+   /// As `menu`, for presses on the pin alone.
+   pub right:      bool,
    /// Leaves the whole box out.
    pub hide:       bool,
 }
@@ -819,11 +964,101 @@ impl Pin<'_> {
       if let Some([[from, low], [to, high]]) = self.fade {
          out.raw("fade", &format!("[[{from},{low}],[{to},{high}]]"));
       }
+      for (name, number) in [
+         ("alpha", self.alpha),
+         ("hover", self.hover),
+         ("height", self.height),
+         ("text_size", self.text_size),
+         ("line", self.line),
+         ("row", self.row),
+         ("gap", Some(self.gap).filter(|gap| *gap > 0.0)),
+      ] {
+         if let Some(number) = number {
+            out.raw(name, &number.to_string());
+         }
+      }
+      if let Some((color, share)) = self.border {
+         out.raw("border", &format!("[{},{share}]", quoted(color)));
+      }
       out.text("paint", self.paint);
       out.text("tooltip", self.tooltip);
       out.flag("press", self.press);
       out.flag("menu", self.menu);
+      out.flag("right", self.right);
       out.flag("hide", self.hide);
+      out.end()
+   }
+}
+
+/// Where a [`BoxPlace`]'s nodes go.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BoxSide {
+   /// Before what the box holds.
+   Start,
+   /// After that.
+   #[default]
+   End,
+   /// In its place.
+   Replace,
+   /// Out of the box, right after it. On x86-64 so far.
+   After,
+   /// Over the row the box is in, for a row at the foot of what holds it but
+   /// for [`BoxPlace::below`] boxes. On x86-64 so far.
+   Above,
+}
+
+/// The box of Discord's that `ui.mount-in-box` draws nodes in, for clients whose
+/// [`DecorationsOp::Supports`] has [`DecorationPart::Boxes`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BoxPlace<'a> {
+   /// The box's name in Discord, or how it starts and a `*`.
+   pub on:         &'a str,
+   /// One it has to be in, written the same way.
+   pub under:      Option<&'a str>,
+   /// Ids of what it may be about, of which one has to be in the names or beside them. Empty is
+   /// any.
+   pub ids:        &'a [u64],
+   /// Ids of which none may be there.
+   pub without:    &'a [u64],
+   pub side:       BoxSide,
+   /// How many boxes come after the row, for [`BoxSide::Above`].
+   pub below:      u8,
+   /// Has a row wrap, with the nodes on a line of their own.
+   pub wrap:       bool,
+   /// Pixels above the nodes, and to their left.
+   pub margin:     [f32; 2],
+   /// How high the box itself gets before it scrolls.
+   pub max_height: Option<f32>,
+}
+
+impl BoxPlace<'_> {
+   #[must_use]
+   pub fn json(&self) -> String {
+      let mut out = Fields::default();
+      out.text("on", Some(self.on));
+      out.text("under", self.under);
+      for (name, ids) in [("ids", self.ids), ("without", self.without)] {
+         if !ids.is_empty() {
+            let ids = ids.iter().map(|id| format!("\"{id}\"")).collect::<Vec<_>>();
+            out.raw(name, &format!("[{}]", ids.join(",")));
+         }
+      }
+      out.text("side", match self.side {
+         BoxSide::Start => Some("start"),
+         BoxSide::End => None,
+         BoxSide::Replace => Some("replace"),
+         BoxSide::After => Some("after"),
+         BoxSide::Above => Some("above"),
+      });
+      if self.below > 0 {
+         out.raw("below", &self.below.to_string());
+      }
+      out.flag("wrap", self.wrap);
+      let [top, left] = self.margin;
+      out.raw("margin", &format!("[{top},{left}]"));
+      if let Some(height) = self.max_height {
+         out.raw("max_height", &height.to_string());
+      }
       out.end()
    }
 }
@@ -920,9 +1155,10 @@ names! {
       /// Only inside `message-clicked`. Args `null`, answers the `press` of the piece the click
       /// landed on, or `null` for none.
       Pressed = "pressed",
-      /// Args `{rows: [{id, label, danger?, disabled?, keep?, icon?, checked?, line?}]}`, answers
-      /// `null`: opens a menu at the last press on a [`Pin`], or changes the rows of
-      /// the one open; `keep` leaves it open on a press. Desktop.
+      /// Args `{rows: [{id, label, danger?, disabled?, keep?, icon?, checked?, line?, children?}]}`, answers
+      /// `null`: opens a menu at the last press on a [`Pin`] or for a [`DecorationsKind::HeaderMenu`]
+      /// listener, or changes the rows of the one open; `keep` leaves it open on a press. A row
+      /// with `children`, rows of its own, shows them in a menu beside it. Desktop.
       PinMenu = "pin-menu",
    }
 }
@@ -935,6 +1171,18 @@ names! {
       /// with the right button and the `row` pressed for its menu. Options: a [`Pin`], which is on
       /// Discord's box of that name for as long as this listens.
       Pin = "pin",
+      /// Event: payload `{message, user?}` for a press with the right button on what this plugin
+      /// drew in a message's header, `user` where it drew after their name, with `"menu":true`,
+      /// and the `row` pressed in the menu [`DecorationsOp::PinMenu`] opens there. Options `null`.
+      HeaderMenu = "header-menu",
+      /// Event: payload `{names, ids}` as of `pin`, once a box that wasn't there comes on screen,
+      /// and again when many others did since. Options `{on, under?}`, as in a [`Pin`].
+      Box = "box",
+      /// Event: payload `{channel, message, picked}` as the forward dialog opens on a message of
+      /// `channel`, with `picked` when it was opened for only some of what is on it. Either is
+      /// `null` where there is none, `message` for a forward of something else. Options `null`. On
+      /// x86-64 Windows so far.
+      ForwardDialog = "forward-dialog",
    }
 }
 
@@ -984,16 +1232,37 @@ names! {
       /// `messages-handler.on-send` is asked about, the first two counts and the rest whether it is
       /// one, and `null` outside of it. Desktop.
       Sending = "sending",
+      /// Args `{channel}`, answers `[{name, size, file: string|null}]`, the attachments of the
+      /// message `messages-handler.on-send` is asked about, and `null` outside of it. `file` is
+      /// what `read-file` takes, `null` with its size where the file is not on this computer, like
+      /// a picture pasted from memory. Needs the `files` grant. So far on Windows, x86-64.
+      SendingFiles = "sending-files",
+      /// Args `{file, offset, length}`, answers up to 4 MiB of a file of `sending-files` in
+      /// base64, empty at its end. Fails once the file changed. Needs the `files` grant.
+      ReadFile = "read-file",
+      /// Args `{words: [string]}`, up to 32 of them, answers `null`: teaches Discord's own
+      /// spellcheck the words it doesn't know, as "Add to Dictionary" does.
+      /// [`ComposerKind::SpellChanged`] tells which. So far on Windows, x86-64.
+      SpellLearn = "spell-learn",
+      /// The same to have it forget the words it was taught.
+      SpellUnlearn = "spell-unlearn",
       /// Args `{id, keys: string|null}`, answers `null`.
       SetHoldShortcut = "set-hold-shortcut",
+      /// Args `{}`, answers `null`: closes the edit of a message that has the focus, without saving
+      /// it, as Escape does. x86-64 desktops and macOS.
+      EndEdit = "end-edit",
       /// Args `{items: [string]|null, selected?, title?}`, answers `null`.
       SetPopup = "set-popup",
-      /// Args `{chips: [{text, kind?: "plain"|"primary"|"fix"|"literal"|"undo", hint?}]|null,
+      /// Args `{chips: [{text, kind?: "plain"|"primary"|"fix"|"literal"|"undo", hint?, tooltip?}]|null,
       /// place?: "left"|"right"|"center"|"word", anchor?}`, answers `null`. A row of chips
       /// over the box that takes no keys; presses arrive as `popup` events. With
       /// `word` the highlighted chip sits over the end of `anchor`, the text of
       /// the caret's line up to the middle of the word.
       SetStrip = "set-strip",
+      /// Args `{start, text, ms?}`, answers `null`. A bar in the link color under `text` where it
+      /// stands at `start` in the draft, which stays for `ms` (2600 unless given, 10000 at most)
+      /// and fades over its last 40%. Not shown with Reduced Motion. x86-64 Desktop only.
+      SetMark = "set-mark",
       /// Args `{page, pages}`, answers `null`. Discord's page picker with a
       /// close button, centred over the box; `pages: null` closes it. Presses
       /// arrive as `popup` events `{action: "page", page}` and
@@ -1006,6 +1275,13 @@ names! {
    /// `composer` event kinds for `surfaces::listen`.
    ComposerKind {
       /// Event: payload as `get-draft` answers.
+      ///
+      /// With the options `{"fields": "all"}` this and [`Self::Key`] are also told of the other text
+      /// boxes people write in, and with `{"fields": [name, ..]}` this one only of the boxes with
+      /// those names, focused or not. Such a payload has `field: {id, name, names, focused}`, and
+      /// `id` as the argument `field` has `get-draft`, `set-draft`, `replace-range`, `set-strip`
+      /// and `set-popup` act on that box. One that lost the focus is told of once more with
+      /// `focused: false`. x86-64 Desktop only.
       DraftChanged = "draft-changed",
       /// Filter: payload `{key, ctrl, shift, alt, meta, text}`, answer `{handled: bool}`.
       Key = "key",
@@ -1032,6 +1308,11 @@ names! {
       /// Event, to the owning plugin only: payload `{id, upload, clip: bool}`, a press on a button of
       /// `set-upload-button`. From loader 2026.12.25.1200, x86-64 Desktop only.
       UploadButton = "upload-button",
+      /// Event, to the owning plugin only, with the options `{label, margin?}`: draws a button of
+      /// that text before Save in Discord's own custom status dialog, `margin` pixels from what is
+      /// left of it. A press arrives as `{text, emoji: {id: string|null, name}|null,
+      /// clearAfter: "TODAY"|ms|null}`, what the dialog holds. x86-64 Desktop only.
+      CustomStatus = "custom-status",
       /// Event: payload `{channel}`.
       SendContext = "send-context",
       /// Event: payload `{id, down: bool}`.
@@ -1040,12 +1321,26 @@ names! {
       /// or `{action: "chip"|"context", index, item}` for a strip chip pressed or
       /// right-clicked.
       Popup = "popup",
+      /// Event: payload `{open: bool}`, as the GIF picker opens and within a second of its going.
+      GifPicker = "gif-picker",
+      /// Event, to the plugin that asked only: payload `{forgot: bool, words: [string], running:
+      /// bool}`, the words `spell-learn` taught or `spell-unlearn` took back. Those Discord knew, or
+      /// was never taught, are not among them. `running` is false where no spellcheck runs, which
+      /// leaves the rest undone.
+      SpellChanged = "spell-changed",
    }
 }
 
 names! {
    /// `profile` operations for `surfaces::call`.
    ProfileOp {
+      /// Has Discord's badge window show another tier of the badge it is open on. Args
+      /// `{tile: "<id>"}`, the last id of a press on a [`Pin`] on one of the window's
+      /// `badge-tier` boxes, answers `{key, owned}`: which tier that is. Args `{key, text?}`,
+      /// answers `null`: shows the tier with that `key` as if it was unlocked, with `text` in place
+      /// of when it was, until the window closes. Args `{}`: back to what Discord shows. Needs a
+      /// `badge-shown` listener. Desktop, so far on x86-64.
+      ShowBadgeTier = "show-badge-tier",
       /// Args `{user, guild?}`, answers `null`.
       Open = "open",
       /// Args `{user?}`, answers `null`.
@@ -1060,6 +1355,10 @@ names! {
       /// call only updates the popout of the same `id`. A row opens its user's
       /// profile; a title button arrives as `pressed` with `what` `"popout"`.
       Popout = "popout",
+      /// Args `{rows}` like [`MenusOp::ServerMenu`], answers `null`: opens a menu where a pill or
+      /// square of [`ProfileKind::Buttons`] was last pressed, or changes the rows of the one open.
+      /// A row arrives as `pressed` with `what` `"menu"`, the button's `id`, the `user` and `row`.
+      Menu = "menu",
       /// Args `{title, empty, lines: [{label, tip}], items: [{label, kind: "role"|"user"|"owner",
       /// id?, color?, image?, on?: [line], off?: [line]}]}`, answers `null`. Opens a window with
       /// the items down the left and the picked one's lines beside them, ticked where `on` names
@@ -1081,6 +1380,12 @@ names! {
 names! {
    /// `profile` event kinds for `surfaces::listen`.
    ProfileKind {
+      /// Event: payload `{tiers: [{key, owned}], tiles, shows, picked, owned, own}`, once Discord's
+      /// badge window shows a badge, or another one. `shows` is the key of the tier Discord shows by
+      /// itself, `picked` the one [`ProfileOp::ShowBadgeTier`] had it show before, and `own` is
+      /// whether the badge is yours. `tiles` is empty at first: the event comes again once the tiers
+      /// are laid out, with the id of each one's `badge-tier` box. Desktop, so far on x86-64.
+      BadgeShown = "badge-shown",
       /// Filter: payload `{user, guild?}`, answer `[{title, lines: [markup]}]`.
       Sections = "sections",
       /// Filter: payload `{user, guild?}`, answer
@@ -1093,7 +1398,9 @@ names! {
       /// in the profile's mutual servers.
       ServerRows = "server-rows",
       /// Filter: payload `{user, guild?}`, answer
-      /// `[{id, label, icon?, place?, swatch?, corner?, tooltip?, surfaces?, size?, gap?}]`.
+      /// `[{id, label, icon?, place?, swatch?, corner?, tooltip?, surfaces?, size?, gap?, italic?,
+      /// opacity?, images?, more?, note?, disabled?, tooltip_text?, tooltip_icons?, picture?,
+      /// picture_light?}]`.
       /// `place` is `"row"` (default, a button under the card), `"banner"` (a
       /// small pill on the banner's `corner`, `"left"`, `"right"` or
       /// `"bottom-right"`), `"name"` (a bare icon `size` pixels large in a
@@ -1104,7 +1411,18 @@ names! {
       /// an SVG document); `swatch` is a 0xRRGGBB colour dot drawn in place of the
       /// icon; `tooltip` shows above a pill or square on hover; `surfaces`
       /// limits a pill or square to the `"popout"`, `"modal"` (full profile)
-      /// and/or `"sidebar"` (DM panel) cards, all when absent.
+      /// and/or `"sidebar"` (DM panel) cards, all when absent. `italic` slants the label of a
+      /// pill, which is `opacity` percent as opaque. `"card"` is a card under the profile, as wide
+      /// as it: `label` with the round pictures `images` after it, the last one dimmed under
+      /// `more`, or without any `note` at its other end; `disabled` takes its press. It says
+      /// `"what":"button"` when pressed, and an older host draws a button for it.
+      /// `tooltip_text` and `tooltip_icons`, SVG sources or `"verified"`, are the
+      /// tooltip of an icon under the name in place of `tooltip`. `picture`, the
+      /// path of one of the client's own `platforms/*.svg`, is drawn there in its
+      /// colours in place of `icon`, `picture_light` on a light theme.
+      /// With the option `banner_color: true` the payload also has `banner_color`, the 0xRRGGBB
+      /// Discord filled the banner with once it was drawn, and the filter runs
+      /// again when that changes.
       Buttons = "buttons",
       /// Filter: payload `{user, guild?}`, answer `[{id, label, danger?, icon?, color?}]`, `icon` and `color` as on
       /// a `menus` row.
@@ -1128,7 +1446,7 @@ names! {
       Targets = "targets",
       /// Args `{id, label, icon, unread?, selected?, badge?: {text, color, dark?}}` or `{id, remove: true}`, answers `null`: a button right under Home that looks like a server's, `icon` SVG source, `label` its tooltip and `color` 0xRRGGBB. Needs a `server-button` listener first; goes when that stops.
       ServerButton = "server-button",
-      /// Args `{id, rows: [{id, label, danger?, disabled?, keep?, icon?, checked?, line?}]}`, answers `null`: opens a menu where the button `id` was last pressed, or changes the rows of the one open; `keep` leaves it open on a press.
+      /// Args `{id, rows: [{id, label, danger?, disabled?, keep?, icon?, checked?, line?, children?}]}`, answers `null`: opens a menu where the button `id` was last pressed, or changes the rows of the one open; `keep` leaves it open on a press. `children` are the rows of a submenu, one level deep, and a press on one says its own `id`, so keep those apart. This and the other menus of rows have it since [`ProfileOp::Menu`].
       ServerMenu = "server-menu",
       /// Args `{tabs: [{id, label, icon: {url?, letters?, svg?, color?}, kind?, compact?, number?, badge?: {text, mention?}, typing?, status?}], selected, marks?: [{id, label, icon, folder?, inside?, active?, badge?}], starred?, ...}` or `{remove: true}`, answers `null`: a browser-like bar of tabs over the chat, with a row of bookmarks under them when `marks` is given. Needs a `tab-bar` listener first; goes when that stops.
       TabBar = "tab-bar",
@@ -1140,7 +1458,22 @@ names! {
 names! {
    /// `menus` event kinds for `surfaces::listen`.
    MenusKind {
-      /// Filter: payload `{target, context}  (options: {target})`, answer `[{id, label, danger?, checked?, icon?, after?, before?, group?, alone?, order?, color?, slider?: {min, max, value, decimals?, unit?}, children?: [{id, label, danger?, checked?, icon?, color?, children?} or {separator: true}]}]`; `slider` draws one under the label for a listener with `sliders: true` in its options, and `pressed` gets its new `value`; `checked` draws a checkbox; `icon` is a Mana icon name like `ReactionPlus`, SVG source or an `https` picture; `color` is 0xRRGGBB for the label and icon; `after` places the row below Discord's row of that id (its own, or web's `mute-channel`, `unmute-channel`, `edit-category` and `roles`, which the client gives none), `before` right above one, `group` (ids) last in the group holding one of them, both also by the names `action.place` takes, or named `above-last` last in the group above the menu's last, `alone` in a new group there, shared by the plugin's such rows, when none is there; rows with a lower `order` (0) go first. Targets past the four of `menu-target`, of which `targets` answers the ones this build has: `folder` (context `{folder_id, guild_ids}`), `role` (`{role_id, guild_id?}`), `channel-mention` (`{channel_id}`), `stream` (`{user_id, channel_id, guild_id?}`), `textarea` and `channel-attach` (`{channel_id?}`), and more.
+      /// Filter: payload `{target, context}  (options: {target, emoji?})`, answer `[{id, label, danger?, checked?, radio?, icon?, after?, before?, group?, alone?, order?, color?, slider?: {min, max, value, decimals?, unit?}, children?: [{id, label, danger?, checked?, radio?, icon?, color?, children?} or {separator: true}]}]`; `slider` draws one under the label for a listener with `sliders: true` in its options, and `pressed` gets its new `value`; `checked` draws a checkbox, or a radio button with `radio: true` for a listener with `radios: true` in its options; `icon` is a Mana icon name like `ReactionPlus`, SVG source or an `https` picture; `color` is 0xRRGGBB for the label and icon; `after` places the row below Discord's row of that id (its own, or web's `mute-channel`, `unmute-channel`, `edit-category` and `roles`, which the client gives none), `before` right above one, `group` (ids) last in the group holding one of them, both also by the names `action.place` takes, or named `above-last` last in the group above the menu's last, `alone` in a new group there, shared by the plugin's such rows, when none is there; `hide` (ids) takes Discord's own rows out of a `message` menu, on x86-64 so far; a listener with `modifiers: true` in its options is asked again as Shift, Ctrl or Alt changes over the open menu; rows with a lower `order` (0) go first. Targets past the four of `menu-target`, of which `targets` answers the ones this build has: `folder` (context `{folder_id, guild_ids}`), `role` (`{role_id, guild_id?}`), `channel-mention` (`{channel_id}`), `stream` (`{user_id, channel_id, guild_id?}`), `textarea` and `channel-attach` (`{channel_id?}`), and more.
+      /// Every row and child also takes `disabled: true`, which greys it out and has a press do
+      /// nothing while its own submenu still opens, and `icon: {emoji}` for the picture of an
+      /// emoji. On `status` (`{user_id}`), the menu where you set your status, `replace: "idle"`,
+      /// `"dnd"` or `"invisible"` has Discord's own row of that status list `children` in its
+      /// submenu and keeps the rest of it, its press too; a menu without that row gets this one.
+      ///
+      /// With `emoji` in the options, the `context` on `message` and `textarea` has an `emoji`: what
+      /// the right button was on, as `{id}` or `{text}` and maybe `name`, `{}` for one Discord does
+      /// not say more of, or `null`. Hosts that can't tell leave it out.
+      ///
+      /// Three more targets, in x86-64 Discord so far, whose rows go last: `settings-role`
+      /// (`{role_id}`), the menu on a role in the server's settings, `expression-picker`
+      /// (`{emoji: {id, name, animated} or {text}}`), the one on an emoji in the emoji picker, which
+      /// closes before a press comes, and `registered-game` (`{id?, name?, exe_path?}`), the More
+      /// menu of a game on the Registered Games page. `children` go flat in these.
       Rows = "rows",
       /// Event: payload `{target, id, child?, path?, context}`; `path` lists the submenu rows down to `child` when it is in a submenu's submenu.
       Pressed = "pressed",
@@ -1206,6 +1539,10 @@ names! {
       RequestMembers = "request-members",
       /// Args `{}`, answers `null`. Lets Discord see the user again after `idle-return`.
       ExitIdle = "exit-idle",
+      /// Args `{}`, answers whether it will, as a bool. Has the account in front drop its session
+      /// and connect as a new one, so the next `identify` leaves at once. That ends the call it is
+      /// in, so ask the user first while in one, and only call it for something they picked.
+      Reconnect = "reconnect",
    }
 }
 
@@ -1231,7 +1568,8 @@ names! {
 names! {
    /// `plugin-store` operations for `surfaces::call`.
    PluginStoreOp {
-      /// Args `{}`, answers `[{name, enabled, kind: "wasm"|"js"|"equicord"}]`.
+      /// Args `{}`, answers `[{name, enabled, kind: "wasm"|"js"|"equicord", restart}]`, `restart`
+      /// for one that only starts or stops with Discord.
       List = "list",
       /// Args `{plugin}`, answers `object`.
       GetSettings = "get-settings",
@@ -1257,7 +1595,7 @@ names! {
       OpenFolder = "open-folder",
       /// Args `{}`, answers `[name]`.
       NewPlugins = "new-plugins",
-      /// Args `{}`, answers `[{name, enabled}]`.
+      /// Args `{}`, answers `[{name, enabled, online}]`, `online` for one added by link.
       Themes = "themes",
       /// Args `{name, enabled: bool}`, answers `null`.
       SetTheme = "set-theme",
@@ -1276,6 +1614,22 @@ names! {
       NoticeLog = "notice-log",
       /// Args `{id?}`, answers `null`: forgets that one, or all of them.
       ClearNoticeLog = "clear-notice-log",
+      /// Args `{key, value}`, answers `null`: lets every plugin read `value` under `key` in this
+      /// plugin's name, also after a restart and while this one is off. `null` takes it back.
+      /// Needs no `plugins` grant.
+      Share = "share",
+      /// Args `{plugin, key}`, answers `{enabled, value}`: what `plugin` shares under `key`, `null`
+      /// for nothing, and whether it is on. Needs no `plugins` grant.
+      Shared = "shared",
+      /// Args `{items: [{id, label, kind?: "button"|"check"|"radio", checked?, children?: [item]}]}`,
+      /// answers `null`: the rows this plugin adds to the toolbox while it is on, in place of those
+      /// it had. One with `children` opens a submenu. A pressed row comes as
+      /// `PluginStoreKind::ToolboxPress`. Needs no `plugins` grant.
+      SetToolbox = "set-toolbox",
+      /// Args `{}`, answers `[{plugin, title, items}]`, the rows plugins that are on added.
+      Toolbox = "toolbox",
+      /// Args `{plugin, id}`, answers `null`: presses that row.
+      PressToolbox = "press-toolbox",
    }
 }
 
@@ -1286,6 +1640,12 @@ names! {
       PluginToggled = "plugin-toggled",
       /// Event: payload `{}`.
       PluginsChanged = "plugins-changed",
+      /// Event: payload `{plugin, key, value}`, after a plugin changed what it shares. Needs no
+      /// `plugins` grant.
+      SharedChanged = "shared-changed",
+      /// Event: payload `{id}`, after a row this plugin added to the toolbox was pressed. Needs no
+      /// `plugins` grant.
+      ToolboxPress = "toolbox-press",
    }
 }
 
@@ -1371,6 +1731,11 @@ names! {
       /// Args `{message?}`, answers `null`: gives one message or all their text back, and sends
       /// `drawn` again for the messages on screen.
       Forget = "forget",
+      /// Args `{ids: [id]}`, answers `null`: these are all the messages the plugin keeps in the
+      /// chat after they were deleted. Their JSON has `"deleted":true` for every plugin that
+      /// hears of a click on them, their menu or their buttons. Needs a `deleted` listener first;
+      /// goes when that stops.
+      MarkDeleted = "mark-deleted",
    }
 }
 
@@ -1379,6 +1744,18 @@ names! {
    MessageBodyKind {
       /// Event: payload `{message, content}`, once for each text a message on screen gets.
       Drawn = "drawn",
+      /// Never sent: holds what `mark-deleted` says.
+      Deleted = "deleted",
+   }
+}
+
+names! {
+   /// `games` operations for `surfaces::call`.
+   GamesOp {
+      /// Args `{}`, answers `[{id, name, exe_path}]`: the games Discord's own game detection ever
+      /// found or that were added by hand, as its Registered Games lists them. `id` is the
+      /// application's, `null` for one Discord doesn't know. Desktop.
+      Seen = "seen",
    }
 }
 
@@ -1406,10 +1783,28 @@ names! {
       /// as Create Thread in its menu does. It runs on the next input like `ui.start-gesture`, and
       /// is refused for a message Discord hasn't drawn. Desktop, so far on x86-64.
       CreateThread = "create-thread",
+      /// Args `{message}`, answers `{top, bottom, height}`: the edges of what shows of the text of
+      /// `message` and the height of the window, in its points, or `null` with none of the text
+      /// painted. It takes a frame or two, and until then answers `{waiting: true}`: ask again
+      /// after a short `sleep`. x86-64 desktops and macOS.
+      MessageBounds = "message-bounds",
+      /// Args `{}`, answers Discord's own theme now, `dark`, `light`, `darker` for Ash or
+      /// `midnight` for Onyx, or `null` before it is known. Desktop only.
+      Theme = "theme",
+      /// Args `{theme}`, one of the names `theme` answers, answers `null`: sets the account's
+      /// theme through Discord's own user settings update, as picking it on the Appearance page
+      /// does. Needs `discord-write`. Desktop only.
+      SetTheme = "set-theme",
+      /// Args `{}`, answers how wide a tree mounted as `user-panel` is, in pixels at 100% zoom, or
+      /// `null` before the pointer was over one. Desktop, so far on x86-64.
+      UserPanelWidth = "user-panel-width",
       /// Args `{}`, answers `null`: the panels of `ui.add-user-panel` that are updated from then on
       /// draw under the row with the game or stream you share, in the same card, in place of a
       /// card of their own. Without that row they don't draw. Desktop only.
       PanelsUnderActivity = "panels-under-activity",
+      /// Args `{}`, answers whether Reduced Motion is on, in Discord or, while it follows that, on
+      /// the computer: what `node.set-motion` keeps still for. Desktop only.
+      ReducedMotion = "reduced-motion",
    }
 }
 
@@ -1441,18 +1836,25 @@ names! {
       /// Args `{id}`, answers `null`.
       RemoveHeaderButton = "remove-header-button",
       /// Args `{fields: {<key>: {search?, placeholder?, warning?, presets?, off_while?,
-      /// restart?}}}`, answers `null`: looks for fields of the plugin's own settings page, in
+      /// restart?, stick?, hidden?}}}`, answers `null`: looks for fields of the plugin's own settings page, in
       /// place of those given before. `search` puts a text box over a select's options and
-      /// `placeholder` shows while none is picked, `warning` draws a notice in yellow, `presets`
+      /// `placeholder` shows while none is picked or a text box is empty, `stick` has a slider
+      /// under a `marks:` notice only stop on its marks, `warning` draws a notice in yellow, `presets`
       /// are `#rrggbb` colors a color field offers, and `off_while: {key, is}` greys the field
-      /// out while setting `key` is on `is`. Buttons in one row grey out together, when all of
+      /// out while setting `key` is on `is`, or on one of the values of a list `is`. Buttons in one row grey out together, when all of
       /// them are off or the row's own notice is. `restart` marks a setting that only counts from the
-      /// next start on.
+      /// next start on. `hidden` leaves a field out, for one the plugin draws itself; a host that
+      /// doesn't know it shows the field.
       StyleFields = "style-fields",
-      /// Args `{page?, tab?, own?}`, answers `null`. `tab` is one of
+      /// Args `{page?, tab?, own?, discord?}`, answers `null`. `tab` is one of
       /// Cindercord's own tabs (`"themes"`, `"plugins"`, ...), and `own: true`
-      /// opens the calling plugin's settings.
+      /// opens the calling plugin's settings. `discord` is one of Discord's own
+      /// pages by its web route, like `"voice_and_video"`: `not-found-in-this-build`
+      /// where the running build has no such page.
       Open = "open",
+      /// Args `{}`, answers the routes `open {discord}` takes on this build, `[]` where it
+      /// finds none.
+      DiscordPages = "discord-pages",
    }
 }
 
@@ -1467,6 +1869,11 @@ names! {
       ChannelSettingsOpened = "channel-settings-opened",
       /// Filter: payload `{channel, name}`, answer `{name}`.
       ChannelName = "channel-name",
+      /// Event: payload `{}`, when the plugin's own settings page opens. Desktop only.
+      OwnOpened = "own-opened",
+      /// Event: payload `{}`, when that page closes or another plugin's takes its place. Desktop
+      /// only.
+      OwnClosed = "own-closed",
    }
 }
 

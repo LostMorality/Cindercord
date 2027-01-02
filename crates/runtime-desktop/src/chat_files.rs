@@ -178,6 +178,26 @@ unsafe fn offer(pane: *const u8, paths: *mut RawVec, pasted: bool) -> bool {
    .unwrap_or(false)
 }
 
+/// Has [`crate::sent_files`] note what the pane's tray takes.
+///
+/// # Safety
+///
+/// As [`offer`].
+unsafe fn note(pane: *const u8, paths: *const RawVec) {
+   if pane.is_null() || paths.is_null() {
+      return;
+   }
+   let noted = catch_unwind(AssertUnwindSafe(|| {
+      // SAFETY: forwarded from the caller.
+      if let (Some(channel), Some(files)) = unsafe { (channel_of(pane), read(paths)) } {
+         crate::sent_files::staged(channel, &files);
+      }
+   }));
+   if noted.is_err() {
+      log::error!("chat files: the files added could not be noted");
+   }
+}
+
 unsafe extern "C" fn dropped(
    pane: *mut u8,
    paths: *mut RawVec,
@@ -189,6 +209,10 @@ unsafe extern "C" fn dropped(
    let original = ON_DROP.wait();
    // SAFETY: Discord's own live arguments.
    let taken = unsafe { offer(pane, paths, false) };
+   if !taken {
+      // SAFETY: as above.
+      unsafe { note(pane, paths) };
+   }
    // SAFETY: forwards Discord's arguments. Shift sends at once, which nothing
    // is left for.
    unsafe { original(pane, paths, shift && !taken, window, cx) };
@@ -210,6 +234,8 @@ unsafe extern "C" fn added(
       // SAFETY: Discord's own live arguments.
       unsafe { offer(pane, paths, true) };
    }
+   // SAFETY: as above. The vector is empty once a plugin took the files.
+   unsafe { note(pane, paths) };
    // SAFETY: forwards Discord's arguments.
    unsafe { original(pane, paths, source, len, cx) }
 }
@@ -269,6 +295,7 @@ pub unsafe fn drawn(pane: usize, channel: u64, window: usize, cx: usize) {
          log::warn!("chat files: another account is signed in now, files are left out");
          continue;
       }
+      crate::sent_files::staged(channel, &paths);
       let Some(mut paths) = to_host(&paths) else {
          log::warn!("chat files: Discord's allocator is not located, files are left out");
          return;

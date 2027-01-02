@@ -41,6 +41,10 @@ use std::{
    },
 };
 
+use base64::{
+   Engine as _,
+   engine::general_purpose::URL_SAFE_NO_PAD,
+};
 use phoenix_hook::image::Image;
 use phoenix_runtime::{
    SurfaceError,
@@ -89,6 +93,12 @@ const VOICE_ANSWER: Duration = Duration::from_secs(3);
 /// How long after signing in a socket counts as signed in when Discord has
 /// not said anything on it itself.
 const SIGN_IN: Duration = Duration::from_secs(10);
+/// How long a socket asked to start a new session has to say so. The identify
+/// it answers with within that time is held back.
+const RENEWAL: Duration = Duration::from_secs(5);
+/// How long what makes it do so waits to be handed over, short enough that the
+/// answer still comes within [`RENEWAL`].
+const RENEWAL_WAIT: Duration = Duration::from_secs(3);
 /// How many servers are remembered per socket, to tell which account's it is.
 const GUILDS_KEPT: usize = 64;
 /// What the server takes per request.
@@ -136,6 +146,10 @@ struct Sink {
    /// When it signed in, and whether Discord sent something of its own since.
    signed_in: Option<Instant>,
    live:      bool,
+   /// The account it signed in as.
+   account:   Option<u64>,
+   /// Until when its next identify is held back, see [`renew`].
+   renewing:  Option<Instant>,
    /// When it last sent something other than a heartbeat.
    spoke:     Instant,
    /// The servers its frames named, newest last.
@@ -179,6 +193,8 @@ impl Sink {
          waker,
          signed_in: None,
          live: false,
+         account: None,
+         renewing: None,
          spoke: now,
          guilds: VecDeque::new(),
          sent: VecDeque::new(),
@@ -198,8 +214,9 @@ impl Sink {
       };
       match op {
          HEARTBEAT => {},
-         // Holds the token, so its data stays unread.
+         // Holds the token, of which only the account's id is read.
          IDENTIFY | RESUME => {
+            self.account = d.and_then(|d| account_in(d.get())).or(self.account);
             self.signed_in = Some(now);
             self.live = false;
             self.spoke = now;
@@ -227,6 +244,23 @@ impl Sink {
             }
          },
       }
+   }
+
+   /// Notes a frame Discord sent, unless it is the identify a renewal holds
+   /// back.
+   fn takes(&mut self, text: &str, now: Instant) -> bool {
+      let held = self.renewing.is_some_and(|until| now < until)
+         && serde_json::from_str::<Frame<'_>>(text).is_ok_and(|frame| frame.op == IDENTIFY);
+      if held {
+         self.renewing = None;
+         self.signed_in = None;
+         self.live = false;
+         self.voice = None;
+         self.voice_due = None;
+      } else {
+         self.note(text, now);
+      }
+      held
    }
 
    fn count(&mut self, now: Instant) {
@@ -280,6 +314,19 @@ impl Sink {
    const fn busy(&self) -> bool {
       self.flushing || !self.waiting.is_empty() || self.voice_due.is_some()
    }
+}
+
+/// The account an identify's or a resume's data signs in as: a token starts
+/// with its id.
+fn account_in(data: &str) -> Option<u64> {
+   #[derive(Deserialize)]
+   struct SignIn<'a> {
+      token: &'a str,
+   }
+   let SignIn { token } = serde_json::from_str(data).ok()?;
+   let (id, _) = token.split_once('.')?;
+   let id = URL_SAFE_NO_PAD.decode(id.trim_end_matches('=')).ok()?;
+   std::str::from_utf8(&id).ok()?.parse().ok()
 }
 
 fn channel_of(voice: &Map<String, Value>) -> Option<u64> {
@@ -497,14 +544,64 @@ unsafe extern "C" fn drop_detour(this: *mut c_void) {
    unsafe { (calls.drop_fn)(this) }
 }
 
-/// Notes a frame Discord hands the sink at `this`.
-pub fn sent(this: usize, text: &str) {
+/// Notes a frame Discord hands the sink at `this`. Answers whether to hold it
+/// back.
+#[must_use]
+pub fn sent(this: usize, text: &str) -> bool {
    if !hooked() {
-      return;
+      return false;
    }
-   if let Some(sink) = sinks().iter_mut().find(|sink| sink.at == this) {
-      sink.note(text, Instant::now());
+   sinks()
+      .iter_mut()
+      .find(|sink| sink.at == this)
+      .is_some_and(|sink| sink.takes(text, Instant::now()))
+}
+
+/// The socket of the account `front`. Without knowing whose each one is, only
+/// the single one there is counts.
+fn socket_of(sinks: &[Sink], front: Option<u64>) -> Option<usize> {
+   let signed_in = |sink: &&Sink| sink.signed_in.is_some();
+   let named = sinks
+      .iter()
+      .filter(signed_in)
+      .filter(|sink| front.is_some() && sink.account == front)
+      .max_by_key(|sink| sink.signed_in)
+      .map(|sink| sink.at);
+   let mut all = sinks.iter().filter(signed_in);
+   named.or_else(|| {
+      all.next()
+         .filter(|sink| all.next().is_none() && (sink.account.is_none() || front.is_none()))
+         .map(|sink| sink.at)
+   })
+}
+
+/// Has the account in front sign in again as a new session, as if Discord's
+/// server had ended the one it has and then asked for a new connection. Answers
+/// whether it will.
+///
+/// The client answers the first with an identify on the socket it has. That
+/// one is held back, as the server refuses a second identify on a socket, and
+/// the client identifies on the new one, having no session to resume.
+pub fn renew() -> bool {
+   let front = phoenix_runtime::account::current_user();
+   let mut held = sinks();
+   let Some(at) = socket_of(&held, front) else {
+      return false;
+   };
+   let now = Instant::now();
+   let Some((waker, before)) = held.iter_mut().find(|sink| sink.at == at).map(|sink| {
+      let before = sink.renewing.replace(now + RENEWAL);
+      (sink.waker.clone(), before)
+   }) else {
+      return false;
+   };
+   drop(held);
+   let queued = crate::gateway_send::renew(&waker, now + RENEWAL_WAIT);
+   if !queued && let Some(sink) = sinks().iter_mut().find(|sink| sink.at == at) {
+      // An earlier renewal can still be on its way.
+      sink.renewing = before;
    }
+   queued
 }
 
 /// Sends what waits for the socket of the task polling with `cx`.
@@ -999,6 +1096,40 @@ mod tests {
       assert_eq!(pick(&sinks, &[5], now), Some(0));
       assert_eq!(pick(&sinks, &[6], now), Some(1));
       assert_eq!(pick(&sinks, &[7], now), Some(1));
+   }
+
+   #[test]
+   fn a_renewal_holds_one_identify_back() {
+      let now = Instant::now();
+      let mut sink = sink(now);
+      sink.note(r#"{"op":2,"d":{"token":"MTIz.a.b"}}"#, now);
+      assert_eq!(sink.account, Some(123));
+      assert!(!sink.takes(r#"{"op":2,"d":{"token":"MTIz.a.b"}}"#, now));
+      sink.renewing = Some(now + RENEWAL);
+      assert!(!sink.takes(r#"{"op":1,"d":5}"#, now));
+      assert!(sink.takes(r#"{"op":2,"d":{"token":"MTIz.a.b"}}"#, now));
+      assert!(sink.signed_in.is_none());
+      assert!(!sink.takes(r#"{"op":2,"d":{"token":"MTIz.a.b"}}"#, now));
+      sink.renewing = Some(now + RENEWAL);
+      assert!(!sink.takes(r#"{"op":2,"d":{}}"#, now + RENEWAL));
+   }
+
+   #[test]
+   fn the_account_in_front_is_renewed() {
+      let now = Instant::now();
+      let signed = |at, account| {
+         let mut sink = Sink::new(at, Waker::noop().clone(), now);
+         sink.signed_in = Some(now);
+         sink.account = account;
+         sink
+      };
+      let two = [signed(1, Some(5)), signed(2, Some(6))];
+      assert_eq!(socket_of(&two, Some(6)), Some(2));
+      assert_eq!(socket_of(&two, Some(7)), None);
+      assert_eq!(socket_of(&two, None), None);
+      assert_eq!(socket_of(&[signed(3, None)], Some(6)), Some(3));
+      assert_eq!(socket_of(&two[..1], Some(6)), None);
+      assert_eq!(socket_of(&[sink(now)], Some(6)), None);
    }
 
    #[test]

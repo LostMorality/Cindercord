@@ -8,4 +8,5 @@ publish.workspace = true
 crate-type = [ "cdylib" ]
 
 [dependencies]
-sunbird-sdk = { workspace = true }
+sunbird-sdk          = { workspace = true }
+unicode-segmentation = "1"

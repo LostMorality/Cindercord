@@ -118,7 +118,7 @@ const BODY: &[u8] = b"app-body";
 const TEXT: &[u8] = b"::components::text::Text";
 /// What Discord's ids are from its first summer on, which no pointer and no
 /// text in an entry is.
-const SNOWFLAKES: Range<u64> = 1 << 56..1 << 61;
+pub(super) const SNOWFLAKES: Range<u64> = 1 << 56..1 << 61;
 /// `Option<ElementId>`'s `None`.
 const NO_ID: u8 = 0xFF;
 
@@ -325,6 +325,7 @@ unsafe fn lay_out_div(call: Call) -> usize {
 /// What a `Div`'s layout undoes as it ends: its frame, and the count of added
 /// elements being laid out.
 #[derive(Default)]
+#[expect(clippy::struct_excessive_bools, reason = "one flag per thing to undo")]
 struct Leave {
    depth:  Option<usize>,
    adding: bool,
@@ -332,6 +333,10 @@ struct Leave {
    row:    bool,
    /// A message's text in it was swapped.
    body:   bool,
+   /// The friends page's rows count it among the containers under way.
+   friend: bool,
+   /// Plugins' trees count it the same way.
+   tree:   bool,
 }
 
 impl Drop for Leave {
@@ -341,7 +346,19 @@ impl Drop for Leave {
          adding,
          row,
          body,
+         friend,
+         tree,
       } = *self;
+      #[cfg(x86_desktop)]
+      if friend {
+         crate::friend_requests::laid_out();
+      }
+      #[cfg(not(x86_desktop))]
+      let _ = (friend, tree);
+      #[cfg(x86_desktop)]
+      if tree {
+         crate::box_trees::leave();
+      }
       if row {
          let _ = IN_ROW.try_with(|cell| cell.set(false));
       }
@@ -372,6 +389,7 @@ impl Drop for Leave {
 ///
 /// # Safety
 /// `call` is Discord's, of a `Div`'s layout.
+#[expect(clippy::too_many_lines, reason = "one step per thing that reads the layout")]
 unsafe fn enter(call: &Call) -> Leave {
    let mut leave = Leave::default();
    let inspecting = inspecting();
@@ -381,14 +399,26 @@ unsafe fn enter(call: &Call) -> Leave {
    let marking = crate::edits::clicking();
    let reacting = crate::reactors::wanted();
    let pinning = crate::pins::wanted();
+   let treeing = crate::box_trees::wanted();
+   let fielding = super::reads_fields();
+   let bannering = crate::profile::reads_banner();
+   let dating = super::dates_friends();
    let bodying = crate::bodies::wanted();
    let pressing = crate::toolbar::native();
+   #[cfg(x86_desktop)]
+   if crate::simplified_permissions::folding() {
+      crate::simplified_permissions::laying_out(call.x[0]);
+   }
    if adding()
       || !(inspecting
          || styling
          || marking
          || reacting
          || pinning
+         || treeing
+         || fielding
+         || bannering
+         || dating
          || bodying
          || pressing
          || lensing
@@ -425,6 +455,26 @@ unsafe fn enter(call: &Call) -> Leave {
       // SAFETY: as above, with the name of the `Div`.
       unsafe { crate::toolbar::lay_out(name, interactivity) };
    }
+   let bodies = bodying && !IN_BODY.try_with(Cell::get).unwrap_or(true);
+   #[cfg(x86_desktop)]
+   let held = super::HELD.load(Ordering::Acquire)
+      || pinning && crate::pins::on_held()
+      || treeing && crate::box_trees::in_held();
+   #[cfg(not(x86_desktop))]
+   let held = false;
+   if (bodies || held) && !div.is_null() {
+      // SAFETY: as above.
+      let name = unsafe { own_name(window, div) }.map(|(_, name, _)| name);
+      if name.is_some_and(|name| name == b"msg" || name.starts_with(b"chat-visit-")) {
+         leave.row = !IN_ROW.try_with(|cell| cell.replace(true)).unwrap_or(true);
+      }
+      #[cfg(x86_desktop)]
+      if held {
+         let row = IN_ROW.try_with(Cell::get).unwrap_or(false);
+         // SAFETY: as above, with its name.
+         unsafe { crate::bodies::name_held(div, name, row) };
+      }
+   }
    if pinning
       // SAFETY: as above.
       && let Some((_, name, stack)) = unsafe { own_name(window, div) }
@@ -437,20 +487,79 @@ unsafe fn enter(call: &Call) -> Leave {
       };
       #[cfg(not(all(windows, x86_desktop)))]
       let link = || None;
-      let ids = |_| stack.words().filter(|word| SNOWFLAKES.contains(word)).collect();
+      let ids = |_| {
+         let words = stack.words().filter(|word| SNOWFLAKES.contains(word));
+         #[cfg(x86_desktop)]
+         let words = words.chain(
+            stack
+               .number()
+               .filter(|_| crate::badge_window::is_tile(name))
+               .map(|hash| hash as u64),
+         );
+         words.collect()
+      };
       // SAFETY: as above, with the name of the `Div`.
       unsafe { crate::pins::lay_out(name, div, || stack.names(0).collect(), ids, link) };
+   }
+   #[cfg(x86_desktop)]
+   if treeing
+      && crate::box_trees::above()
+      && !div.is_null()
+      // SAFETY: Discord's live window, whose ID stack this reads.
+      && let Some(stack) = FOUND.get().and_then(|found| unsafe { found.stack(window) })
+   {
+      leave.tree = true;
+      let ids = || {
+         stack
+            .words()
+            .filter(|word| SNOWFLAKES.contains(word))
+            .collect()
+      };
+      // SAFETY: as above.
+      unsafe {
+         let name = own_name(window, div).map(|(_, name, _)| name);
+         let above = || stack.names(0).collect();
+         crate::box_trees::lay_out_around(name, div, window, above, ids);
+      }
+   }
+   if treeing {
+      // SAFETY: as above.
+      unsafe { lay_out_trees(window, div) };
+   }
+   #[cfg(x86_desktop)]
+   if fielding {
+      // SAFETY: as above.
+      unsafe { lay_out_field(window, div) };
+   }
+   #[cfg(x86_desktop)]
+   if dating && !div.is_null() {
+      // SAFETY: as above.
+      let name = unsafe { own_name(window, div) }.map(|(_, name, _)| name);
+      let names = || {
+         FOUND
+            .get()
+            // SAFETY: Discord's live window, whose ID stack this reads.
+            .and_then(|found| unsafe { found.stack(window) })
+            .into_iter()
+            .flat_map(|stack| stack.names(0).collect::<Vec<_>>())
+            .collect()
+      };
+      // SAFETY: as above, with the name of the `Div`.
+      leave.friend = unsafe { crate::friend_requests::lay_out(div, name, names) };
+   }
+   if bannering
+      // SAFETY: as above.
+      && let Some((_, name, stack)) = unsafe { own_name(window, div) }
+   {
+      let ids = || stack.words().filter(|word| SNOWFLAKES.contains(word)).collect();
+      // SAFETY: as above, with the name of the `Div`.
+      unsafe { crate::profile::banner_laid_out(name, div, ids) };
    }
    if !div.is_null() && crate::menu_sliders::shown() {
       // SAFETY: as above.
       unsafe { crate::menu_sliders::lay_out(div) };
    }
-   if bodying && !div.is_null() && !IN_BODY.try_with(Cell::get).unwrap_or(true) {
-      // SAFETY: as above.
-      let name = unsafe { own_name(window, div) }.map(|(_, name, _)| name);
-      if name.is_some_and(|name| name == b"msg" || name.starts_with(b"chat-visit-")) {
-         leave.row = !IN_ROW.try_with(|cell| cell.replace(true)).unwrap_or(true);
-      }
+   if bodies && !div.is_null() {
       let row = IN_ROW.try_with(Cell::get).unwrap_or(false);
       // SAFETY: as above.
       leave.body = unsafe { crate::bodies::lay_out(div, row) };
@@ -574,6 +683,113 @@ unsafe fn lay_out(leave: &mut Leave, window: usize, div: *mut u8) {
    {
       // SAFETY: Discord's live window and the `Div` being laid out.
       unsafe { style(found, window, div, depth) };
+   }
+}
+
+/// Puts plugins' trees in `div`, or after one of its children.
+///
+/// # Safety
+/// `window` is laying out `div`, null or live, before visiting its children.
+unsafe fn lay_out_trees(window: usize, div: *mut u8) {
+   let ids = |stack: Stack<'_>| {
+      stack
+         .words()
+         .filter(|word| SNOWFLAKES.contains(word))
+         .collect::<Vec<_>>()
+   };
+   // SAFETY: forwarded from the caller, with the name of the `Div`.
+   unsafe {
+      if let Some((_, name, stack)) = own_name(window, div) {
+         let above = || stack.names(0).collect();
+         crate::box_trees::lay_out(name, div, window, above, || ids(stack));
+      }
+   }
+   #[cfg(x86_desktop)]
+   if crate::box_trees::beside()
+      && !div.is_null()
+      && let Some(found) = FOUND.get()
+   {
+      let child = |child: *mut u8| {
+         // SAFETY: a live child `Div` of the caller's, whose boxed
+         // `Interactivity` holds its ID as the ID stack does.
+         unsafe {
+            let interactivity = child
+               .add(found.gpui.div.interactivity)
+               .cast::<*mut u8>()
+               .read_unaligned();
+            (!interactivity.is_null())
+               .then(|| interactivity.add(found.layout.element_id))
+               .filter(|id| **id != NO_ID)
+               .and_then(|id| found.id_name(id))
+         }
+      };
+      // SAFETY: the caller's live window and `Div`.
+      unsafe {
+         if let Some(stack) = found.stack(window) {
+            let above = || stack.names(0).collect();
+            crate::box_trees::lay_out_beside(div, window, child, above, || ids(stack));
+         }
+      }
+   }
+}
+
+/// Shows [`crate::composer::fields`] the box `div`, and draws over it what it
+/// answers.
+///
+/// # Safety
+/// `window` is laying out `div`, null or live, before visiting its children.
+#[cfg(x86_desktop)]
+unsafe fn lay_out_field(window: usize, div: *mut u8) {
+   let Some(found) = FOUND.get().filter(|_| !div.is_null()) else {
+      return;
+   };
+   // SAFETY: the `Div` being laid out boxes a live `Interactivity`, and the
+   // window's ID stack is the one it is laid out in.
+   let over = unsafe {
+      let interactivity = div
+         .add(found.gpui.div.interactivity)
+         .cast::<*mut u8>()
+         .read_unaligned();
+      if interactivity.is_null() {
+         return;
+      }
+      crate::composer::fields::lay_out(interactivity, window, || {
+         found
+            .stack(window)
+            .map_or_else(Vec::new, |stack| stack.names(0).collect())
+      })
+   };
+   if let Some(over) = over {
+      // SAFETY: the live `Div`, before it reads its children.
+      unsafe { crate::views::fill(div, Vec::new(), vec![over], false) };
+   }
+}
+
+/// Takes the background off that `div` has under the pointer.
+///
+/// # Safety
+/// `div` is a live `Div` no one else touches during the call.
+pub unsafe fn unhover(div: *mut u8) {
+   let Some(found) = FOUND.get() else {
+      return;
+   };
+   // SAFETY: the caller's live `Div`, whose boxed `Interactivity` keeps its
+   // hover style at the decoded slot.
+   unsafe {
+      let interactivity = div
+         .add(found.gpui.div.interactivity)
+         .cast::<*mut u8>()
+         .read_unaligned();
+      if interactivity.is_null() {
+         return;
+      }
+      let boxed = interactivity
+         .add(found.styles.hover)
+         .cast::<*mut u8>()
+         .read_unaligned();
+      if let Some(hover) = Boxed::open(boxed, found) {
+         hover.style.solid_background([0.0; 4]);
+      }
    }
 }
 

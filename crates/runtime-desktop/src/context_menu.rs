@@ -14,6 +14,8 @@
 //! handlers by string id ([`ItemMenu`]).
 
 #[cfg(x86_desktop)]
+pub mod more;
+#[cfg(x86_desktop)]
 pub mod places;
 pub mod profile;
 
@@ -63,6 +65,7 @@ use phoenix_sigs::{
       UserLocation,
       icon_names,
       message_extras,
+      message_item_drop,
       mute_labels,
       user_location,
    },
@@ -168,6 +171,8 @@ type ItemSelectFn = unsafe extern "C" fn(
    s3: u64,
 ) -> *mut [usize; 3];
 
+/// `drop_in_place` of one menu item.
+type ItemDropFn = unsafe extern "C" fn(*mut u8);
 /// `fn(out, handler, id) -> Vec<Item>`, with room for every argument it reads.
 type ItemSubmenuFn = unsafe extern "C" fn(
    out: *mut RawMenuVec,
@@ -245,6 +250,8 @@ static ROWS_ITEMS: [OnceLock<ItemRows>; 4] = [const { OnceLock::new() }; 4];
 static SELECT_ORIG: [OnceLock<(usize, ItemSelectFn, u64)>; 2] = [const { OnceLock::new() }; 2];
 static MUTE_LABELS: OnceLock<MuteLabels> = OnceLock::new();
 static ITEM_SUBMENU_ORIG: OnceLock<(ItemSubmenuFn, usize)> = OnceLock::new();
+/// The drop of the message menu's items, without which none of them can go.
+static ITEM_DROP: OnceLock<ItemDropFn> = OnceLock::new();
 #[cfg(x86_desktop)]
 type DropdownItemsFn = unsafe extern "C" fn(
    *mut RawMenuVec,
@@ -1170,6 +1177,10 @@ fn stored_message_json(message_id: u64, channel_id: u64) -> String {
 
 /// `json`, or without it an object of only the message's ids.
 fn json_or_ids(json: Option<String>, message_id: u64, channel_id: u64) -> String {
+   crate::bodies::flagged(ids_or(json, message_id, channel_id), message_id)
+}
+
+fn ids_or(json: Option<String>, message_id: u64, channel_id: u64) -> String {
    #[derive(serde::Serialize)]
    struct Ids {
       id:         String,
@@ -1770,6 +1781,9 @@ unsafe fn message_opened(input: *const u8, captured: &Captured) -> crate::menus:
          context.insert("src".to_owned(), url.into());
       }
    }
+   if let Some(emoji) = crate::emoji_press::told(captured.target.id(), Some(captured.target.id())) {
+      context.insert("emoji".to_owned(), emoji);
+   }
    context.insert("message".to_owned(), message);
    crate::menus::Opened {
       targets,
@@ -1878,6 +1892,14 @@ fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'
          return;
       },
    };
+   match crate::located::get("menu::message_item_drop", || message_item_drop(ix, &menus)) {
+      // SAFETY: `sigs` found it as what a menu's rows step drops one of its
+      // items with, which takes the item's address.
+      Ok(drop) => {
+         let _ = ITEM_DROP.set(unsafe { std::mem::transmute::<usize, ItemDropFn>(drop) });
+      },
+      Err(err) => log::warn!("desktop context menu: {err}, Discord's rows stay"),
+   }
    let folder = menus.folder.as_ref();
    // Read before the user menu's builder is hooked: the locator decodes its
    // code, which the hook overwrites.
@@ -2430,7 +2452,7 @@ unsafe extern "C" fn status_menu_detour(
    let is_status = !id.is_null() && unsafe { std::slice::from_raw_parts(id, len) } == STATUS_MENU_ID;
    if is_status
       && !items.is_null()
-      && active(MenuTarget::Status) > 0
+      && (active(MenuTarget::Status) > 0 || crate::menus::wanted_on("status"))
       && let Some(syms) = MENU_SYMS.get()
       && let Some(item_align) = syms.item_align
    {
@@ -2450,10 +2472,170 @@ unsafe extern "C" fn status_menu_detour(
          // SAFETY: as above; the vec is the `Rc`'s value, ours to grow.
          let vec = unsafe { &raw mut (*rc).value };
          add_rows(syms, item_align, vec, Target::Status(me), None);
+         // SAFETY: as above.
+         if !unsafe { menu_vec_sane(vec, syms.layout.size, item_align) } {
+            return;
+         }
+         let opened = crate::menus::Opened {
+            targets: vec!["status"],
+            key:     me,
+            context: format!(r#"{{"user_id":"{me}"}}"#),
+         };
+         with_handler(ON_POPOUT_MENU, || {
+            let menu = MenuRows::Native(syms);
+            let rows = surface_rows(menu, vec, Some(&opened));
+            let rest = replace_submenus(syms, vec, rows);
+            append_surface_rows(menu, vec, &rest);
+         });
       });
    }
    // SAFETY: forwards every argument to the original builder.
    unsafe { original(out, open, id, len, items, cx) }
+}
+
+/// The statuses whose rows open a submenu, by the names
+/// [`crate::menus::Row::replace`] takes.
+const STATUS_ROWS: [(&str, Label); 3] = [
+   ("idle", label("STATUS_IDLE", 0, "Idle")),
+   ("dnd", label("STATUS_DND", 0, "Do Not Disturb")),
+   ("invisible", label("STATUS_INVISIBLE", 0, "Invisible")),
+];
+
+/// Has each of Discord's rows that one of `rows` names list that one's
+/// children, and returns the rows that name none this menu has.
+fn replace_submenus(
+   syms: &MenuSymbols,
+   vec: *mut RawMenuVec,
+   mut rows: Vec<crate::menus::Shown>,
+) -> Vec<crate::menus::Shown> {
+   rows.retain(|row| {
+      let Some(text) = row
+         .replace
+         .as_deref()
+         .filter(|_| !row.children.is_empty())
+         .and_then(|name| STATUS_ROWS.iter().find(|(known, _)| *known == name))
+         .and_then(|(_, label)| {
+            crate::discord_text::texts(&[(label.key.to_owned(), label.english.to_owned())]).pop()
+         })
+      else {
+         return true;
+      };
+      !replace_submenu(syms, vec, &text, &row.children)
+   });
+   rows
+}
+
+/// Has the submenu row labeled `text` build `children` when it opens. The rest
+/// of the row stays as Discord made it.
+#[expect(
+   clippy::cast_ptr_alignment,
+   reason = "the builder is read and written unaligned"
+)]
+fn replace_submenu(
+   syms: &MenuSymbols,
+   vec: *mut RawMenuVec,
+   text: &str,
+   children: &[ShownChild],
+) -> bool {
+   let size = syms.layout.size;
+   let (Some(submenu), Some(items)) = (syms.submenu, menu_items(vec, size)) else {
+      return false;
+   };
+   let Some(at) = items.chunks_exact(size).position(|item| {
+      item.starts_with(&submenu.tag.to_ne_bytes()) && syms.label(item).as_deref() == Some(text)
+   }) else {
+      return false;
+   };
+   let Some(vtbl) = surface_submenu_vtbl() else {
+      return false;
+   };
+   let token = keep_children(children);
+   // SAFETY: item `at` is one of the live `Vec`'s, a submenu whose builder's
+   // `Rc<dyn Fn>` `sigs` decoded at this offset.
+   let builder = unsafe {
+      (*vec)
+         .ptr
+         .cast::<u8>()
+         .add(at * size + submenu.builder)
+         .cast::<[*mut c_void; 2]>()
+   };
+   // SAFETY: as above; the pair is Discord's own `Rc<dyn Fn>`, which only this
+   // item holds.
+   let [rc, old] = unsafe { builder.read_unaligned() };
+   // SAFETY: as above.
+   if let Some(vtbl) = unsafe { reuse_rc(rc.cast(), old.cast(), vtbl, token) } {
+      // SAFETY: the item's builder, whose allocation now holds the token.
+      unsafe { builder.cast::<*const RcFnVtbl>().add(1).write_unaligned(vtbl) };
+      return true;
+   }
+   // One that can't be taken over is kept as it is, so it is never freed twice.
+   let Some(rc) = gpui::alloc_rc_u64(token)
+      .or_else(|| (!crate::X86_CODE).then(|| gpui::pinned_rc_u64(token)))
+   else {
+      return false;
+   };
+   // SAFETY: as above.
+   unsafe { builder.write_unaligned([rc.cast(), ptr::from_ref(vtbl).cast_mut().cast()]) };
+   true
+}
+
+/// Drops the closure in `rc`, an `Rc<dyn Fn>` with vtable `old` nothing else
+/// holds, and puts `token` in its place. Returns `vtbl` with the closure's size
+/// and alignment, by which Discord then frees the allocation it made, or
+/// nothing where the token does not fit or the `Rc` is shared.
+///
+/// # Safety
+///
+/// `rc` and `old` are a live `Rc<dyn Fn>` of Discord's.
+unsafe fn reuse_rc(
+   rc: *mut usize,
+   old: *const RcFnVtbl,
+   vtbl: &RcFnVtbl,
+   token: u64,
+) -> Option<&'static RcFnVtbl> {
+   /// The two counts before the value, which an alignment past theirs pads.
+   const COUNTS: usize = 2 * size_of::<usize>();
+   static MADE: Mutex<Vec<&'static RcFnVtbl>> = Mutex::new(Vec::new());
+
+   if rc.is_null() || old.is_null() {
+      return None;
+   }
+   // SAFETY: the caller's guarantee.
+   let (alone, drop, size, align) = unsafe {
+      (
+         rc.read() == 1 && rc.add(1).read() == 1,
+         (*old).drop_in_place,
+         (*old).size,
+         (*old).align,
+      )
+   };
+   if !alone || size < size_of::<u64>() || align < align_of::<u64>() || align > COUNTS {
+      return None;
+   }
+   let made = {
+      let mut held = MADE.lock().unwrap_or_else(PoisonError::into_inner);
+      let known = held
+         .iter()
+         .copied()
+         .find(|made| made.size == size && made.align == align && made.call == vtbl.call);
+      let made = known.unwrap_or_else(|| {
+         let made: &'static RcFnVtbl = Box::leak(Box::new(RcFnVtbl::sized(vtbl.call, size, align)));
+         held.push(made);
+         made
+      });
+      std::mem::drop(held);
+      made
+   };
+   // SAFETY: the closure is `size` bytes past the counts and only ours, so it
+   // is dropped once, by its own drop, before the token takes its room.
+   unsafe {
+      let value = rc.byte_add(COUNTS);
+      if !drop.is_null() {
+         std::mem::transmute::<*const c_void, unsafe extern "C" fn(*mut usize)>(drop)(value);
+      }
+      value.cast::<u64>().write(token);
+   }
+   Some(made)
 }
 
 /// Appends the plugin rows to the items a builder just finished, which is the
@@ -3438,6 +3620,15 @@ fn look(icon: Option<&str>, color: Option<u32>) -> Option<u16> {
    color.map_or(icon, |color| crate::mana_icons::colored(icon, color))
 }
 
+/// The icon and the checkbox of a row that is `on` or not: none of the latter
+/// when it wants a `radio` button, which its icon's number then stands for.
+fn radio(icon: Option<u16>, on: bool, radio: bool) -> (Option<u16>, Option<bool>) {
+   let drawn = (radio && crate::menu_sliders::wanted())
+      .then(|| crate::mana_icons::radio(icon, on))
+      .flatten();
+   drawn.map_or((icon, Some(on)), |icon| (Some(icon), None))
+}
+
 /// An [`ItemMenu`] item whose id carries `token`.
 fn new_item(layout: &ItemMenu, token: u64, label: &str) -> RawMenuItem {
    let id = format!("{ITEM_ID}{token}");
@@ -3633,7 +3824,10 @@ fn finish_item(
    props: usize,
    action: &ActionMeta,
    checked: Option<bool>,
+   as_radio: bool,
 ) -> RawMenuItem {
+   let icon = row_icon(action);
+   let (icon, checked) = checked.map_or((icon, None), |on| radio(icon, on, as_radio));
    let label_ss = SharedString::from_str(&action.label);
    let id_str = gpui::intern_str(&format!("sunbird-msg-action-{}", action.id));
    // SAFETY: `props_new` fills `props_size` bytes at `props`, inside the item;
@@ -3651,7 +3845,7 @@ fn finish_item(
       (syms.with_id)(&raw mut next, &raw mut item, id_str.as_ptr(), id_str.len());
       let mut item = next;
 
-      if let Some(icon_id) = row_icon(action) {
+      if let Some(icon_id) = icon {
          let mut next = RawMenuItem::zeroed();
          (syms.with_icon)(&raw mut next, &raw mut item, icon_id);
          item = next;
@@ -3694,7 +3888,7 @@ fn action_item(
    item.put(at.on_click_tag, handler);
    item.put(at.on_click, rc_ptr);
    item.put(at.on_click + 8, &raw const MENU_ACTION_VTBL);
-   Some(finish_item(syms, item, at.props, action, None))
+   Some(finish_item(syms, item, at.props, action, None, false))
 }
 
 /// The kind of items a menu being filled holds, and how to add more.
@@ -3801,8 +3995,9 @@ impl MenuRows<'_> {
                   label:   &row.label,
                   danger:  row.danger,
                   checked: row.checked,
+                  radio:   row.radio,
                   icon:    row.icon.as_deref(),
-                  color:   row.color,
+                  color:   row_color(row.color, row.disabled),
                   child:   false,
                },
                &row.children,
@@ -3851,8 +4046,9 @@ fn child_row(child: &ShownChild, inside: bool) -> TokenRow<'_> {
       label:   &child.label,
       danger:  child.danger,
       checked: child.checked,
+      radio:   child.radio,
       icon:    child.icon.as_deref(),
-      color:   child.color,
+      color:   row_color(child.color, child.disabled),
       child:   inside,
    }
 }
@@ -3861,10 +4057,14 @@ fn child_row(child: &ShownChild, inside: bool) -> TokenRow<'_> {
 /// token.
 fn push_item(rows: &ItemRows, vec: *mut RawMenuVec, opens: bool, row: &TokenRow<'_>) {
    let style = &rows.menu.style;
-   let mut item = new_item(&rows.menu, row.token, row.label);
-   if let Some(at) = style.icon
-      && let Some(icon) = crate::menu_sliders::icon(row.token, look(row.icon, row.color))
-   {
+   let (label, shown) = crate::mana_icons::or_in_label(row.label, row.icon);
+   let mut item = new_item(&rows.menu, row.token, &label);
+   let icon = crate::menu_sliders::icon(row.token, look(shown.as_deref(), row.color));
+   let (icon, checked) = row
+      .checked
+      .filter(|_| style.icon.is_some())
+      .map_or((icon, row.checked), |on| radio(icon, on, row.radio));
+   if let (Some(at), Some(icon)) = (style.icon, icon) {
       item.put(at, icon);
    }
    if row.danger
@@ -3872,7 +4072,7 @@ fn push_item(rows: &ItemRows, vec: *mut RawMenuVec, opens: bool, row: &TokenRow<
    {
       item.put(at, ITEM_DANGER);
    }
-   if let (Some(at), Some(checked)) = (style.check, row.checked) {
+   if let (Some(at), Some(checked)) = (style.check, checked) {
       item.put(at, true);
       item.put(at + 1, checked);
    }
@@ -3960,6 +4160,72 @@ fn surface_rows(
    })
 }
 
+/// Takes Discord's rows with one of `ids` out of the message menu `vec`, and
+/// the separators that leaves with nothing above them.
+fn hide_rows(syms: &MenuSymbols, vec: *mut RawMenuVec, ids: &[&str]) {
+   let (Some(&drop), Some(separator)) = (ITEM_DROP.get(), syms.separator_tag) else {
+      return;
+   };
+   let mut going = ids
+      .iter()
+      .filter_map(|id| native_index(syms, vec, id))
+      .collect::<Vec<_>>();
+   going.sort_unstable();
+   going.dedup();
+   if going.is_empty() {
+      return;
+   }
+   let size = syms.layout.size;
+   // SAFETY: `vec` is the live `Vec` of the menu's items, plain values `size`
+   // bytes apart that Rust moves by copying.
+   let items =
+      unsafe { std::slice::from_raw_parts_mut((*vec).ptr.cast::<u8>(), (*vec).len * size) };
+   let mut at = 0;
+   let kept = keep_items(items, size, |_| {
+      at += 1;
+      going.binary_search(&(at - 1)).is_err()
+   });
+   for item in items[kept * size..].chunks_exact_mut(size) {
+      // SAFETY: a whole live item of the type `drop` takes, which the `Vec`
+      // no longer counts below.
+      unsafe { drop(item.as_mut_ptr()) };
+   }
+   let left = tidy_separators(&mut items[..kept * size], size, separator);
+   // SAFETY: the live `Vec`. The items left out are dropped, or separators,
+   // which own nothing.
+   unsafe { (*vec).len = left };
+}
+
+/// Puts the items `stays` turns down behind the others, both in their order,
+/// and answers how many others there are.
+fn keep_items(items: &mut [u8], size: usize, mut stays: impl FnMut(&[u8]) -> bool) -> usize {
+   let mut kept = 0;
+   for at in 0..items.len() / size {
+      if stays(&items[at * size..][..size]) {
+         items[kept * size..(at + 1) * size].rotate_right(size);
+         kept += 1;
+      }
+   }
+   kept
+}
+
+/// Puts the separators with no row above or below them behind the other items
+/// and answers how many others there are.
+fn tidy_separators(items: &mut [u8], size: usize, separator: u64) -> usize {
+   let mut after_row = false;
+   let kept = keep_items(items, size, |item| {
+      let separator = item.starts_with(&separator.to_ne_bytes());
+      let stays = after_row || !separator;
+      after_row = !separator;
+      stays
+   });
+   if after_row {
+      kept
+   } else {
+      kept.saturating_sub(1)
+   }
+}
+
 /// Puts each row that names a place among Discord's own rows there: right
 /// after the row in `after`, right before the one in `before`, else last in
 /// the group holding one of `group`,
@@ -3975,6 +4241,13 @@ fn place_surface_rows(
    let mut below = HashMap::<String, usize>::new();
    let mut grouped = None;
    let mut left = Vec::new();
+   if let MenuRows::Native(syms) = menu {
+      let hidden = rows
+         .iter()
+         .flat_map(|row| row.hide.iter().map(String::as_str))
+         .collect::<Vec<_>>();
+      hide_rows(syms, vec, &hidden);
+   }
    for row in rows {
       // SAFETY: `vec` is the live `Vec` the builder filled.
       let before = unsafe { (*vec).len };
@@ -4066,12 +4339,27 @@ fn push_surface_row(syms: &MenuSymbols, vec: *mut RawMenuVec, row: &crate::menus
          label:   &row.label,
          danger:  row.danger,
          checked: row.checked,
+         radio:   row.radio,
          icon:    row.icon.as_deref(),
-         color:   row.color,
+         color:   row_color(row.color, row.disabled),
          child:   false,
       },
       &row.children,
    );
+}
+
+/// The color of a row, the muted one while it is `disabled`.
+fn row_color(color: Option<u32>, disabled: bool) -> Option<u32> {
+   /// `--text-muted` in the dark theme, where the theme can't be read.
+   const MUTED: u32 = 0x94_95_9C;
+   if !disabled {
+      return color;
+   }
+   Some(
+      crate::mana_theme::read_token("text-muted").map_or(MUTED, |color| {
+         u32::from(color.r) << 16 | u32::from(color.g) << 8 | u32::from(color.b)
+      }),
+   )
 }
 
 /// Pushes `row`, which opens `children` when it has some.
@@ -4162,6 +4450,8 @@ struct TokenRow<'a> {
    label:   &'a str,
    danger:  bool,
    checked: Option<bool>,
+   /// [`crate::menus::Row::radio`].
+   radio:   bool,
    icon:    Option<&'a str>,
    /// [`crate::menus::Row::color`].
    color:   Option<u32>,
@@ -4172,10 +4462,11 @@ struct TokenRow<'a> {
 
 /// What [`finish_item`] needs of a `menus` row.
 fn token_meta(row: &TokenRow<'_>) -> ActionMeta {
+   let (label, icon) = crate::mana_icons::or_in_label(row.label, row.icon);
    ActionMeta {
       id: row.token,
-      label: row.label.to_owned(),
-      icon: row.icon.map(str::to_owned),
+      label,
+      icon,
       color: row.color,
       danger: row.danger,
       priority: 0,
@@ -4207,6 +4498,7 @@ fn token_item(syms: &MenuSymbols, row: &TokenRow<'_>) -> Option<RawMenuItem> {
       at.props,
       &token_meta(row),
       row.checked,
+      row.radio,
    ))
 }
 
@@ -4236,17 +4528,8 @@ fn keep_item_children(token: u64, children: &[ShownChild]) {
 /// `menus` submenus' builder vtable, entering [`build_surface_submenu`].
 static SURFACE_SUBMENU_VTBL: OnceLock<Option<RcFnVtbl>> = OnceLock::new();
 
-/// `row` as a native submenu listing `children` when it opens.
-fn surface_submenu_item(
-   syms: &MenuSymbols,
-   submenu: &SubmenuLayout,
-   row: &TokenRow<'_>,
-   children: &[ShownChild],
-) -> Option<RawMenuItem> {
-   if submenu.props_size != syms.layout.props_size {
-      return None;
-   }
-   let vtbl = SURFACE_SUBMENU_VTBL
+fn surface_submenu_vtbl() -> Option<&'static RcFnVtbl> {
+   SURFACE_SUBMENU_VTBL
       .get_or_init(|| {
          let build = build_surface_submenu as *const () as usize;
          let call = if crate::X86_CODE {
@@ -4265,24 +4548,53 @@ fn surface_submenu_item(
             extra: ptr::null(),
          })
       })
-      .as_ref()?;
-   let token = SURFACE_SUBMENUS
+      .as_ref()
+}
+
+/// Keeps `children` for when their submenu opens, by the token this returns.
+fn keep_children(children: &[ShownChild]) -> u64 {
+   SURFACE_SUBMENUS
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
-      .insert((HANDLER.get(), children.to_vec()));
+      .insert((HANDLER.get(), children.to_vec()))
+}
+
+/// `row` as a native submenu listing `children` when it opens.
+fn surface_submenu_item(
+   syms: &MenuSymbols,
+   submenu: &SubmenuLayout,
+   row: &TokenRow<'_>,
+   children: &[ShownChild],
+) -> Option<RawMenuItem> {
+   if submenu.props_size != syms.layout.props_size {
+      return None;
+   }
+   let vtbl = surface_submenu_vtbl()?;
+   let token = keep_children(children);
    let rc_ptr = gpui::alloc_rc_u64(token)
       .or_else(|| (!crate::X86_CODE).then(|| gpui::pinned_rc_u64(token)))?;
    let mut item = RawMenuItem::zeroed();
    item.put(0, submenu.tag);
    item.put(submenu.builder, rc_ptr);
    item.put(submenu.builder + 8, ptr::from_ref(vtbl));
-   item.put(submenu.kind, submenu.kind_value);
+   if crate::menus::on_status(row.token) {
+      // As in `submenu_item`: only a submenu with a click handler stays open
+      // in the status dropdown.
+      let click = gpui::alloc_rc_u64(row.token)
+         .or_else(|| (!crate::X86_CODE).then(|| gpui::pinned_rc_u64(row.token)))?;
+      item.put(submenu.kind, 1u64);
+      item.put(submenu.kind + 8, click);
+      item.put(submenu.kind + 16, &raw const MENU_ACTION_VTBL);
+   } else {
+      item.put(submenu.kind, submenu.kind_value);
+   }
    Some(finish_item(
       syms,
       item,
       submenu.props,
       &token_meta(row),
       row.checked,
+      row.radio,
    ))
 }
 
@@ -4396,7 +4708,7 @@ fn submenu_item(
    } else {
       item.put(submenu.kind, submenu.kind_value);
    }
-   Some(finish_item(syms, item, submenu.props, action, None))
+   Some(finish_item(syms, item, submenu.props, action, None, false))
 }
 
 /// A submenu's rows as the plugin labels them now, by parent row and the id
@@ -4950,6 +5262,32 @@ mod tests {
    }
 
    #[test]
+   fn separators_go_with_the_rows_between_them() {
+      const LINE: u64 = 7;
+      let items = |tags: &[u64]| {
+         tags
+            .iter()
+            .flat_map(|tag| tag.to_ne_bytes())
+            .collect::<Vec<_>>()
+      };
+      let tidied = |tags: &[u64]| {
+         let mut items = items(tags);
+         let kept = tidy_separators(&mut items, 8, LINE);
+         items.truncate(kept * 8);
+         items
+      };
+      assert_eq!(tidied(&[LINE, 1, LINE, LINE, 2, LINE]), items(&[1, LINE, 2]));
+      assert_eq!(tidied(&[1, LINE, 2]), items(&[1, LINE, 2]));
+      assert_eq!(tidied(&[LINE]), items(&[]));
+
+      let mut rows = items(&[1, 2, 3, 4]);
+      let kept = keep_items(&mut rows, 8, |item| {
+         ![2, 3].iter().any(|tag: &u64| item == tag.to_ne_bytes())
+      });
+      assert_eq!((kept, rows), (2, items(&[1, 4, 2, 3])));
+   }
+
+   #[test]
    fn a_label_is_found_outside_separators() {
       let row =
          |tag: usize, ptr: usize, len: usize| [tag, 7, ptr, len].map(usize::to_ne_bytes).concat();
@@ -5433,6 +5771,41 @@ mod tests {
       assert!(chat_menu_message(id, false).is_none());
       assert_eq!(stored_message(id, 5).as_deref(), Some("since"));
       assert!(!shown(7, target, Some(&copy), || Some(false)));
+   }
+
+   #[test]
+   fn a_submenu_of_discords_takes_our_token_only_where_it_fits() {
+      use std::sync::atomic::{
+         AtomicUsize,
+         Ordering,
+      };
+
+      static DROPPED: AtomicUsize = AtomicUsize::new(0);
+      unsafe extern "C" fn dropped(_: *mut usize) {
+         DROPPED.fetch_add(1, Ordering::Relaxed);
+      }
+      let ours = RcFnVtbl::sized(ptr::dangling(), 8, 8);
+      let vtbl = |size: usize| {
+         RcFnVtbl {
+            drop_in_place: dropped as *const c_void,
+            ..RcFnVtbl::sized(ptr::null(), size, 8)
+         }
+      };
+      let (wide, empty) = (vtbl(16), vtbl(0));
+      let mut rc = [1_usize, 1, 7, 8];
+      // SAFETY: `rc` is laid out as an `Rc` of a 16-byte closure.
+      let made = unsafe { reuse_rc(rc.as_mut_ptr(), &raw const wide, &ours, 42) }.unwrap();
+      assert_eq!((made.size, made.align, made.call), (16, 8, ours.call));
+      assert!(made.drop_in_place.is_null());
+      assert_eq!((rc, DROPPED.load(Ordering::Relaxed)), ([1, 1, 42, 8], 1));
+      // Shared, or without room for the token, it stays as it is.
+      let mut shared = [2_usize, 1, 7, 8];
+      // SAFETY: as above.
+      unsafe {
+         assert!(reuse_rc(shared.as_mut_ptr(), &raw const wide, &ours, 42).is_none());
+         assert!(reuse_rc(rc.as_mut_ptr(), &raw const empty, &ours, 43).is_none());
+      }
+      assert_eq!((shared[2], rc[2], DROPPED.load(Ordering::Relaxed)), (7, 42, 1));
    }
 
    #[test]

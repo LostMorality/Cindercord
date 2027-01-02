@@ -21,6 +21,7 @@ use sunbird::plugin::{
       Command,
       CommandOption,
       CommandShape,
+      File,
       Invocation,
       OptionKind,
       OptionValue,
@@ -28,10 +29,7 @@ use sunbird::plugin::{
       declare_command,
    },
    discord::get,
-   files::{
-      open,
-      stage,
-   },
+   files::stage,
    host::{
       current_user,
       defer,
@@ -92,7 +90,7 @@ struct Asked {
    guild:      Option<u64>,
    delay:      u16,
    resolution: u16,
-   file:       bool,
+   file:       Option<File>,
    url:        Option<String>,
    user:       Option<u64>,
    own_avatar: bool,
@@ -245,17 +243,14 @@ fn is_image(name: &str) -> bool {
 
 /// The first of the file, the address and the person that was given.
 async fn source(asked: &Asked) -> Result<Source, String> {
-   if asked.file {
-      let picked = open("Image attachment to use".to_owned(), Vec::new()).await?;
-      if let Some(file) = picked {
-         if !is_image(&file.name) {
-            return Err("Upload is not an image".to_owned());
-         }
-         return Ok(Source {
-            name:  file.name,
-            bytes: file.bytes,
-         });
+   if let Some(file) = &asked.file {
+      if !is_image(&file.filename) {
+         return Err("Upload is not an image".to_owned());
       }
+      return Ok(Source {
+         name:  file.filename.clone(),
+         bytes: file.bytes.clone(),
+      });
    }
    let url = match (&asked.url, asked.user) {
       (Some(url), _) => url.clone(),
@@ -292,12 +287,12 @@ async fn make(asked: &Asked) -> Result<Vec<u8>, String> {
 
 fn read(invocation: Invocation, place: Place) -> Result<Asked, String> {
    let (mut delay, mut resolution) = (DEFAULT_DELAY, DEFAULT_RESOLUTION);
-   let (mut file, mut url, mut user, mut own_avatar) = (false, None, None, false);
+   let (mut file, mut url, mut user, mut own_avatar) = (None, None, None, false);
    for argument in invocation.arguments {
       match (argument.name.as_str(), argument.value) {
          ("delay", OptionValue::Integer(value)) => delay = value,
          ("resolution", OptionValue::Integer(value)) => resolution = value,
-         ("image", OptionValue::Boolean(value)) => file = value,
+         ("image", OptionValue::Attachment(value)) => file = Some(value),
          ("url", OptionValue::Text(value)) => {
             url = Some(value.trim().to_owned()).filter(|url| !url.is_empty());
          },
@@ -306,7 +301,7 @@ fn read(invocation: Invocation, place: Place) -> Result<Asked, String> {
          _ => {},
       }
    }
-   if !file && url.is_none() && user.is_none() {
+   if file.is_none() && url.is_none() && user.is_none() {
       return Err(NO_IMAGE.to_owned());
    }
    if delay < DEFAULT_DELAY {
@@ -370,9 +365,7 @@ impl Plugin for PetPet {
                 freezes Discord that's your fault.",
                OptionKind::Integer,
             ),
-            // A file option would ask for a file however the command is run, so
-            // this one asks for it only when it is on.
-            option("image", "Image attachment to use", OptionKind::Boolean),
+            option("image", "Image attachment to use", OptionKind::Attachment),
             option("url", "URL to fetch image from", OptionKind::Text),
             option(
                "user",

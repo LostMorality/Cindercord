@@ -12,6 +12,8 @@ use crate::{
    SCHEDULE,
    SPECIFIC,
    WHEN,
+   files::Loaded,
+   picker::Picker,
    places::Info,
    sunbird::plugin::{
       host::now,
@@ -48,7 +50,7 @@ const ERROR: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 
 /// The most of a message the list shows.
 const MOST: usize = 200;
 
-const COLUMN: BoxStyle = BoxStyle {
+pub const COLUMN: BoxStyle = BoxStyle {
    row:          false,
    gap:          0,
    align:        Align::Stretch,
@@ -70,13 +72,13 @@ const COLUMN: BoxStyle = BoxStyle {
    pressable:    false,
 };
 
-const LINE: BoxStyle = BoxStyle {
+pub const LINE: BoxStyle = BoxStyle {
    row: true,
    align: Align::Center,
    ..COLUMN
 };
 
-fn around(tag: u32, style: &BoxStyle, children: &[&Node]) -> Result<Node, UiError> {
+pub fn around(tag: u32, style: &BoxStyle, children: &[&Node]) -> Result<Node, UiError> {
    let node = Node::create_box(tag, style)?;
    for child in children {
       node.insert(child, None);
@@ -84,15 +86,19 @@ fn around(tag: u32, style: &BoxStyle, children: &[&Node]) -> Result<Node, UiErro
    Ok(node)
 }
 
-fn label(text: &str, size: u32, weight: u32, color: &str) -> Result<Node, UiError> {
-   Node::create_label(0, &Label {
+pub fn label(text: &str, size: u32, weight: u32, color: &str) -> Result<Node, UiError> {
+   Node::create_label(0, &words_of(text, size, weight, color))
+}
+
+pub fn words_of(text: &str, size: u32, weight: u32, color: &str) -> Label {
+   Label {
       text: text.to_owned(),
       size,
       weight,
       color: Some(color.to_owned()),
       opacity: 1.0,
       clip: false,
-   })
+   }
 }
 
 fn button(tag: u32, label: &str, style: ButtonStyle) -> Result<Node, UiError> {
@@ -142,9 +148,10 @@ pub struct When {
    pub account: Option<u64>,
    pub channel: u64,
    pub text:    String,
+   pub files:   Vec<Loaded>,
    specific:    bool,
    delay:       String,
-   moment:      String,
+   picker:      Picker,
    error:       Option<String>,
    root:        Node,
    body:        Node,
@@ -157,6 +164,7 @@ impl When {
       account: Option<u64>,
       channel: u64,
       text: String,
+      files: Vec<Loaded>,
       info: &Info,
    ) -> Result<Self, UiError> {
       let target = Node::create_box(WHEN, &BoxStyle {
@@ -182,7 +190,8 @@ impl When {
          ],
       )?;
       target.insert(&words, None);
-      let body = Self::draw(false, "5", "", None)?;
+      let picker = Picker::new()?;
+      let body = Self::draw(false, "5", &picker, None)?;
       let root = around(WHEN, &COLUMN, &[&target, &body])?;
       let footer = footer(WHEN, &[
          button(SCHEDULE, "Schedule", ButtonStyle::Primary)?,
@@ -192,9 +201,10 @@ impl When {
          account,
          channel,
          text,
+         files,
          specific: false,
          delay: "5".to_owned(),
-         moment: String::new(),
+         picker,
          error: None,
          _dialog: dialog("Schedule Message", DialogSize::Small, &root, &footer)?,
          root,
@@ -206,7 +216,7 @@ impl When {
    fn draw(
       specific: bool,
       delay: &str,
-      moment: &str,
+      picker: &Picker,
       error: Option<&str>,
    ) -> Result<Node, UiError> {
       let body = Node::create_box(0, &COLUMN)?;
@@ -235,24 +245,24 @@ impl When {
          ])?,
          None,
       );
-      let (title, value, placeholder) = if specific {
-         ("DATE & TIME", moment, "mm/dd/yyyy, hh:mm AM")
+      if specific {
+         body.insert(&heading("DATE & TIME")?, None);
+         body.insert(&picker.root, None);
       } else {
-         ("DELAY (MINUTES)", delay, "5")
-      };
-      body.insert(&heading(title)?, None);
-      body.insert(
-         &Node::create(
-            FIELD,
-            &Component::Input(Input {
-               initial:     value.to_owned(),
-               placeholder: placeholder.to_owned(),
-               style:       InputStyle::Plain,
-               multiline:   false,
-            }),
-         )?,
-         None,
-      );
+         body.insert(&heading("DELAY (MINUTES)")?, None);
+         body.insert(
+            &Node::create(
+               FIELD,
+               &Component::Input(Input {
+                  initial:     delay.to_owned(),
+                  placeholder: "5".to_owned(),
+                  style:       InputStyle::Plain,
+                  multiline:   false,
+               }),
+            )?,
+            None,
+         );
+      }
       if let Some(error) = error {
          body.insert(
             &around(
@@ -280,7 +290,7 @@ impl When {
       let body = Self::draw(
          self.specific,
          &self.delay,
-         &self.moment,
+         &self.picker,
          self.error.as_deref(),
       )?;
       self.root.remove(&self.body);
@@ -294,12 +304,22 @@ impl When {
       self.redraw()
    }
 
-   pub fn typed(&mut self, text: String) {
+   pub fn typed(&mut self, text: String) -> Result<(), UiError> {
       if self.specific {
-         self.moment = text;
-      } else {
-         self.delay = text;
+         return self.picker.typed(&text);
       }
+      self.delay = text;
+      Ok(())
+   }
+
+   /// A press on the part `tag` of the date and time field.
+   pub fn pressed(&mut self, tag: u32) -> Result<(), UiError> {
+      self.picker.pressed(tag)
+   }
+
+   /// A press outside the popup of that field.
+   pub fn left(&mut self) -> Result<(), UiError> {
+      self.picker.left()
    }
 
    pub fn fail(&mut self, error: String) -> Result<(), UiError> {
@@ -307,11 +327,20 @@ impl When {
       self.redraw()
    }
 
+   /// Closes it and gives back the account it was for, the channel and the
+   /// files.
+   pub fn close(self) -> (Option<u64>, u64, Vec<Loaded>) {
+      (self.account, self.channel, self.files)
+   }
+
    /// When the message goes out, else what is wrong with what was typed.
    pub fn at(&self) -> Result<u64, &'static str> {
       let now = now();
       if self.specific {
-         time::moment(&self.moment)
+         self
+            .picker
+            .local()
+            .and_then(time::utc)
             .filter(|at| *at > now)
             .ok_or("Please select a future date and time")
       } else {
@@ -334,7 +363,7 @@ fn short(text: &str) -> String {
    text.to_owned()
 }
 
-fn icon(svg: &str, size: u32, opacity: f32) -> Result<Node, UiError> {
+pub fn icon(svg: &str, size: u32, opacity: f32) -> Result<Node, UiError> {
    around(
       0,
       &BoxStyle {

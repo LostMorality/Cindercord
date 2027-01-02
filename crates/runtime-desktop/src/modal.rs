@@ -7,9 +7,15 @@
 //! top of the active window — no Win32 popup windows and no `WebView2`
 //! overlays.
 
+mod bar;
 mod boxes;
+pub mod field_keys;
+pub mod layers;
+pub mod over;
 mod panes;
+pub mod reveal;
 pub mod search_select;
+mod turned;
 
 use std::{
    cell::Cell,
@@ -121,7 +127,7 @@ use crate::{
 };
 
 const MAX_HIGHLIGHT_LINES: usize = 600;
-const MONO_FONT: &str = "gg sans mono";
+pub const MONO_FONT: &str = "gg sans mono";
 
 // GitHub-Dark and GitHub-Light syntax accent palettes (ARGB -> HSLA).
 struct SyntaxColors {
@@ -296,6 +302,8 @@ pub enum ModalSection {
       label:       String,
       description: Option<String>,
       initial:     String,
+      /// Shown while the box is empty.
+      placeholder: String,
       /// No `value` was given, so an update leaves what the box holds and
       /// only a box drawn for the first time starts from `initial`.
       keep_text:   bool,
@@ -1359,6 +1367,15 @@ struct PageFieldState {
    set:      u32,
    /// The last ask for the text cursor followed.
    focus:    u32,
+   /// What it does with keys, and the focus id of its editor, 0 when unknown.
+   keys:     Option<field_keys::FieldKeys>,
+   focused:  u64,
+   /// A masked link to put in place of the picked text on its next frame.
+   #[cfg_attr(
+      not(all(x86_desktop, windows)),
+      allow(dead_code, reason = "only Windows reads the clipboard")
+   )]
+   link:     Option<(String, field_keys::Picked)>,
 }
 
 /// Reports kept per box. An echo further behind than this is written.
@@ -1646,6 +1663,14 @@ static PAGE_SLIDERS: LazyLock<Mutex<PageSliders>> = LazyLock::new(|| {
    })
 });
 
+/// The mark a thumb at `value` stops on.
+fn nearest_mark(value: f32, marks: &[SliderMark]) -> Option<f32> {
+   marks
+      .iter()
+      .map(|mark| mark.value)
+      .min_by(|a, b| (a - value).abs().total_cmp(&(b - value).abs()))
+}
+
 /// Recycles page control states and scroll handles after the last frame.
 pub fn recycle_sliders(page: u64) {
    let prefix = format!("sunbird-tree-{page}-");
@@ -1896,6 +1921,9 @@ fn ensure_page_field(
                reported: old.reported,
                set: old.set,
                focus: old.focus,
+               keys: None,
+               focused: 0,
+               link: None,
             }
          },
          None => {
@@ -1910,6 +1938,9 @@ fn ensure_page_field(
                write: None,
                set: 0,
                focus: 0,
+               keys: None,
+               focused: 0,
+               link: None,
             }
          },
       }
@@ -1935,13 +1966,15 @@ pub fn prime_page(spec: &PageModalSpec, app: *mut c_void, window: *mut c_void) {
       let ModalSection::Field {
          id,
          initial,
+         placeholder,
          multiline,
          ..
       } = section
       else {
          continue;
       };
-      let Some(entity) = ensure_page_field(app, window, id, *multiline, "") else {
+      let placeholder = gpui::intern_str(placeholder);
+      let Some(entity) = ensure_page_field(app, window, id, *multiline, placeholder) else {
          continue;
       };
       // SAFETY: a GPUI callback on the main thread, outside any render and
@@ -2041,6 +2074,10 @@ enum ModalAction {
    Secret(u64, String, SecretAction),
    /// A slider's thumb, which a press starts dragging.
    Thumb(crate::slider::Grab),
+   /// A slider drawn as a bar, which a press on moves.
+   Bar(bar::Grab),
+   /// The page and node the pointer is over.
+   Over(u64, u32),
 }
 
 /// Who keeps an action alive. A press is dispatched after the frame that drew
@@ -2449,6 +2486,8 @@ fn pages_live() -> bool {
    active_modal().active.is_some()
       || crate::floating_panels::any()
       || crate::settings_pages::inside_id().is_some()
+      || crate::user_panel::nodes::any()
+      || crate::box_trees::any()
 }
 
 /// Set once the missing listener for selects has been logged, since pages
@@ -2935,7 +2974,11 @@ fn run_action(action: ModalAction, app: *mut c_void) {
       ModalAction::Close => close_active(),
       ModalAction::Secret(page, key, action) => edit_secret(page, &key, action, app),
       ModalAction::PageButton(cb) => page_work(move || cb()),
-      ModalAction::Switch(_) | ModalAction::Select(_) | ModalAction::Thumb(_) => {},
+      ModalAction::Switch(_)
+      | ModalAction::Select(_)
+      | ModalAction::Thumb(_)
+      | ModalAction::Bar(_)
+      | ModalAction::Over(..) => {},
       ModalAction::CopyCode => {
          if let Some(code) = read_field(app, FieldSlot::Code) {
             match phoenix_ui_desktop::copy(&code) {
@@ -4299,6 +4342,90 @@ unsafe fn new_field_entity(
    Some(ent)
 }
 
+/// The text of the field whose `Entity<FieldState>` is at `entity`, `None` where
+/// it is leased.
+///
+/// # Safety
+///
+/// On GPUI's thread with a live `app` that has the entity.
+#[cfg(x86_desktop)]
+pub unsafe fn field_text_at(app: *mut c_void, entity: *const u32) -> Option<String> {
+   // SAFETY: an `Entity` opens with the two halves of its id, all that is read
+   // of it.
+   unsafe {
+      let entity = RawEntity {
+         id_lo: entity.read_unaligned(),
+         id_hi: entity.add(1).read_unaligned(),
+         rest:  [0; 3],
+      };
+      read_field_text(app, &entity)
+   }
+}
+
+/// Puts `element` before the buttons in the footer of the `Modal` at `dialog`.
+///
+/// # Safety
+///
+/// `dialog` holds a live `Modal` no one else touches, on GPUI's thread.
+#[cfg(x86_desktop)]
+#[expect(clippy::cast_ptr_alignment, reason = "a Modal's fields sit word-aligned in it")]
+pub unsafe fn first_in_footer(dialog: *mut u8, mut element: RawAnyElement) -> Option<()> {
+   let symbols = MODAL_SYM.get()?;
+   // SAFETY: the `Vec<AnyElement>` of the caller's `Modal`, which its own
+   // builder appends to the same way and takes `element` over.
+   unsafe {
+      let footer = dialog.add(symbols.layout.footer).cast::<RawVecAny>();
+      if !holds_vec(footer) {
+         log::error!("desktop modal: the footer holds no elements, nothing is added to it");
+         return None;
+      }
+      symbols
+         .vec_push_any
+         .push(footer.cast(), (&raw mut element).cast());
+      let RawVecAny { ptr, len, .. } = footer.read();
+      if holds_vec(footer) && len > 1 {
+         slice::from_raw_parts_mut(ptr, len).rotate_right(1);
+      }
+   }
+   Some(())
+}
+
+/// The words of the editor's `Entity` in the field `entity`, its id first,
+/// `None` where this build doesn't tell or the field is leased.
+///
+/// # Safety
+///
+/// On GPUI's thread with a live `app`, and `entity` a live
+/// `Entity<FieldState>` of its.
+#[cfg(x86_desktop)]
+pub unsafe fn field_editor(
+   app: *mut c_void,
+   entity: *const u32,
+) -> Option<[u64; layout::ENTITY / 8]> {
+   let at = FIELD_SYM.get()?.layout.editor_id?;
+   // SAFETY: an `Entity` opens with the two halves of its id, all `field_ptr`
+   // reads of it.
+   let field = unsafe {
+      let entity = RawEntity {
+         id_lo: entity.read_unaligned(),
+         id_hi: entity.add(1).read_unaligned(),
+         rest:  [0; 3],
+      };
+      field_ptr(app, &entity)
+   };
+   if field.is_null() || field as usize == 1 {
+      return None;
+   }
+   // SAFETY: a live `FieldState`, whose editor's `Entity` is at `at`.
+   Some(unsafe {
+      field
+         .cast::<u8>()
+         .add(at)
+         .cast::<[u64; layout::ENTITY / 8]>()
+         .read_unaligned()
+   })
+}
+
 /// The text of the editor `entity`, an `Entity<RichTextState>` no field of
 /// ours hosts, or `None` where `text_get` reads more of a field than its
 /// editor's id.
@@ -4535,14 +4662,14 @@ static NOT_A_VEC: AtomicBool = AtomicBool::new(false);
 
 /// Whether `sret` holds a plausible `Vec<AnyElement>` header, checked before
 /// anything is pushed onto it.
-const fn holds_vec(sret: *const RawVecAny) -> bool {
-   if sret.is_null() {
+fn holds_vec(sret: *const RawVecAny) -> bool {
+   if sret.is_null() || !sret.is_aligned() {
       return false;
    }
    // SAFETY: `sret` is the return slot the original render just filled, and
    // all three words are plain integers or pointers.
    let vec = unsafe { ptr::read(sret) };
-   vec.len <= vec.cap && vec.cap <= 1 << 16 && (vec.cap == 0 || !vec.ptr.is_null())
+   vec.len <= vec.cap && vec.cap <= 1 << 16 && !vec.ptr.is_null() && vec.ptr.is_aligned()
 }
 
 /// The elements in the `Vec` at `sret`.
@@ -5012,8 +5139,8 @@ unsafe extern "C" fn settings_layer_detour(
 
 const WHITE_SPACE_NOWRAP: u8 = 1;
 const FLEX_NOWRAP: u8 = 0;
-const FLEX_WRAP: u8 = 1;
-const OVERFLOW_SCROLL: u8 = 3;
+pub const FLEX_WRAP: u8 = 1;
+pub const OVERFLOW_SCROLL: u8 = 3;
 /// Room above a slider for its value bubble. With a label row above it, the
 /// bubble rose 15px past a modal body's top edge (measured on Windows), so
 /// this clears that with a few pixels to spare.
@@ -5133,16 +5260,25 @@ fn mono_div(mut any: RawAnyElement, argb: u32) -> Option<RawDiv> {
 /// tall one taller than it is told to unless it is out of the flow.
 fn image_div(url: &str, width: u32, height: u32) -> Option<RawDiv> {
    let px = |len: u32| f32::from(u16::try_from(len).unwrap_or(u16::MAX));
-   let radius = match url.strip_prefix("https://cdn.discordapp.com/") {
-      Some(path) if width == height && path.starts_with("icons/") => px(width) * 0.3,
-      Some(path) if width == height && path.contains("avatars/") => px(width) * 0.5,
-      _ => 0.0,
-   };
-   let mut image = gpui::image_fitted(url, px(width), px(height), radius)?;
+   image_rounded(url, px(width), px(height), None)
+}
+
+/// [`image_div`] with corners of `radius`, or those a picture of Discord's
+/// has.
+fn image_rounded(url: &str, width: f32, height: f32, radius: Option<f32>) -> Option<RawDiv> {
+   let square = width.to_bits() == height.to_bits();
+   let radius = radius.unwrap_or_else(|| {
+      match url.strip_prefix("https://cdn.discordapp.com/") {
+         Some(path) if square && path.starts_with("icons/") => width * 0.3,
+         Some(path) if square && path.contains("avatars/") => width * 0.5,
+         _ => 0.0,
+      }
+   });
+   let mut image = gpui::image_fitted(url, width, height, radius)?;
    let mut wrap = gpui::raw_div()?;
    gpui::style_div(&mut wrap, |s| {
-      s.length(s.at.size[0], gpui_px(px(width)));
-      s.length(s.at.size[1], gpui_px(px(height)));
+      s.length(s.at.size[0], gpui_px(width));
+      s.length(s.at.size[1], gpui_px(height));
       s.float(s.at.flex_shrink, 0.0);
    });
    gpui::push_any(&mut wrap, &mut image).then_some(wrap)
@@ -5172,7 +5308,10 @@ fn with_tick(image: RawDiv) -> Option<RawDiv> {
 
 /// The picture at `url`, round and `size` pixels wide.
 fn avatar_div(url: &str, size: u32) -> Option<RawDiv> {
-   let px = f32::from(u16::try_from(size).unwrap_or(u16::MAX));
+   avatar_rounded(url, f32::from(u16::try_from(size).unwrap_or(u16::MAX)))
+}
+
+fn avatar_rounded(url: &str, px: f32) -> Option<RawDiv> {
    let mut image = gpui::image_any(url, px, px, px / 2.0)?;
    let mut wrap = gpui::raw_div()?;
    gpui::push_any(&mut wrap, &mut image).then_some(wrap)
@@ -5502,6 +5641,100 @@ pub unsafe fn draw_page_nodes(
    gpui::with_app(app, || tree.build(root))
 }
 
+/// `root`'s nodes drawn over the account row, for wasm page `page`.
+///
+/// # Safety
+///
+/// Called during a GPUI render with its live `app` pointer.
+pub unsafe fn draw_user_panel(
+   root: &PageNode,
+   page: u64,
+   on_event: &Arc<dyn Fn(PageEvent) + Send + Sync>,
+   app: *mut c_void,
+) -> Option<RawDiv> {
+   begin_panel_actions(page);
+   let page = page_outside_modal(page);
+   let _scope = scope_actions(page);
+   // The render is not handed its window, which is the workspace's. One that
+   // renders nothing now is another, and GPUI panics when that is asked for a
+   // frame.
+   #[cfg(x86_desktop)]
+   let window = {
+      let window = last_window();
+      // SAFETY: on the UI thread, with the window of a live workspace or null.
+      let renders = unsafe { crate::redraw::read_current_view(window) }.is_some();
+      if renders { window } else { ptr::null_mut() }
+   };
+   #[cfg(not(x86_desktop))]
+   let window = ptr::null_mut();
+   let tree = Tree {
+      msym: MODAL_SYM.get()?,
+      page,
+      section: 0,
+      on_event,
+      width: BodyWidth::Fitted(0.0),
+      window,
+      app,
+      compact: false,
+      interactive: true,
+      listing: Listing::Off,
+   };
+   let mut drawn = tree.build(root)?;
+   over::listen(&mut drawn, page, root.key);
+   Some(drawn)
+}
+
+/// Whether [`draw_user_panel`] and [`draw_box_nodes`] can draw anything.
+pub fn draws_nodes() -> bool {
+   MODAL_SYM.get().is_some()
+}
+
+/// Whether what lies over the page, shows under the pointer, moves, is a bar
+/// or tells of its end can be drawn, by its [`phoenix_runtime::PageControl`].
+pub fn draws_extra(control: phoenix_runtime::PageControl) -> bool {
+   use phoenix_runtime::PageControl;
+   match control {
+      PageControl::Layer => true,
+      PageControl::Floating => crate::deferred::ready() && listens(),
+      PageControl::HoverShown => over::ready() && gpui::supports_hover_style(),
+      PageControl::Motion => ANIMATION_FRAME.get().is_some(),
+      PageControl::SliderBar => bar::ready(),
+      PageControl::ScrollEnd => crate::scrolling::ready(),
+      _ => false,
+   }
+}
+
+/// `root`'s nodes drawn in a box of Discord's own, as wasm page `page`.
+///
+/// # Safety
+///
+/// Called while GPUI renders or lays out, with its live `window` and `app`.
+pub unsafe fn draw_box_nodes(
+   root: &PageNode,
+   page: u64,
+   on_event: &Arc<dyn Fn(PageEvent) + Send + Sync>,
+   window: *mut c_void,
+   app: *mut c_void,
+) -> Option<RawDiv> {
+   /// What a slider in one spans.
+   const WIDTH: f32 = 400.0;
+   let page = page_outside_modal(page);
+   let _scope = scope_actions(page);
+   let tree = Tree {
+      msym: MODAL_SYM.get()?,
+      page,
+      section: 0,
+      on_event,
+      width: BodyWidth::Fitted(WIDTH),
+      window,
+      app,
+      compact: false,
+      interactive: true,
+      listing: Listing::Off,
+   };
+   gpui::with_app(app, || tree.build(root))
+}
+
 /// The header's tree, told apart from the body's: both are drawn for the one
 /// page, and a track is named by the section it is in.
 const HEADER_SECTION: usize = usize::MAX;
@@ -5798,6 +6031,7 @@ fn build_page_body(
             label,
             description,
             initial,
+            placeholder,
             multiline,
             on_change,
             ..
@@ -5805,10 +6039,11 @@ fn build_page_body(
             let field = PageFieldSpec {
                id,
                initial,
-               placeholder: "",
+               placeholder: gpui::intern_str(placeholder),
                multiline: *multiline,
                set: 0,
                focus: 0,
+               keys: None,
                on_change,
             };
             let block = if above.is_some() {
@@ -6537,10 +6772,19 @@ impl Tree<'_> {
    }
 
    fn children(&self, mut div: RawDiv, node: &PageNode) -> RawDiv {
+      let mut follows = false;
       for child in &node.children {
-         if let Some(drawn) = self.build(child) {
+         let mut drawn = self.build(child);
+         if child.extras.hover_shown {
+            follows |= child.extras.layer.is_none();
+            drawn = drawn.and_then(|drawn| self.under_pointer(node, child, drawn));
+         }
+         if let Some(drawn) = drawn {
             div = gpui::push_div(div, drawn);
          }
+      }
+      if follows {
+         over::listen(&mut div, self.page, node.key);
       }
       div
    }
@@ -6619,8 +6863,50 @@ impl Tree<'_> {
       Some(gpui::push_div(wrap, gpui::push_div(ring, dot)))
    }
 
-   #[expect(clippy::too_many_lines, reason = "one arm per node kind")]
+   /// `node` with what [`phoenix_runtime::NodeExtras`] puts around it.
    fn build(&self, node: &PageNode) -> Option<RawDiv> {
+      let mut drawn = match node.extras.reveal {
+         Some(reveal) => self.revealed(node, reveal)?,
+         None => self.build_whole(node)?,
+      };
+      if let Some(motion) = &node.extras.motion {
+         drawn = self.moved(node, motion, drawn)?;
+      }
+      match node.extras.layer {
+         Some(layer) => self.layered(node, layer, drawn),
+         None => Some(drawn),
+      }
+   }
+
+   /// `node` with its tooltip, colors and lines.
+   fn build_whole(&self, node: &PageNode) -> Option<RawDiv> {
+      let drawn = match &node.extras.hover_color {
+         Some(color) => self.recolored(node, color)?,
+         None => self.build_lined(node)?,
+      };
+      match &node.extras.tooltip {
+         // Around one that fills its parent the tooltip would shrink it.
+         Some(tip) if !matches!(&node.kind, PageKind::Box(style) if style.fill) => {
+            let id = format!("{}-tip", self.id(node));
+            let mut tipped = crate::composer::buttons::with_tooltip(drawn, &id, tip)?;
+            let mut wrap = gpui::raw_div()?;
+            gpui::push_any(&mut wrap, &mut tipped).then_some(wrap)
+         },
+         _ => Some(drawn),
+      }
+   }
+
+   /// `node` with the line [`phoenix_runtime::NodeExtras::underline`] asks for.
+   fn build_lined(&self, node: &PageNode) -> Option<RawDiv> {
+      let mut drawn = self.build_kind(node)?;
+      if let Some(color) = &node.extras.underline {
+         boxes::underline(&mut drawn, color);
+      }
+      Some(drawn)
+   }
+
+   #[expect(clippy::too_many_lines, reason = "one arm per node kind")]
+   fn build_kind(&self, node: &PageNode) -> Option<RawDiv> {
       match &node.kind {
          PageKind::Row { gap, align, wrap } => {
             if let [image, badge] = node.children.as_slice()
@@ -6684,7 +6970,22 @@ impl Tree<'_> {
                }
             });
             if max_height.is_some() {
-               scroll = div_with_id(self.msym, scroll, &self.id(node));
+               let id = self.id(node);
+               scroll = div_with_id(self.msym, scroll, &id);
+               if let Some(margin) = node.extras.scroll_end
+                  && crate::scrolling::at_end(
+                     &mut scroll,
+                     &id,
+                     &node.children,
+                     margin,
+                     self.window,
+                     self.app,
+                  )
+               {
+                  let on_event = Arc::clone(self.on_event);
+                  let key = node.key;
+                  page_work(move || on_event(PageEvent::Pressed(key)));
+               }
             }
             if *columns <= 1 {
                return Some(self.children(scroll, node));
@@ -6788,6 +7089,12 @@ impl Tree<'_> {
                let mut wrap = gpui::raw_div()?;
                gpui::push_any(&mut wrap, &mut icon).then_some(wrap)
             };
+            if let Some(color) = node.extras.icon_color.as_deref().and_then(boxes::variable) {
+               let size = if own.is_some() { 16.0 } else { self.icon_px(icon) };
+               let mut icon = gpui::svg_any(crate::icons::path(icon)?, gpui_px(size), color)?;
+               let mut wrap = gpui::raw_div()?;
+               return gpui::push_any(&mut wrap, &mut icon).then_some(wrap);
+            }
             let (IconSpec::Svg(svg), None) = (icon, own) else {
                return draw(icon, *own);
             };
@@ -6815,6 +7122,10 @@ impl Tree<'_> {
             icon: IconSpec::Url(url),
             ..
          } => image_div(url, 20, 20),
+         PageKind::Image { url, width, height } if node.extras.image_radius.is_some() => {
+            let px = |len: u32| f32::from(u16::try_from(len).unwrap_or(u16::MAX));
+            image_rounded(url, px(*width), px(*height), node.extras.image_radius)
+         },
          PageKind::Image { url, width, height } => image_div(url, *width, *height),
          PageKind::Select {
             entries,
@@ -6833,6 +7144,7 @@ impl Tree<'_> {
             with_tick(image_div(url, *width, *height)?)
          },
          PageKind::Box(style) => self.styled_box(node, style),
+         PageKind::Label(label) if node.extras.hover_underline => self.underlined(node, label),
          PageKind::Label(label) => boxes::label_div(label),
          // Segmented controls, progress bars, radios, checkboxes and badges.
          _ => self.discords(node),
@@ -6841,6 +7153,7 @@ impl Tree<'_> {
 
    /// A control only Discord's own component draws, which the runtime only
    /// lets a page hold where this build has it.
+   #[expect(clippy::too_many_lines, reason = "one arm for each control")]
    fn discords(&self, node: &PageNode) -> Option<RawDiv> {
       match &node.kind {
          PageKind::Segmented { entries, selected } => {
@@ -6885,6 +7198,9 @@ impl Tree<'_> {
             let prepared = crate::markup::prepare_dialog(text)?;
             gpui::message_text_div(&prepared, color, note.as_deref())
          },
+         PageKind::VersionText { runs } => {
+            gpui::message_text_div(&*crate::markup::prepare_dialog_runs(runs)?, None, None)
+         },
          PageKind::ServerIcon { guild, size } => crate::server_icon::div(*guild, *size),
          PageKind::Slider {
             min,
@@ -6892,7 +7208,11 @@ impl Tree<'_> {
             step,
             value,
             marks,
-         } => self.slider(node, [*min, *max, *step, *value], marks),
+         } => {
+            let of = [*min, *max, *step, *value];
+            let bar = node.extras.bar.as_ref();
+            bar.map_or_else(|| self.slider(node, of, marks), |bar| self.slider_bar(node, of, bar))
+         },
          PageKind::Range {
             min,
             max,
@@ -7110,8 +7430,19 @@ impl Tree<'_> {
             (state.add(layout.tag).cast::<u32>().read_unaligned() == 0)
                .then(|| state.add(layout.value).cast::<f32>().read_unaligned())
          };
+         let mark = dragged
+            .filter(|dragged| {
+               node.extras.sticks && dragged.to_bits() != slider.seen.to_bits()
+            })
+            .and_then(|dragged| nearest_mark(dragged, marks));
+         if let Some(mark) = mark
+            && dragged != Some(mark)
+         {
+            // SAFETY: as above.
+            unsafe { state.add(layout.value).cast::<f32>().write_unaligned(mark) };
+         }
          if let Some(dragged) =
-            dragged.filter(|&dragged| dragged.to_bits() != slider.seen.to_bits())
+            mark.or(dragged).filter(|&dragged| dragged.to_bits() != slider.seen.to_bits())
          {
             slider.seen = dragged;
             let on_event = Arc::clone(self.on_event);
@@ -7484,6 +7815,7 @@ impl Tree<'_> {
       disabled: bool,
    ) -> Option<RawDiv> {
       let variant = match style {
+         ButtonStyle::Danger if active => BtnVariant::CriticalPrimary,
          ButtonStyle::Danger => BtnVariant::Critical,
          ButtonStyle::Primary => BtnVariant::Primary,
          _ if active => BtnVariant::Primary,
@@ -7522,6 +7854,7 @@ impl Tree<'_> {
       let on_change: Arc<dyn Fn(String) + Send + Sync> =
          Arc::new(move |text| on_event(PageEvent::Typed(key, text)));
       let id = self.id(node);
+      let keys = field_keys::FieldKeys::of(&node.extras, key, multiline, self.on_event);
       let field = PageFieldSpec {
          id: &id,
          initial: text,
@@ -7530,6 +7863,7 @@ impl Tree<'_> {
          multiline,
          set,
          focus,
+         keys: keys.as_ref(),
          on_change: &on_change,
       };
       // SAFETY: called while the overlay renders on the GPUI main thread,
@@ -7591,6 +7925,8 @@ struct PageFieldSpec<'a> {
    set:         u32,
    /// How many times the text cursor was asked for here.
    focus:       u32,
+   /// The keys it takes from the dialog and Discord.
+   keys:        Option<&'a field_keys::FieldKeys>,
    on_change:   &'a Arc<dyn Fn(String) + Send + Sync>,
 }
 
@@ -7981,6 +8317,7 @@ pub fn text_box(
       multiline: false,
       set: 0,
       focus: 1,
+      keys: None,
       on_change,
    })
 }
@@ -8006,6 +8343,7 @@ unsafe fn page_field(
       multiline,
       set,
       focus,
+      keys,
       on_change,
    } = *spec;
    let tf = FIELD_SYM.get()?;
@@ -8035,6 +8373,13 @@ unsafe fn page_field(
    if cursor {
       // SAFETY: the render's live `app` and `window`, and `state` as above.
       unsafe { focus_field(tf, state, app, window) };
+   }
+   // SAFETY: the render's live `app`, and `state` as above.
+   unsafe { field_keys::drawn(tf, id, state, app, keys) };
+   #[cfg(all(x86_desktop, windows))]
+   // SAFETY: as above, and the editor is not leased mid-render either.
+   unsafe {
+      field_keys::put_link(tf, id, state, app);
    }
    'sync: {
       if let Some(fill) = fill {
@@ -8143,6 +8488,7 @@ pub unsafe fn own_field(
       multiline: false,
       set: 0,
       focus: 0,
+      keys: None,
       on_change,
    };
    // SAFETY: the caller's live `window` and `app`.
@@ -8167,7 +8513,9 @@ unsafe fn field_element(
       let mut ta = RawTextArea::zeroed();
       // SAFETY: `entity` is a live handle and `ta` is a zeroed local the
       // constructor writes an initialised `RawTextArea` into.
-      unsafe { (tf.text_area_new)(&raw mut ta, &raw const entity) };
+      crate::composer::fields::ours(|| unsafe {
+         (tf.text_area_new)(&raw mut ta, &raw const entity);
+      });
       if let Some(rows) = tf.layout.text_area_rows {
          ta.put(rows, [1u8, lines]);
          ta.put(rows + 2, [1u8, lines]);
@@ -8183,7 +8531,9 @@ unsafe fn field_element(
       let mut ti = RawTextInput::zeroed();
       // SAFETY: `entity` is a live handle and `ti` is a zeroed local the
       // constructor writes an initialised `RawTextInput` into.
-      unsafe { (tf.text_input_new)(&raw mut ti, &raw const entity) };
+      crate::composer::fields::ours(|| unsafe {
+         (tf.text_input_new)(&raw mut ti, &raw const entity);
+      });
       if let Placeholders::Elements { text_input, .. } = tf.layout.placeholders {
          ti.put(text_input, SharedString::from_static(placeholder));
       }
@@ -8728,6 +9078,17 @@ impl Drop for KeepInit {
 #[cfg(test)]
 mod tests {
    #[test]
+   fn a_thumb_stops_on_the_nearest_mark() {
+      let marks = [5.0, 10.0, 15.0, 30.0, 60.0].map(|value| {
+         phoenix_runtime::SliderMark { value, label: None }
+      });
+      for (at, stop) in [(5.0, 5.0), (20.0, 15.0), (25.0, 30.0), (44.0, 30.0), (46.0, 60.0)] {
+         assert_eq!(super::nearest_mark(at, &marks), Some(stop));
+      }
+      assert_eq!(super::nearest_mark(5.0, &[]), None);
+   }
+
+   #[test]
    fn a_dialog_over_a_dialog_gives_it_back() {
       use std::time::Instant;
 
@@ -8885,6 +9246,7 @@ mod tests {
                marks: Vec::new(),
             },
             children: Vec::new(),
+            extras: phoenix_runtime::NodeExtras::NONE,
          }
       };
       let (page, other) = (0x5eed_0001_u64, 0x5eed_0002_u64);
@@ -8908,6 +9270,7 @@ mod tests {
             align: Align::Start,
          },
          children: vec![slider(1)],
+         extras: phoenix_runtime::NodeExtras::NONE,
       };
       retire_sliders(page, Some(&tree));
       let held = PAGE_SLIDERS.lock().unwrap();

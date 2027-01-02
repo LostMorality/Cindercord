@@ -1,5 +1,5 @@
-//! The custom status dialog, with the original's Keep beside Save. Discord's
-//! own takes no button of a plugin.
+//! The custom status dialog the plugin's own menu row opens, with the original's
+//! Keep beside Save. Discord's own, opened its way, gets a Keep too.
 
 use std::cell::RefCell;
 
@@ -8,7 +8,6 @@ use crate::{
    Emoji,
    Hook,
    Preset,
-   SAVED,
    emoji_url,
    proto::Custom,
    sunbird::plugin::{
@@ -80,8 +79,7 @@ struct Editor {
    emoji:       Option<Emoji>,
    clear_after: ClearAfter,
    input:       Node,
-   root:        Node,
-   presets:     Option<Node>,
+   _root:       Node,
    _footer:     Node,
    _dialog:     Mounted,
 }
@@ -134,42 +132,6 @@ fn emoji_node(emoji: &Emoji) -> Result<Node, UiError> {
    }
 }
 
-/// The kept presets, each with its Delete Preset, none without any.
-fn preset_rows() -> Result<Option<Node>, UiError> {
-   let presets = SAVED.with_borrow(Clone::clone);
-   if presets.is_empty() {
-      return Ok(None);
-   }
-   let list = boxed(&BoxStyle {
-      margin: (16, 0),
-      ..COLUMN
-   })?;
-   list.insert(&label("Status Presets", 14, 600, "header-secondary")?, None);
-   for (preset, tag) in presets.iter().zip(u32::from(Hook::Delete)..) {
-      let row = boxed(&BoxStyle {
-         row: true,
-         align: Align::Center,
-         justify: Justify::Between,
-         ..COLUMN
-      })?;
-      let name = boxed(&BoxStyle {
-         row: true,
-         align: Align::Center,
-         fill: false,
-         max_width: Some(280),
-         ..COLUMN
-      })?;
-      if let Some(emoji) = &preset.emoji {
-         name.insert(&emoji_node(emoji)?, None);
-      }
-      name.insert(&label(&preset.text, 16, 400, "text-default")?, None);
-      row.insert(&name, None);
-      row.insert(&button(tag, "Delete Preset", ButtonStyle::Danger)?, None);
-      list.insert(&row, None);
-   }
-   Ok(Some(list))
-}
-
 fn build(current: Option<Custom>) -> Result<Editor, UiError> {
    let (text, emoji) = current.map_or_else(Default::default, |custom| {
       let emoji = (!custom.emoji_name.is_empty() || custom.emoji_id != 0).then(|| {
@@ -220,10 +182,6 @@ fn build(current: Option<Custom>) -> Result<Editor, UiError> {
    })?;
    clear.insert(&select, None);
    root.insert(&clear, None);
-   let presets = preset_rows()?;
-   if let Some(presets) = &presets {
-      root.insert(presets, None);
-   }
    let footer = Node::create(
       Hook::Dialog.into(),
       &Component::Row(Stack {
@@ -253,8 +211,7 @@ fn build(current: Option<Custom>) -> Result<Editor, UiError> {
       emoji,
       clear_after: CLEAR_AFTER[0].2,
       input,
-      root,
-      presets,
+      _root: root,
       _footer: footer,
       _dialog: dialog,
    })
@@ -316,23 +273,4 @@ pub fn preset() -> Option<Preset> {
          }
       })
    })
-}
-
-pub fn draw_presets() {
-   with(|editor| {
-      let presets = match preset_rows() {
-         Ok(presets) => presets,
-         Err(err) => {
-            write(Level::Warn, &format!("listing the presets: {}", err.name()));
-            return;
-         },
-      };
-      if let Some(old) = editor.presets.take() {
-         editor.root.remove(&old);
-      }
-      if let Some(presets) = &presets {
-         editor.root.insert(presets, None);
-      }
-      editor.presets = presets;
-   });
 }

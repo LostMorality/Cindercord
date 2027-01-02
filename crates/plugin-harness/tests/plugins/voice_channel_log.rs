@@ -99,6 +99,16 @@ scenario!(the_header_button_opens_the_calls_log, |app| {
    assert!(app.page().texts().contains(&"start of call"));
 });
 
+scenario!(a_row_names_its_person_and_takes_the_themes_colors, |app| {
+   let channel = call(app).id();
+   settle(app);
+   open(app);
+   voice(app, Some(channel), &json!({}));
+   let page = app.page();
+   assert_eq!(page.tooltips().last(), Some(&"Ada"));
+   assert_eq!(page.icon_colors(), ["status-positive", "status-positive"]);
+});
+
 scenario!(logs_what_others_do_and_follows_it_live, |app| {
    let channel = call(app).id();
    settle(app);
@@ -145,6 +155,35 @@ scenario!(those_already_there_are_not_logged_as_joining, |app| {
    voice(app, Some(channel), &json!({}));
    open(app);
    assert_eq!(said(app), ["Joined the channel"]);
+});
+
+scenario!(the_first_change_of_someone_already_there_is_logged, |app| {
+   let channel = call(app).id();
+   app.change(Change::Voice {
+      user:    app.me(),
+      channel: None,
+   });
+   // Only the host takes in this one, like a call from before the start.
+   phoenix_runtime::voice::follow(
+      "GUILD_CREATE",
+      &json!({ "id": "9", "voice_states": [{
+         "user_id": FRIEND.to_string(), "channel_id": channel.to_string(), "self_video": true,
+      }] })
+      .to_string(),
+   );
+   app.change(Change::Voice {
+      user:    app.me(),
+      channel: Some(channel),
+   });
+   voice(
+      app,
+      Some(channel),
+      &json!({ "guild_id": "9", "mute": true, "self_video": true }),
+   );
+   open(app);
+   let said = said(app);
+   assert_eq!(said.last().map(String::as_str), Some("Server muted"));
+   assert!(!said.iter().any(|line| line.contains("camera")), "{said:?}");
 });
 
 scenario!(a_switched_off_kind_is_left_out, |app| {
@@ -331,6 +370,31 @@ scenario!(leaving_the_call_ends_it_and_keeps_its_log, |app| {
    settle(app);
    voice(app, Some(channel.id()), &json!({}));
    assert_eq!(said(app).len(), 2, "only the own call is logged");
+});
+
+scenario!(a_change_the_host_knows_ahead_of_a_server_is_logged, |app| {
+   let channel = call(app).id();
+   settle(app);
+   voice(app, Some(channel), &json!({ "guild_id": "9" }));
+   phoenix_runtime::voice::follow(
+      "GUILD_CREATE",
+      &json!({ "id": "9", "voice_states": [{
+         "user_id": FRIEND.to_string(), "channel_id": channel.to_string(), "mute": true,
+      }] })
+      .to_string(),
+   );
+   event(
+      app,
+      "GUILD_CREATE",
+      &json!({ "id": "8", "voice_states": [] }),
+   );
+   voice(
+      app,
+      Some(channel),
+      &json!({ "guild_id": "9", "mute": true }),
+   );
+   open(app);
+   assert_eq!(said(app).last().map(String::as_str), Some("Server muted"));
 });
 
 scenario!(a_new_session_forgets_where_people_were, |app| {

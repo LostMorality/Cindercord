@@ -119,6 +119,22 @@ struct Options {
    )]
    clan_tags:             bool,
    #[setting(
+      key = "removeDisplayNameStyles",
+      title = "Remove Display Name Styles",
+      description = "Remove animated/styled display names in the member list.",
+      default = true,
+      tweak = PlainMemberNames
+   )]
+   _name_styles:          bool,
+   #[setting(
+      key = "alwaysShowUsername",
+      title = "Always Show Username",
+      description = "Always show username instead of status.",
+      default = true,
+      tweak = AlwaysShowUsername
+   )]
+   _always_username:      bool,
+   #[setting(
       key = "accessibilityNotice",
       title = "Accessibility",
       description = "Discord already has a built-in username style option in Accessibility \

@@ -74,6 +74,21 @@ interface gateway {
    /// The stream key of the Go Live stream the account in front runs from this client. It follows
    /// the gateway from the start, so a plugin turned on during a stream has it.
    own-stream: func() -> option<string>;
+
+   /// What someone in a voice channel has on: muted or deafened by a moderator or by themselves,
+   /// their camera and their Go Live stream.
+   record voice-switches {
+      mute: bool,
+      deaf: bool,
+      self-mute: bool,
+      self-deaf: bool,
+      self-video: bool,
+      self-stream: bool,
+   }
+
+   /// What `user` has on in the call `voice-states` lists them in, or `none` for someone in no
+   /// call this client is told about.
+   voice-flags: func(user: snowflake) -> option<voice-switches>;
 }
 
 /// Needs the `gateway` grant. Read-only SQL over the client's own cache, at most 10000 rows.

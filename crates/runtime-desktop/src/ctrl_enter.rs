@@ -107,6 +107,8 @@ unsafe fn observed(a0: *const u8, a1: *const u8, a2: *mut c_void, a3: *mut c_voi
                ObserverArgs::Captures => weak.cast::<*const u8>().read_unaligned(),
                ObserverArgs::Context => weak,
             };
+            #[cfg(x86_desktop)]
+            crate::composer::input::met_editor(weak.cast::<crate::composer::input::EditorEntity>().read_unaligned());
             (
                state.add(layout.handle).cast::<FocusId>().read_unaligned(),
                weak.cast::<u64>().read_unaligned(),
@@ -142,6 +144,21 @@ pub unsafe fn focus(window: *mut u8, entity: u64) {
       // `focused` and holds a live editor's id as `Some`.
       unsafe { window.add(layout.focused).cast::<FocusId>().write_unaligned(id) };
    }
+}
+
+/// The entity id of the editor whose `FocusId` is `focus`, once the caret
+/// observer ran for it.
+#[cfg(x86_desktop)]
+pub fn editor_of(focus: u64) -> Option<u64> {
+   let halves = focus.to_ne_bytes();
+   EDITORS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .iter()
+      .find_map(|(id, entity)| {
+         let own = [id[0].to_ne_bytes(), id[1].to_ne_bytes()].concat();
+         (own == halves).then_some(*entity)
+      })
 }
 
 /// Whether Enter swaps with Ctrl+Enter in `window`: the tweak is held and a

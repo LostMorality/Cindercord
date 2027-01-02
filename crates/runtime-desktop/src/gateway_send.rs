@@ -54,6 +54,11 @@ use crate::{
    located::LazyIndex,
 };
 
+/// An invalid session that can't be resumed, then a request to reconnect.
+const RENEWAL: [&str; 2] = [
+   r#"{"op":9,"d":false,"s":null,"t":null}"#,
+   r#"{"op":7,"d":null,"s":null,"t":null}"#,
+];
 const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 
 #[repr(C)]
@@ -316,6 +321,43 @@ fn queue_frame(frame: String, expires: Instant) {
    }
 }
 
+/// Hands the gateway of the task `waker` wakes what the server sends to end a
+/// session it can't resume, then to have the client connect anew. Answers
+/// whether it has such a gateway.
+pub fn renew(waker: &Waker, expires: Instant) -> bool {
+   if POLL_NEXT[0].get().is_none() {
+      return false;
+   }
+   let found = {
+      let streams = STREAMS.lock().unwrap_or_else(PoisonError::into_inner);
+      streams
+         .iter()
+         .filter(|stream| stream.polled.elapsed() < STREAM_IDLE && stream.waker.will_wake(waker))
+         .max_by_key(|stream| stream.polled)
+         .map(|stream| stream.at)
+   };
+   let Some(at) = found else {
+      return false;
+   };
+   {
+      let mut frames = FRAMES.lock().unwrap_or_else(PoisonError::into_inner);
+      queue_renewal(&mut frames, at, expires);
+   }
+   waker.wake_by_ref();
+   true
+}
+
+/// Ahead of what waits, which is for the session that ends.
+fn queue_renewal(frames: &mut VecDeque<Frame>, at: usize, expires: Instant) {
+   for text in RENEWAL.iter().rev() {
+      frames.push_front(Frame {
+         expires,
+         text: (*text).to_owned(),
+         streams: vec![at],
+      });
+   }
+}
+
 fn record_poll(streams: &mut Vec<Stream>, at: usize, waker: &Waker, now: Instant) -> bool {
    if let Some(stream) = streams.iter_mut().find(|stream| stream.at == at) {
       stream.polled = now;
@@ -452,7 +494,12 @@ unsafe extern "C" fn start_send_detour(
          if !text.trim_start().starts_with('{') {
             return;
          }
-         crate::gateway_requests::sent(this.addr(), text);
+         if crate::gateway_requests::sent(this.addr(), text) {
+            // SAFETY: msg.payload is owned by start_send and will not be forwarded.
+            unsafe { free_host_vec(&mut msg.payload, installed) };
+            dropped = true;
+            return;
+         }
          // An identify holds the token, so send hooks never see one.
          if let Some(identify) = crate::presence::identify(text) {
             // SAFETY: msg.payload is an owned host String.
@@ -528,4 +575,26 @@ unsafe fn replace_host_string(vec: &mut RawVec, new_bytes: &[u8], installed: &In
    vec.cap = new_len;
    vec.ptr = new_ptr;
    vec.len = new_len;
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn a_renewal_goes_ahead_and_to_one_gateway() {
+      let now = Instant::now();
+      let later = now + Duration::from_secs(5);
+      let mut frames = VecDeque::from([Frame {
+         expires: later,
+         text:    "waiting".to_owned(),
+         streams: vec![1, 2],
+      }]);
+      queue_renewal(&mut frames, 1, later);
+      assert_eq!(take_frame(&mut frames, 2, now).as_deref(), Some("waiting"));
+      assert_eq!(take_frame(&mut frames, 1, now).as_deref(), Some(RENEWAL[0]));
+      assert_eq!(take_frame(&mut frames, 1, now).as_deref(), Some(RENEWAL[1]));
+      assert_eq!(take_frame(&mut frames, 1, now).as_deref(), Some("waiting"));
+      assert_eq!(take_frame(&mut frames, 1, now), None);
+   }
 }

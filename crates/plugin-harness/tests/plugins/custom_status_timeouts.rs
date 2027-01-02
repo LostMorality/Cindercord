@@ -3,8 +3,12 @@ use std::time::Duration;
 use phoenix_runtime::account::current_user;
 use plugin_harness::{
    App,
-   UserAction,
+   Surface,
    scenario,
+};
+use serde_json::{
+   Value,
+   json,
 };
 
 #[path = "../../../../plugins/custom-status-timeouts/src/timeouts.rs"]
@@ -20,11 +24,29 @@ use timeouts::{
 };
 use told::Told;
 
-fn row<'app>(app: &'app App, label: &str) -> UserAction<'app> {
-   app.status_actions()
-      .into_iter()
-      .find(|row| row.label() == label)
-      .expect("the status menu has the row")
+/// The rows on the menu where you set your status.
+fn rows(app: &App) -> Vec<Value> {
+   app.menu_rows("status", &json!({}))
+}
+
+/// The id of row `child` of `status`.
+fn child_id(app: &App, status: &str, child: u32) -> String {
+   let rows = rows(app);
+   let row = rows
+      .iter()
+      .find(|row| row["id"] == status)
+      .expect("the status has a row");
+   row["children"][child as usize]["id"]
+      .as_str()
+      .expect("an id")
+      .to_owned()
+}
+
+/// Presses row `child` of `status`, or the row of the status itself.
+fn pick(app: &App, status: &str, child: Option<u32>) {
+   let child = child.map(|child| child_id(app, status, child));
+   let path: Vec<&str> = std::iter::once(status).chain(child.as_deref()).collect();
+   app.press_menu_row("status", &json!({}), &path);
 }
 
 fn labels(extra: &Extra<'_>, forever_on_top: bool) -> Vec<String> {
@@ -151,49 +173,57 @@ fn a_status_taken_after_a_newer_one_was_refused_is_the_one_told() {
    assert_eq!(told.now().as_deref(), Some("dnd"));
 }
 
-scenario!(a_refused_status_leaves_the_end_of_the_one_before, |app| {
-   if app.status_actions().is_empty() || current_user().is_none() {
+scenario!(a_refused_status_leaves_the_end_of_the_one_before, offers = Surface::Menus, |app| {
+   if rows(app).is_empty() || current_user().is_none() {
       return;
    }
    app.pick_status("online");
    app.setting("extraSeconds").text("2");
-   row(app, "Idle").press_row(1, app.user());
+   pick(app, "idle", Some(1));
    app.refuse_status(1);
-   row(app, "Do Not Disturb").press_row(1, app.user());
+   pick(app, "dnd", Some(1));
    assert_eq!(app.status(), "idle");
    app.wait_until("the first status ends", |app| app.status() == "online");
 });
 
-scenario!(each_status_that_can_end_has_a_row, |app| {
-   let rows = app.status_actions();
-   let labels = rows.iter().map(UserAction::label).collect::<Vec<_>>();
-   if !labels.is_empty() {
-      assert_eq!(labels, ["Idle", "Do Not Disturb", "Invisible"]);
+scenario!(each_status_that_can_end_has_a_row, offers = Surface::Menus, |app| {
+   let rows = rows(app);
+   if rows.is_empty() {
+      return;
    }
+   let of = |key: &str| rows.iter().map(|row| row[key].clone()).collect::<Vec<_>>();
+   assert_eq!(of("label"), ["Idle", "Do Not Disturb", "Invisible"]);
+   assert_eq!(of("replace"), ["idle", "dnd", "invisible"]);
+   let listed: Vec<_> = rows[0]["children"]
+      .as_array()
+      .expect("durations")
+      .iter()
+      .map(|child| child["label"].as_str().expect("a label").to_owned())
+      .collect();
+   assert_eq!(listed, labels(&DEFAULTS, true));
 });
 
-scenario!(a_status_ends_after_its_time, |app| {
-   if app.status_actions().is_empty() || current_user().is_none() {
+scenario!(a_status_ends_after_its_time, offers = Surface::Menus, |app| {
+   if rows(app).is_empty() || current_user().is_none() {
       return;
    }
    app.pick_status("online");
    app.setting("extraSeconds").text("1");
-   let first = row(app, "Idle");
    // Forever, then the only row of seconds.
-   first.press_row(1, app.user());
+   pick(app, "idle", Some(1));
    assert_eq!(app.status(), "idle");
    app.elapse(Duration::from_millis(1500));
    app.wait_until("the status ends", |app| app.status() == "online");
    assert!(app.raw_requests().is_empty());
 });
 
-scenario!(another_status_picked_meanwhile_stays, |app| {
-   if app.status_actions().is_empty() {
+scenario!(another_status_picked_meanwhile_stays, offers = Surface::Menus, |app| {
+   if rows(app).is_empty() {
       return;
    }
    app.pick_status("online");
    app.setting("extraSeconds").text("1");
-   row(app, "Idle").press_row(1, app.user());
+   pick(app, "idle", Some(1));
    app.pick_status("dnd");
    app.elapse(Duration::from_millis(1500));
    assert_eq!(app.status(), "dnd");
@@ -204,28 +234,46 @@ scenario!(another_status_picked_meanwhile_stays, |app| {
    assert_eq!(app.status(), "idle");
 });
 
-scenario!(a_status_picked_right_after_another_still_ends, |app| {
-   if app.status_actions().is_empty() || current_user().is_none() {
+scenario!(a_status_picked_right_after_another_still_ends, offers = Surface::Menus, |app| {
+   if rows(app).is_empty() || current_user().is_none() {
       return;
    }
    app.pick_status("online");
    app.setting("extraSeconds").text("5");
-   row(app, "Idle").press_row(1, app.user());
-   row(app, "Do Not Disturb").press_row(1, app.user());
+   pick(app, "idle", Some(1));
+   pick(app, "dnd", Some(1));
    // Discord tells of both once the second is set.
    app.pick_status("idle");
    app.pick_status("dnd");
    app.wait_until("the status ends", |app| app.status() == "online");
 });
 
-scenario!(forever_and_the_row_itself_never_end, |app| {
-   if app.status_actions().is_empty() {
+scenario!(
+   a_row_keeps_its_time_when_the_settings_change,
+   offers = Surface::Menus,
+   |app| {
+      if rows(app).is_empty() {
+         return;
+      }
+      app.pick_status("online");
+      app.setting("extraSeconds").text("1");
+      let forever = child_id(app, "idle", at("Forever"));
+      app.setting("showForeverOnTop").switch(false);
+      app.press_menu_row("status", &json!({}), &["idle", &forever]);
+      assert_eq!(app.status(), "idle");
+      app.elapse(Duration::from_millis(1500));
+      assert_eq!(app.status(), "idle");
+   }
+);
+
+scenario!(forever_and_the_row_itself_never_end, offers = Surface::Menus, |app| {
+   if rows(app).is_empty() {
       return;
    }
    app.pick_status("online");
-   row(app, "Do Not Disturb").press_row(at("Forever"), app.user());
+   pick(app, "dnd", Some(at("Forever")));
    assert_eq!(app.status(), "dnd");
-   row(app, "Invisible").press(app.user());
+   pick(app, "invisible", None);
    assert_eq!(app.status(), "invisible");
    app.elapse(Duration::from_millis(200));
    assert_eq!(app.status(), "invisible");

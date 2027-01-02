@@ -23,7 +23,7 @@ use serde_json::{
 const OPEN: u64 = 1;
 /// A command's own hotkey, held after that.
 const HOTKEY: u64 = 2;
-/// The palette's own keys, held after it, in the order it asks for them.
+/// The palette's own keys, held after it and the rules for its search box, in the order it asks for them.
 #[derive(Clone, Copy)]
 enum Key {
    Down      = 1,
@@ -55,7 +55,7 @@ impl Keys<'_> {
 
 fn open(app: &App) -> Keys<'_> {
    press(app, OPEN);
-   Keys { app, first: 3 }
+   Keys { app, first: 4 }
 }
 
 fn shows(app: &App, text: &str) -> bool {
@@ -81,8 +81,10 @@ scenario!(answers_sums, offers = Surface::Notices, |app| {
 scenario!(lists_every_command_and_pins_one, |app| {
    let keys = open(app);
    keys.press(Key::Down);
+   keys.press(Key::Down);
    for text in [
       "Navigation",
+      "Go Home",
       "Go to Server",
       "Discord",
       "Manage Plugins",
@@ -125,6 +127,38 @@ scenario!(makes_a_command_and_runs_it, |app| {
    keys.press(Key::Enter);
    assert_eq!(app.opened(), ["https://example.com/docs"]);
 });
+
+scenario!(goes_home, |app| {
+   let keys = open(app);
+   app.page().type_text(0, "go home");
+   keys.press(Key::Enter);
+   assert_eq!(app.opened(), ["discord://-/channels/@me"]);
+});
+
+scenario!(
+   goes_through_the_themes,
+   storage = Some(r#"{ "hotkeys": { "discord.toggleTheme": ["ctrl", "shift", "y"] } }"#),
+   |app| {
+      let mut told = Vec::new();
+      for (name, label) in [
+         ("light", "Light"),
+         ("darker", "Ash"),
+         ("dark", "Dark"),
+         ("midnight", "Onyx"),
+         ("light", "Light"),
+      ] {
+         press(app, HOTKEY);
+         let Some(theme) = app.theme() else {
+            // No window surface on this host.
+            assert!(app.toasts().is_empty());
+            return;
+         };
+         assert_eq!(theme, name);
+         told.push(format!("Theme set to {label}."));
+         assert_eq!(app.toasts(), told);
+      }
+   }
+);
 
 scenario!(goes_back_with_backspace, |app| {
    let keys = open(app);
@@ -209,6 +243,42 @@ scenario!(a_sum_too_deep_is_no_sum, |app| {
    assert!(shows(app, "8"), "{:?}", app.page().texts());
 });
 
+/// What the palette asked the settings to open.
+fn opened_pages(app: &App) -> Vec<Value> {
+   app.surface_calls(Surface::SettingsPages)
+      .into_iter()
+      .filter(|(op, _)| op == "open")
+      .map(|(_, args)| args)
+      .collect()
+}
+
+scenario!(
+   opens_the_changelog,
+   offers = Surface::SettingsPages,
+   |app| {
+      let keys = open(app);
+      app.page().type_text(0, "changelog");
+      assert!(shows(app, "Open Changelog"), "{:?}", app.page().texts());
+      keys.press(Key::Enter);
+      assert_eq!(opened_pages(app), [json!({ "tab": "changelog" })]);
+   }
+);
+
+scenario!(
+   opens_a_settings_page_of_discords,
+   offers = Surface::SettingsPages,
+   |app| {
+      let keys = open(app);
+      app.page().type_text(0, "open settings page");
+      keys.press(Key::Enter);
+      app.page().type_text(0, "voice");
+      assert!(shows(app, "Voice & Video"), "{:?}", app.page().texts());
+      keys.press(Key::Enter);
+      assert_eq!(opened_pages(app), [json!({ "discord": "voice_and_video" })]);
+      assert!(app.toasts().is_empty());
+   }
+);
+
 /// The keys the palette asked the host to keep from Discord.
 fn kept(app: &App) -> Vec<String> {
    app.composer_calls()
@@ -262,6 +332,18 @@ scenario!(
       assert!(!shows(app, "Name is required."));
    }
 );
+
+scenario!(a_link_pasted_in_a_message_masks_the_picked_text, |app| {
+   let friend = app.user();
+   friend.display_name("Somebody");
+   friend.befriend();
+   let keys = open(app);
+   app.page().type_text(0, "send dm");
+   keys.press(Key::Enter);
+   let page = app.page();
+   assert!(!page.masks_links(0));
+   assert!(page.masks_links(1));
+});
 
 /// Sends two files in a DM where Discord answers with `slots`, and tells where
 /// they were uploaded to and what the message says of them.

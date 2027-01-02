@@ -2,12 +2,14 @@
 //! launching it. The picked games go out as Playing activities in the
 //! client's presence updates, and rotation switches between them on a timer.
 //!
-//! The original also feeds Discord's running-game store and game-time
-//! reports so the hours count toward Game Time and badges; this host has no
-//! running-game hook, so the games only show on your profile. Its Add Games,
-//! badge progress and report are about those hours, so they are left out too.
+//! The original also feeds Discord's running-game store and sends game-time
+//! reports of its own, so the hours count toward Game Time and badges. Those
+//! are reports of games nobody played, which this port leaves out: the games
+//! only show on your profile, and Add Games, Add to Variety and the setting
+//! for reports of real games are missing. The report has what is left.
 
 mod browser;
+mod report;
 
 use std::cell::{
    Cell,
@@ -591,7 +593,7 @@ impl Plugin for GameIdler {
 
    async fn ui_event(tag: u32, event: Event, _place: Place) {
       match event {
-         Event::Dismissed if browser::is_root(tag) => browser::dismissed(),
+         Event::Dismissed if browser::is_root(tag) => browser::dismissed(tag),
          Event::Press if tag == TAG_BROWSE => browser::open().await,
          Event::Press => browser::pressed(tag).await,
          Event::Input(value) | Event::Submit(value) => browser::typed(tag, value),

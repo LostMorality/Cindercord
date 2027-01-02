@@ -58,6 +58,8 @@ static PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(press as *const c_void);
 static MENU_VTBL: RcFnVtbl = RcFnVtbl::zst(menu_press as *const c_void);
 static WANTED: AtomicBool = AtomicBool::new(false);
 static BY_LINK: AtomicBool = AtomicBool::new(false);
+#[cfg(x86_desktop)]
+static ON_HELD: AtomicBool = AtomicBool::new(false);
 static PINS: LazyLock<RwLock<Pins>> = LazyLock::new(RwLock::default);
 static DRAWN: LazyLock<Mutex<Drawn>> = LazyLock::new(Mutex::default);
 
@@ -115,6 +117,23 @@ struct Spec {
    /// Turns `background` into a gradient from the bottom up, by two pairs of a
    /// share of the way and how opaque it is there.
    fade:       Option<[[f32; 2]; 2]>,
+   /// How opaque `background` is, and how opaque under the pointer.
+   alpha:      Option<f32>,
+   hover:      Option<f32>,
+   /// A line around it, by its color and how opaque that is.
+   border:     Option<(String, f32)>,
+   /// How wide that line is, 1 without one.
+   line:       Option<f32>,
+   /// Between the icon and the text.
+   gap:        f32,
+   /// Its height, with what it holds in the middle.
+   height:     Option<f32>,
+   text_size:  Option<f32>,
+   /// Puts it `over` in one row with the pins of the same inset that say this
+   /// too, in the order they came, so many pixels before the next.
+   row:        Option<f32>,
+   /// Whether a press with the right button on the pin alone is its too.
+   right:      bool,
    /// What the box itself is filled with.
    paint:      Option<String>,
    tooltip:    Option<String>,
@@ -221,20 +240,20 @@ fn drawn() -> MutexGuard<'static, Drawn> {
 }
 
 /// Whether `name` is `pattern`, or starts as one ending in `*` does.
-fn is(pattern: &str, name: &str) -> bool {
+pub fn is(pattern: &str, name: &str) -> bool {
    pattern
       .strip_suffix('*')
       .map_or_else(|| name == pattern, |start| name.starts_with(start))
 }
 
 /// Whether `pattern` is narrow enough to look for.
-fn narrow(pattern: &str) -> bool {
+pub fn narrow(pattern: &str) -> bool {
    let start = pattern.strip_suffix('*').unwrap_or(pattern);
    start.len() >= SHORTEST && !start.contains('*')
 }
 
 /// The numbers written in `name`.
-fn written(name: &str) -> impl Iterator<Item = u64> + '_ {
+pub fn written(name: &str) -> impl Iterator<Item = u64> + '_ {
    name
       .split(|c: char| !c.is_ascii_digit())
       .filter_map(|digits| digits.parse().ok())
@@ -243,11 +262,20 @@ fn written(name: &str) -> impl Iterator<Item = u64> + '_ {
 /// The names from the box a pin is `under`, or the box itself, down to the
 /// box, where `spec` says so of them.
 fn matched<'a, 'n>(spec: &Spec, names: &'a [&'n str]) -> Option<&'a [&'n str]> {
+   within(&spec.on, spec.under.as_deref(), names)
+}
+
+/// As [`matched`], for the box `on` and the one it is `under`.
+pub fn within<'a, 'n>(
+   on: &str,
+   under: Option<&str>,
+   names: &'a [&'n str],
+) -> Option<&'a [&'n str]> {
    let (own, above) = names.split_last()?;
-   if !is(&spec.on, own) {
+   if !is(on, own) {
       return None;
    }
-   let from = match &spec.under {
+   let from = match under {
       Some(under) => above.iter().rposition(|name| is(under, name))?,
       None => above.len(),
    };
@@ -261,7 +289,18 @@ impl Pin {
       let filled = spec.background.is_some() && spec.fill;
       let empty = spec.icon.is_empty() && spec.text.is_none() && !filled;
       let [tall, wide] = spec.padding;
-      let pixels = [spec.size.unwrap_or(0.0), tall, wide, spec.radius];
+      let pixels = [
+         spec.size.unwrap_or(0.0),
+         tall,
+         wide,
+         spec.radius,
+         spec.gap,
+         spec.height.unwrap_or(0.0),
+         spec.text_size.unwrap_or(0.0),
+         spec.row.unwrap_or(0.0),
+         spec.line.unwrap_or(0.0),
+      ];
+      let shares = [spec.alpha, spec.hover, spec.border.as_ref().map(|(_, share)| *share)];
       let inset = [spec.inset.top, spec.inset.right, spec.inset.bottom, spec.inset.left];
       if !narrow(&spec.on)
          || !spec.under.as_deref().is_none_or(narrow)
@@ -269,6 +308,7 @@ impl Pin {
          || !spec.fade.as_ref().is_none_or(|fade| {
             fade.iter().flatten().all(|share| (0.0..=1.0).contains(share))
          })
+         || !shares.iter().flatten().all(|share| (0.0..=1.0).contains(share))
          || !pixels.iter().all(|px| (0.0..=512.0).contains(px))
          || !inset.iter().flatten().all(|px| (-512.0..=512.0).contains(px))
       {
@@ -308,13 +348,24 @@ impl Pin {
    fn draw(&self, payload: &str) -> Option<RawAnyElement> {
       let spec = &self.spec;
       let px = |px: f32| gpui_px(crate::headers::chrome_px(px));
-      let mut cell = gpui::h_row(0.0, false)?;
+      let share = |[h, s, l, a]: [f32; 4], share: f32| [h, s, l, a * share];
+      let mut cell = gpui::h_row(crate::headers::chrome_px(spec.gap), false)?;
       gpui::style_div(&mut cell, |s| {
          for (at, side) in s.at.padding.into_iter().enumerate() {
             s.length(side, px(spec.padding[at % 2]));
          }
          s.lengths(&s.at.corner_radii, px(spec.radius));
          s.float(s.at.flex_shrink, 0.0);
+         if let Some(height) = spec.height {
+            s.length(s.at.size[1], px(height));
+            s.set(s.at.align_items, CENTER);
+         }
+         if let Some((line, seen)) = &spec.border
+            && let Some(line) = color(line)
+         {
+            s.lengths(&s.at.border_widths, gpui_px(spec.line.unwrap_or(1.0)));
+            s.hsla(s.at.border_color, share(line, *seen));
+         }
          if spec.fill {
             s.length(s.at.size[0], gpui::W_FULL);
             s.length(s.at.size[1], gpui::W_FULL);
@@ -330,10 +381,17 @@ impl Pin {
                      stops.map(|[at, share]| ([h, s1, l, a * share], at)),
                   );
                },
-               None => s.solid_background(background),
+               None => s.solid_background(share(background, spec.alpha.unwrap_or(1.0))),
             }
          }
       });
+      #[cfg(all(windows, x86_desktop))]
+      if let Some(hover) = spec.hover
+         && let Some(background) = spec.background.as_deref().and_then(color)
+      {
+         let id = format!("pin-cell-{}", self.listener.id);
+         gpui::hover_background(&mut cell, &id, share(background, hover));
+      }
       let tint = spec
          .color
          .as_deref()
@@ -361,28 +419,37 @@ impl Pin {
       }
       if let Some(text) = &spec.text {
          let weight = Some(spec.weight.unwrap_or(500.0));
-         cell = gpui::push_div(cell, gpui::text_line(text, tint, 12.0, weight)?);
+         let size = spec.text_size.map_or(12.0, crate::headers::chrome_px);
+         cell = gpui::push_div(cell, gpui::text_line(text, tint, size, weight)?);
       }
-      if spec.press {
-         gpui::pointing(&mut cell);
-         let token = drawn().token(&self.listener, payload);
-         modal::listen_mouse_down(
-            &mut cell,
-            std::ptr::without_provenance_mut(token),
-            &PRESS_VTBL,
-         );
+      if spec.press || spec.right {
+         let data = std::ptr::without_provenance_mut(drawn().token(&self.listener, payload));
+         if spec.press {
+            gpui::pointing(&mut cell);
+            modal::listen_mouse_down(&mut cell, data, &PRESS_VTBL);
+         }
+         if spec.right {
+            modal::listen_mouse_down(&mut cell, data, &MENU_VTBL);
+         }
       }
-      let mut made = match &spec.tooltip {
+      match &spec.tooltip {
          Some(tooltip) if crate::hover_bar::has_tooltips() => {
             let id = format!("pin-{}", self.listener.id);
-            crate::hover_bar::with_tooltip(cell, &id, tooltip)?
+            crate::hover_bar::with_tooltip(cell, &id, tooltip)
          },
-         _ => gpui::div_any(cell)?,
-      };
-      if spec.place != Place::Over {
-         return Some(made);
+         _ => gpui::div_any(cell),
       }
-      let mut over = gpui::raw_div()?;
+   }
+
+   /// `made`, the elements of the pins that share this one's place over the
+   /// box, there.
+   fn over(&self, made: Vec<RawAnyElement>) -> Option<RawAnyElement> {
+      let spec = &self.spec;
+      let px = |px: f32| gpui_px(crate::headers::chrome_px(px));
+      let mut over = match spec.row {
+         Some(gap) => gpui::h_row(crate::headers::chrome_px(gap), false)?,
+         None => gpui::raw_div()?,
+      };
       gpui::style_div(&mut over, |s| {
          s.set(s.at.position, gpui::POSITION_ABSOLUTE);
          let Inset {
@@ -397,8 +464,17 @@ impl Pin {
             }
          }
       });
-      gpui::push_any(&mut over, &mut made);
+      for mut made in made {
+         gpui::push_any(&mut over, &mut made);
+      }
       gpui::div_any(over)
+   }
+
+   /// Whether this and `other` go in one row.
+   fn rows_with(&self, other: &Self) -> bool {
+      self.spec.row.is_some()
+         && self.spec.row == other.spec.row
+         && self.spec.inset == other.spec.inset
    }
 
    /// A clear layer over the box that only hears the right button: what is
@@ -444,6 +520,18 @@ pub fn menu(plugin: &str, args: &str) -> Result<String, SurfaceError> {
    Ok("null".to_owned())
 }
 
+/// Tells `listener` of a press with the right button at `at`, where
+/// [`menu`] then opens.
+pub fn asks(listener: &SurfaceListener, mut payload: serde_json::Value, at: (f32, f32)) {
+   *asked() = Some(Asked {
+      listener: listener.clone(),
+      payload: payload.clone(),
+      at,
+   });
+   payload["menu"] = true.into();
+   surfaces::fire_event(listener, &payload.to_string());
+}
+
 /// Tells `plugin` a row of its menu `id` was pressed. False when the menu is
 /// not a box's.
 pub fn row_pressed(plugin: &str, id: &str, row: &str) -> bool {
@@ -470,8 +558,15 @@ fn asked() -> MutexGuard<'static, Option<Asked>> {
    ASKED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A theme color's name or `#rrggbb`.
+/// A theme color's name or `#rrggbb`, that many percent as opaque with `/45`
+/// after it.
 fn color(text: &str) -> Option<[f32; 4]> {
+   if let Some((name, share)) = text.split_once('/') {
+      let share = share.parse::<u8>().ok().filter(|share| *share <= 100)?;
+      let mut color = color(name)?;
+      color[3] *= f32::from(share) / 100.0;
+      return Some(color);
+   }
    if let Some(hex) = text.strip_prefix('#') {
       let rgb = u32::from_str_radix(hex, 16).ok().filter(|_| hex.len() == 6)?;
       return Some(gpui::argb_to_hsla(0xFF00_0000 | rgb));
@@ -482,7 +577,30 @@ fn color(text: &str) -> Option<[f32; 4]> {
 
 /// Whether anything is pinned, or goes on a menu's row.
 pub fn wanted() -> bool {
-   WANTED.load(Ordering::Acquire) || crate::menu_sliders::wanted()
+   #[cfg(x86_desktop)]
+   let tiles = crate::badge_window::wanted();
+   #[cfg(not(x86_desktop))]
+   let tiles = false;
+   WANTED.load(Ordering::Acquire)
+      || crate::emoji_press::wanted()
+      || crate::menu_sliders::wanted()
+      || tiles
+}
+
+/// Whether a pin goes on a box that is no `Div` of its own.
+#[cfg(x86_desktop)]
+pub fn on_held() -> bool {
+   ON_HELD.load(Ordering::Acquire)
+}
+
+/// Whether a pin goes on the box `name`.
+#[cfg(x86_desktop)]
+pub fn goes_by(name: &str) -> bool {
+   !PINS
+      .read()
+      .unwrap_or_else(PoisonError::into_inner)
+      .on(name)
+      .is_empty()
 }
 
 /// Whether a pin goes by the link of what its box shows.
@@ -512,12 +630,20 @@ pub fn ready() -> bool {
 }
 
 fn changed(pins: &Pins) {
-   let by_link = pins
-      .named
-      .values()
-      .flatten()
-      .chain(&pins.families)
-      .any(|pin| pin.spec.hosts.is_some());
+   let any = |is: fn(&Spec) -> bool| {
+      pins
+         .named
+         .values()
+         .flatten()
+         .chain(&pins.families)
+         .any(|pin| is(&pin.spec))
+   };
+   let by_link = any(|spec| spec.hosts.is_some());
+   #[cfg(x86_desktop)]
+   ON_HELD.store(
+      any(|spec| crate::bodies::is_held(&spec.on)),
+      Ordering::Release,
+   );
    if BY_LINK.swap(by_link, Ordering::AcqRel) != by_link {
       crate::mana_theme::request_apply();
    }
@@ -577,7 +703,12 @@ pub unsafe fn lay_out<'a>(
       return;
    };
    let pins = PINS.read().unwrap_or_else(PoisonError::into_inner).on(name);
-   if pins.is_empty() {
+   let emoji = crate::emoji_press::wanted() && crate::emoji_press::names(name);
+   #[cfg(x86_desktop)]
+   let tile = crate::badge_window::wanted() && crate::badge_window::is_tile(name.as_bytes());
+   #[cfg(not(x86_desktop))]
+   let tile = false;
+   if pins.is_empty() && !emoji && !tile {
       return;
    }
    let names = above()
@@ -585,9 +716,16 @@ pub unsafe fn lay_out<'a>(
       .filter_map(|name| std::str::from_utf8(name).ok())
       .collect::<Vec<_>>();
    let ids = ids(names.len());
+   #[cfg(x86_desktop)]
+   crate::badge_window::laid(name, &ids);
    let link = LazyCell::new(link);
    let (mut before, mut after, mut hidden) = (Vec::new(), Vec::new(), false);
+   if emoji {
+      let around = || names.iter().flat_map(|name| written(name)).chain(ids.iter().copied()).collect();
+      after.extend(gpui::with_app(gpui::known_app(), || crate::emoji_press::layer(name, around)));
+   }
    let mut paint = None;
+   let mut over: Vec<(Arc<Pin>, Vec<RawAnyElement>)> = Vec::new();
    for pin in pins {
       let Some(names) = matched(&pin.spec, &names) else {
          continue;
@@ -622,8 +760,20 @@ pub unsafe fn lay_out<'a>(
       let made = gpui::with_app(gpui::known_app(), || pin.draw(&payload));
       match pin.spec.place {
          Place::Start => before.extend(made),
-         Place::End | Place::Over => after.extend(made),
+         Place::End => after.extend(made),
+         Place::Over => {
+            let Some(made) = made else {
+               continue;
+            };
+            match over.iter_mut().find(|(first, _)| first.rows_with(&pin)) {
+               Some((_, row)) => row.push(made),
+               None => over.push((pin, vec![made])),
+            }
+         },
       }
+   }
+   for (pin, made) in over {
+      after.extend(gpui::with_app(gpui::known_app(), || pin.over(made)));
    }
    // SAFETY: the caller's live `Div`, before it reads its style and children.
    unsafe {
@@ -693,19 +843,13 @@ unsafe fn menu_press(
       let Some((listener, payload)) = drawn().what.get(&data.addr()).cloned() else {
          return;
       };
-      let Ok(mut payload) = serde_json::from_str::<serde_json::Value>(&payload) else {
+      let Ok(payload) = serde_json::from_str::<serde_json::Value>(&payload) else {
          return;
       };
       // SAFETY: GPUI hands mouse listeners the live `&mut App`.
       unsafe { modal::stop_propagation(app) };
       let at = crate::double_click::press_position(event.cast()).unwrap_or_default();
-      *asked() = Some(Asked {
-         listener: listener.clone(),
-         payload:  payload.clone(),
-         at,
-      });
-      payload["menu"] = true.into();
-      surfaces::fire_event(&listener, &payload.to_string());
+      asks(&listener, payload, at);
    });
 }
 
@@ -759,6 +903,9 @@ mod tests {
       let faded =
          r##"{"on":"quest-tile","fill":true,"background":"#000000","fade":[[0,1],[1,0]]}"##;
       assert_eq!(made(faded), Ok(true));
+      let pill = r##"{"on":"quest-tile","text":"A","background":"#000000","alpha":0.45,"hover":0.65,"border":["#ffffff",0.15],"gap":5,"height":22,"text_size":10,"right":true}"##;
+      assert_eq!(made(pill), Ok(true));
+      assert!(made(&pill.replace("0.15", "1.5")).is_err());
       assert!(made(r#"{"on":"quest-tile"}"#).is_err());
       assert!(made(&faded.replace("[1,0]", "[2,0]")).is_err());
    }

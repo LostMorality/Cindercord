@@ -72,6 +72,7 @@ pub(crate) enum Made {
       color: Option<String>,
       note:  Option<String>,
    },
+   VersionText(Vec<crate::Run>),
    HoverRow,
    Panes {
       width:  u32,
@@ -171,8 +172,12 @@ pub struct NodeData {
    pub(crate) search:    Option<String>,
    /// From `set-label-font`.
    pub(crate) font:      Option<String>,
+   /// From `set-label-lines`.
+   pub(crate) lines:     Option<crate::LabelLines>,
    /// From `set-markup-look`.
    pub(crate) markup:    crate::MarkupLook,
+   /// From `set-tooltip` and the functions after it.
+   pub(crate) extras:    crate::NodeExtras,
 }
 
 impl NodeData {
@@ -194,7 +199,9 @@ impl NodeData {
          focus: 0,
          search: None,
          font: None,
+         lines: None,
          markup: crate::MarkupLook::default(),
+         extras: crate::NodeExtras::NONE,
       }))
    }
 
@@ -346,6 +353,7 @@ fn draw(node: &Arc<Mutex<NodeData>>, keys: &mut BTreeMap<u32, Weak<Mutex<NodeDat
             note:  note.clone(),
          }
       },
+      Made::VersionText(runs) => PageKind::VersionText { runs: runs.clone() },
       Made::HoverRow => PageKind::HoverRow,
       &Made::Panes { width, height } => PageKind::Panes { width, height },
       Made::ContextMenu => PageKind::ContextMenu,
@@ -382,11 +390,13 @@ fn draw(node: &Arc<Mutex<NodeData>>, keys: &mut BTreeMap<u32, Weak<Mutex<NodeDat
       Made::Progress(progress) => progress_kind(progress),
    };
    let children = data.children.clone();
+   let extras = data.extras.clone();
    drop(data);
    PageNode {
       key,
       kind,
       children: children.iter().map(|child| draw(child, keys)).collect(),
+      extras,
    }
 }
 
@@ -466,6 +476,7 @@ fn label_style(label: &ui::Label, data: &NodeData, chat: bool) -> LabelStyle {
       opacity: label.opacity.clamp(0.0, 1.0),
       clip:    label.clip,
       font:    data.font.clone(),
+      lines:   data.lines,
    }
 }
 
@@ -673,6 +684,8 @@ pub(crate) enum How<'a> {
    Dialog(Dialog),
    /// On the plugin's settings page, in place of the notice with that key.
    Settings(Option<String>),
+   /// Over the account row. Desktop only.
+   UserPanel,
    /// A menu under the header button mounted as this. Desktop only.
    Menu(u64),
    /// A floating panel over Discord's own window, with a header tree drawn
@@ -681,6 +694,8 @@ pub(crate) enum How<'a> {
       crate::platform::FloatingPanelLook,
       Option<Arc<Mutex<NodeData>>>,
    ),
+   /// In a box of Discord's own. Desktop only.
+   InBox(crate::BoxPlace),
 }
 
 impl Guest {
@@ -783,8 +798,10 @@ impl Guest {
          How::Settings(place) => {
             platform.mount_settings_nodes(id, &self.plugin.name, place.as_deref(), &spec)
          },
+         How::UserPanel => platform.mount_user_panel(id, &spec),
          How::Menu(button) => platform.open_button_menu(id, button, &spec),
          How::Floating(look, _) => platform.open_floating_panel(id, &spec, &look),
+         How::InBox(place) => platform.mount_in_box(id, &place, &spec),
       };
       if let Err(refused) = shown {
          let page = lock(&PAGES).remove(&id);
@@ -835,6 +852,7 @@ pub fn plugin(id: u64) -> Option<String> {
 }
 
 /// Sends what the user did on page `id` to the plugin that opened it.
+#[expect(clippy::too_many_lines, reason = "one arm per event")]
 pub fn event(id: u64, event: PageEvent) {
    let found = {
       let mut pages = lock(&PAGES);
@@ -845,6 +863,8 @@ pub fn event(id: u64, event: PageEvent) {
          PageEvent::Pressed(key)
          | PageEvent::Toggled(key, _)
          | PageEvent::Typed(key, _)
+         | PageEvent::Submitted(key, _)
+         | PageEvent::Escaped(key)
          | PageEvent::Picked { node: key, .. }
          | PageEvent::Dragged { node: key, .. } => page.keys.get(key).and_then(Weak::upgrade),
          PageEvent::Dismissed => Some(Arc::clone(&page.root)),
@@ -902,7 +922,11 @@ pub fn event(id: u64, event: PageEvent) {
          data.typed = Some(text.clone());
          UiEvent::Input(text)
       },
-      PageEvent::Dismissed => UiEvent::Dismissed,
+      PageEvent::Submitted(_, text) => {
+         data.typed = Some(text.clone());
+         UiEvent::Submit(text)
+      },
+      PageEvent::Escaped(_) | PageEvent::Dismissed => UiEvent::Dismissed,
    };
    drop(data);
    // A pick draws from the page's snapshot, so the user's pick only shows

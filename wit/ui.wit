@@ -37,6 +37,7 @@ interface ui {
       label: string,
       icon: option<icon>,
       style: button-style,
+      /// Fills a `danger` one with solid red on desktop.
       active: bool,
       disabled: bool,
    }
@@ -166,7 +167,7 @@ interface ui {
    /// A container drawn the way CSS would draw one. Lengths are in pixels. Colors are names of
    /// Discord's theme variables without the dashes, like `background-secondary`, and follow the
    /// user's theme; one Discord doesn't have draws nothing. `#rrggbb` and `#rrggbbaa` are colors of
-   /// their own. Two colors with a space between fill the background from the top to the bottom.
+   /// their own. A name with `/85` after it is that share as opaque. Two colors with a space between fill the background from the top to the bottom.
    record box-style {
       /// A row instead of a column.
       row: bool,
@@ -427,6 +428,124 @@ interface ui {
       create-tab-bar: static func(tag: u32, select: select) -> result<node, ui-error>;
       /// `wrong-kind` on a node not made with `create-tab-bar`.
       update-tab-bar: func(select: select) -> result<_, ui-error>;
+      /// Shows `text` over the node while the pointer is on it, as Discord's own tooltips do, or
+      /// nothing with `none`. A box with `fill` shows none, so put it on what is inside. Phones
+      /// refuse with `not-on-this-platform`, and desktop builds without Discord's tooltips with
+      /// `not-found-in-this-build`.
+      set-tooltip: func(text: option<string>) -> result<_, ui-error>;
+      /// Underlines a label of one line while the pointer is on it. `wrong-kind` on a node not
+      /// made with `create-label` or `create-chat-label`, and refused where a build can't style a
+      /// hover.
+      set-hover-underline: func(on: bool) -> result<_, ui-error>;
+      /// Draws all of an `icon` in a theme variable or `#rrggbb` as in `box-style`, at the size it
+      /// has without one, or in its own colors with `none`. `wrong-kind` on any other node, and
+      /// `not-on-this-platform` on phones.
+      set-icon-color: func(color: option<string>) -> result<_, ui-error>;
+      /// The shadows of a box, up to 4 with the first on top. `wrong-kind` on a node not made with
+      /// `create-box`, `invalid` for more, and `not-on-this-platform` on phones.
+      set-box-shadow: func(shadows: list<box-shadow>) -> result<_, ui-error>;
+      /// While the text cursor is in an `input`, `enter` has Enter send `submit` with its text to
+      /// the node's tag, on one of one line, and `escape` has Escape send `dismissed`. Neither key
+      /// then reaches the dialog or Discord. `wrong-kind` on any other node, and refused where the
+      /// host can't tell which box has the cursor. Phones send `submit` without it.
+      set-input-keys: func(enter: bool, escape: bool) -> result<_, ui-error>;
+      /// Has a web address pasted over picked text in an `input` make `[text](address)` of it, with
+      /// the cursor after it. Any other paste stays as it is. Refused like `set-input-keys`, and
+      /// where the host can't read the clipboard.
+      set-link-paste: func(on: bool) -> result<_, ui-error>;
+      /// A version of a message as `runs`, JSON `[{text, color?}]` of markdown as `Run::list` of the
+      /// SDK writes it, at the size of a message's own text. A run's `color`, a theme variable or a
+      /// `#rrggbb`, also washes over its emojis. `invalid` for other JSON. Phones refuse with
+      /// `not-on-this-platform`.
+      create-version-text: static func(tag: u32, runs: string) -> result<node, ui-error>;
+      /// Lays the node over the box it is in, out of the row or column of what is beside it, or
+      /// back in it with `none`. Phones refuse with `not-on-this-platform`, and builds that can't
+      /// draw over a page refuse one that `floats` with `not-found-in-this-build`.
+      set-layer: func(layer: option<layer>) -> result<_, ui-error>;
+      /// Shows the node only while the pointer is over the node it is in, whose room it keeps.
+      /// Right under the root of a `user-panel`, a box with a `height` that isn't a layer takes no
+      /// room until then, and opens and closes in 0.2 seconds. Refused where the host can't tell
+      /// what the pointer is over.
+      set-hover-shown: func(on: bool) -> result<_, ui-error>;
+      /// Moves the node in a loop for as long as it is shown, or ends that with `none`. It stands
+      /// still while Reduced Motion is on. `invalid` for a motion without two frames or with
+      /// numbers out of range. Only an image, an avatar and a label of one emoji change
+      /// their size, and only an image and such a label turn: `wrong-kind` on others.
+      set-motion: func(motion: option<motion>) -> result<_, ui-error>;
+      /// Draws a `slider` as a thin bar without marks, where a press anywhere on it moves the
+      /// thumb there, or as Discord's with `none`. `wrong-kind` on any other node, and refused
+      /// where the host can't tell where on it a press was.
+      set-slider-bar: func(bar: option<slider-bar>) -> result<_, ui-error>;
+      /// Rounds the corners of an `image`. `wrong-kind` on any other node.
+      set-image-radius: func(radius: u32) -> result<_, ui-error>;
+      /// Sends `press` to the tag of a `scroll` with a `max-height` each time it is scrolled to
+      /// within that many pixels of its end, once until what is in it changes. `wrong-kind` on any
+      /// other node, and refused where the host can't read how far one is scrolled.
+      set-scroll-end: func(margin: option<u32>) -> result<_, ui-error>;
+      /// Draws a label in at most `lines` lines, each `line-height` times its size tall, with an
+      /// ellipsis for what is left out. Which words those are goes by the letters of Discord's own
+      /// font on lines `width` pixels wide, the room the label has. 0 lines draw it whole again.
+      /// `wrong-kind` on a node not made with `create-label` or `create-chat-label`, `invalid` for a
+      /// line height that is no positive number or over 100, and `not-on-this-platform` on phones.
+      set-label-lines: func(lines: u32, line-height: f32, width: u32) -> result<_, ui-error>;
+   }
+
+   /// Where a node lies over the box it is in, in pixels from that box's edges, inside its border.
+   /// One held at two edges facing each other is as wide or high as what is between them.
+   record layer {
+      top: option<s32>,
+      right: option<s32>,
+      bottom: option<s32>,
+      left: option<s32>,
+      /// Over everything on the page and past the edges of what it is in, as a popover is. A press
+      /// outside it sends `dismissed` to its tag, before the `press` of what was pressed.
+      floats: bool,
+   }
+
+   enum motion-kind {
+      /// Times its size, from its middle.
+      scale,
+      /// Degrees clockwise.
+      rotate,
+      /// Pixels to the right.
+      shift-x,
+      /// Pixels down.
+      shift-y,
+   }
+
+   /// A loop as CSS's `@keyframes` describe one, eased in and out between every two frames.
+   record motion {
+      kind: motion-kind,
+      /// How far into the loop from 0 to 1, in order from 0 to 1, and what it is at there.
+      frames: list<tuple<f32, f32>>,
+      ms: u32,
+      /// Before the first loop starts.
+      delay-ms: u32,
+      /// The point it turns around, as shares of its width and height.
+      around: tuple<f32, f32>,
+   }
+
+   /// Colors are as in `box-style`. Two with a space between run from the left to the right, the
+   /// first up to 80%.
+   record slider-bar {
+      height: u32,
+      fill: string,
+      hover-fill: string,
+      track: string,
+      /// How wide the round thumb is that shows while the pointer is over the bar or drags it.
+      thumb: u32,
+      thumb-color: string,
+   }
+
+   /// One of the shadows of a box, in pixels, as CSS's `box-shadow` takes one.
+   record box-shadow {
+      x: s32,
+      y: s32,
+      blur: s32,
+      spread: s32,
+      /// As in `box-style`.
+      color: string,
+      inset: bool,
    }
 
    /// 0xAARRGGBB.
@@ -484,12 +603,14 @@ interface ui {
       invalidate: func(id: option<snowflake>);
       /// Makes what it draws at `channel-start`, `channel-end` or `incoming-call` pressable on
       /// Desktop: a press sends `press` to its tag with the channel's id as `place.channel`. The press stops
-      /// there and does not open the channel. Other places and platforms refuse it with
+      /// there and does not open the channel. At `author-name` it is a click on the icons in a
+      /// message's header, with the author's id as `place.channel`, which light up under the
+      /// pointer when their color is `interactive-icon-default`. Other places and platforms refuse it with
       /// `not-on-this-platform`.
       set-pressable: func(on: bool) -> result<_, ui-error>;
       /// Draws its text as Discord's filled tag, like the APP tag after a bot's name, in the
-      /// theme's brand color, or in the color a piece has. Desktop draws it at `member-name` and
-      /// `author-name`. Other places and platforms refuse it with `not-on-this-platform`.
+      /// theme's brand color, or in the color a piece has. Desktop draws it at `member-name`,
+      /// `author-name` and `message-header`. Other places and platforms refuse it with `not-on-this-platform`.
       set-tag: func(on: bool) -> result<_, ui-error>;
       /// Marks its `member-name` pieces as the server owner's crown. Where the host can, the row
       /// then shows Discord's own crown in their place, and never both. Elsewhere the pieces
@@ -666,6 +787,10 @@ interface ui {
    ///
    /// `settings-page` takes any node, drawn below the plugin's settings on its settings page, and
    /// `settings-page:<key>` draws it in place of the notice with that key. Desktop only.
+   ///
+   /// `user-panel` takes a box with a `height`, drawn over the account row at the foot of the
+   /// channel list as `add-user-panel` draws its panels, without room around it. An opacity of 0
+   /// takes it down until the box is updated. Desktop only.
    mount: func(slot: string, root: borrow<node>) -> result<mounted, ui-error>;
    /// `root` and everything under it as a page of its own, redrawn as nodes change. The root's
    /// tag gets `dismissed` when the user closes it.
@@ -933,6 +1058,40 @@ interface ui {
    /// app is in front, or on Windows and Linux while Discord is minimized. None where the OS can't
    /// tell, on phones, and on Linux until a window of Discord's first gets or loses the focus.
    window-focused: func() -> option<bool>;
+   /// `open-overlay` with a backdrop of black at `dim` percent, up to 100, where that has 70.
+   open-dimmed-overlay: func(root: borrow<node>, dim: u8) -> result<mounted, ui-error>;
+
+   /// Draws `root` in a box of Discord's own that has a name, until the handle is dropped. `place`
+   /// is JSON as `BoxPlace::json` of the SDK writes it: `on`, the box's name, or how it starts with
+   /// a `*` at the end; `under`, the same of a box around it; `ids`, numbers as strings of which
+   /// one has to be in those names or beside them, and `without`, of which none may be; `side`,
+   /// `start`, `end` (the default), `replace` for the place of what it holds, `after` for
+   /// right after the box itself, or `above` for over the row it is in, which `below` more boxes
+   /// follow in what holds that; `wrap`, a line of its own in a box that lays out in a row; `margin`, pixels above and to the
+   /// left; and `max-height` as `max_height`, past which the box scrolls.
+   /// Presses on it don't reach the box. `invalid` for other JSON. Desktop only.
+   mount-in-box: func(place: string, root: borrow<node>) -> result<mounted, ui-error>;
+   /// Draws all text and icons in a box, or a label or an icon, in `color` while the pointer is on
+   /// it, a theme variable or a `#rrggbb` as in `box-style`. Only the box itself takes presses
+   /// then, none of what it holds. `wrong-kind` on any other node, and refused where a build can't
+   /// style a hover.
+   set-hover-color: func(node: borrow<node>, color: option<string>) -> result<_, ui-error>;
+   /// Underlines a label, or all text in a box, with a line in `color`, a theme variable or a
+   /// `#rrggbb` as in `box-style`, or not with `none`. `wrong-kind` on any other node, and
+   /// `not-on-this-platform` on phones.
+   set-underline: func(node: borrow<node>, color: option<string>) -> result<_, ui-error>;
+   /// A box that opens and closes in place.
+   record reveal {
+      open: bool,
+      /// About how high it is open, in pixels, which it moves to and from.
+      height: u32,
+      ms: u32,
+   }
+   /// Opens a box from no height to its own, or closes it, eased over `ms` as it fades and slides,
+   /// or at once while Reduced Motion is on. One first drawn open opens. `none` always shows it.
+   /// `wrong-kind` on a node not made with `create-box`, `invalid` past ten seconds, and
+   /// `not-on-this-platform` on phones.
+   set-reveal: func(node: borrow<node>, reveal: option<reveal>) -> result<_, ui-error>;
 }
 
 /// Keys pressed in any app, not only while Discord is focused. Needs the `global-shortcuts` grant.

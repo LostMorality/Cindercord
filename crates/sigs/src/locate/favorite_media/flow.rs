@@ -173,6 +173,18 @@ impl Call {
       self.ints.get(n).copied().flatten()
    }
 
+   /// A direct call to `target` with `ints`, for tests.
+   #[cfg(test)]
+   pub fn made(index: usize, target: usize, ints: &[Val]) -> Self {
+      Self {
+         index,
+         target: Some(target),
+         via: None,
+         ints: ints.iter().copied().map(Some).collect(),
+         floats: Vec::new(),
+      }
+   }
+
    pub fn ints(&self) -> &[Option<Val>] {
       &self.ints
    }

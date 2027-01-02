@@ -17,7 +17,6 @@ use phoenix_runtime::{
    Control,
    DialogSize,
    IconSpec,
-   PageEvent,
    PageNode,
    SliderMark,
    plugin_shelf::{
@@ -104,13 +103,22 @@ pub(super) fn open(name: &str, window: *mut c_void, app: *mut c_void) {
                .map(|nodes| nodes.id),
          );
          crate::modal::recycle_page_later(None, &trees);
+         // The same page opened over itself stays open.
+         if page_id(&owner).is_none_or(|(_, shown)| shown == tree) {
+            settings_pages::tell_own(&owner, false);
+         }
       });
+      // Held until it names this page: the one it replaces is freed on another
+      // thread, which asks here whether its plugin's page is still open.
+      let mut shown = PLUGIN_PAGE.lock().unwrap_or_else(PoisonError::into_inner);
       let id = crate::modal::open_page_freeing(spec, free);
-      *PLUGIN_PAGE.lock().unwrap_or_else(PoisonError::into_inner) = Some(PluginPage {
+      *shown = Some(PluginPage {
          id,
          tree,
          name: name.to_owned(),
       });
+      drop(shown);
+      settings_pages::tell_own(name, true);
    }
 }
 
@@ -495,6 +503,9 @@ fn setting_sections(
       }
    };
    while let Some((index, setting)) = left.next() {
+      if settings_pages::look(plugin, &setting.key).hidden {
+         continue;
+      }
       let plain = matches!(setting.control, Control::Notice { danger: false });
       if plain && placed(nodes, setting).next().is_some() {
          sections.extend(placed(nodes, setting).map(nodes_section));
@@ -617,7 +628,10 @@ fn slider_section(
    } else {
       format!("{}   {value}", setting.title)
    };
-   let slider = themes::slider(node, value, min, max, step, marks.unwrap_or_default());
+   let sticks = marks.as_ref().is_some_and(|marks| !marks.is_empty())
+      && settings_pages::look(plugin, &setting.key).stick;
+   let mut slider = themes::slider(node, value, min, max, step, marks.unwrap_or_default());
+   slider.extras.sticks = sticks;
    Some(tree_section(
       plugin,
       setting,
@@ -626,9 +640,14 @@ fn slider_section(
       slider,
       move |text| {
          let value = text.parse::<f64>().ok()?;
-         value
-            .is_finite()
-            .then(|| Chosen::Number(themes::snap_step(value, min, max, step)))
+         value.is_finite().then(|| {
+            // A mark need not be on a step.
+            Chosen::Number(if sticks {
+               value.clamp(min, max)
+            } else {
+               themes::snap_step(value, min, max, step)
+            })
+         })
       },
    ))
 }
@@ -732,13 +751,13 @@ fn setting_section(
       Control::Text(value) => field_section(plugin, setting, value.clone()),
       Control::Color(value) => {
          let presets = settings_pages::look(&plugin, &key).colors();
-         let swatch = themes::color_among(node, value.clone(), presets);
+         let picker = themes::color_among(node, value.clone(), presets);
          tree_section(
             &plugin,
             setting,
             tree,
             setting.title.clone(),
-            swatch,
+            picker,
             |text| {
                let text = text.trim();
                let digits = text.strip_prefix('#').unwrap_or(text);
@@ -775,11 +794,13 @@ fn field_section(
 ) -> ModalSection {
    let key = setting.key.clone();
    let numeric = !matches!(setting.control, Control::Text(_));
+   let placeholder = settings_pages::look(&plugin, &key).placeholder;
    ModalSection::Field {
       id: format!("sunbird-set-{plugin}-{key}"),
       label: setting.title.clone(),
       description: setting.description.clone(),
       initial,
+      placeholder: placeholder.unwrap_or_default(),
       keep_text: false,
       multiline: !numeric && setting.multiline,
       on_change: Arc::new(move |text| {
@@ -799,7 +820,7 @@ fn field_section(
    }
 }
 
-/// Slider and swatch events run on the page worker. A late drag must
+/// Slider and picker events run on the page worker. A late drag must
 /// leave a newly opened page alone, even if it belongs to the same plugin.
 fn tree_section(
    plugin: &str,
@@ -815,7 +836,7 @@ fn tree_section(
       page: tree,
       root,
       on_event: Arc::new(move |event| {
-         if let Some(text) = event_text(event)
+         if let Some((_, text)) = themes::input(event, 0)
             && page_id(&plugin).is_some_and(|(_, current)| current == tree)
             && let Some(value) = read(&text)
          {
@@ -823,16 +844,6 @@ fn tree_section(
             refresh(&plugin);
          }
       }),
-   }
-}
-
-/// What a control on a settings page was set to: its text, or the color picked
-/// from its swatches.
-fn event_text(event: PageEvent) -> Option<String> {
-   match event {
-      PageEvent::Typed(_, text) => Some(text),
-      PageEvent::Picked { color, .. } => Some(format!("#{:06x}", color & 0xFF_FFFF)),
-      _ => None,
    }
 }
 
@@ -1058,22 +1069,6 @@ mod tests {
    };
 
    #[test]
-   fn a_picked_swatch_sets_the_color_as_typing_it_does() {
-      use super::{
-         PageEvent,
-         event_text,
-      };
-      let picked = PageEvent::Picked {
-         node:     13,
-         color:    0x0E_1514,
-         revision: 0,
-      };
-      assert_eq!(event_text(picked).as_deref(), Some("#0e1514"));
-      assert_eq!(event_text(PageEvent::Typed(9, "#fff".to_owned())).as_deref(), Some("#fff"));
-      assert_eq!(event_text(PageEvent::Pressed(9)), None);
-   }
-
-   #[test]
    fn buttons_after_a_row_notice_share_a_row() {
       let setting = |key: &str, description: Option<&str>, control| {
          phoenix_runtime::Setting {
@@ -1230,7 +1225,7 @@ mod tests {
    }
 
    #[test]
-   fn color_uses_the_theme_swatch_and_field() {
+   fn color_falls_back_to_the_theme_field_without_a_native_picker() {
       let setting = phoenix_runtime::Setting {
          key:         "accent".into(),
          title:       "Accent".into(),

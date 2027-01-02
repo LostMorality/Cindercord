@@ -45,11 +45,15 @@ use serde::Deserialize;
 
 use crate::{
    menu_sliders,
+   os::{
+      DesktopOs as _,
+      Os,
+   },
    surfaces::unhooked,
 };
 
 /// Every target name a plugin can listen on, hooked in this build or not.
-pub const TARGETS: [&str; 23] = [
+pub const TARGETS: [&str; 27] = [
    "message",
    "image",
    "link",
@@ -73,12 +77,15 @@ pub const TARGETS: [&str; 23] = [
    "textarea",
    "channel-attach",
    "search-result",
+   "status",
+   "settings-role",
+   "expression-picker",
+   "registered-game",
 ];
 
 /// Equicord menus Discord's native client builds without a hook this build
 /// has found, refused as not found rather than as invalid.
-const UNHOOKED: [&str; 3] = [
-   "expression-picker",
+const UNHOOKED: [&str; 2] = [
    "settings-cog",
    "attachment",
 ];
@@ -100,11 +107,14 @@ const PRESSES_MAX: usize = 1024;
 const AFTER_MAX: usize = 32;
 /// Ids [`Row::group`] keeps.
 const GROUP_MAX: usize = 8;
+/// Ids [`Row::hide`] keeps.
+const HIDE_MAX: usize = 32;
 /// Press tokens start here, past the ones [`crate::context_menu`] hands out.
 const TOKEN_BASE: u64 = 1 << 60;
 
 /// One row a listener answers.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
+#[expect(clippy::struct_excessive_bools, reason = "independent facts about one row")]
 pub struct Row {
    pub id:       String,
    pub label:    String,
@@ -113,10 +123,14 @@ pub struct Row {
    /// Draws a checkbox, ticked or not. Without it the row has none.
    #[serde(default)]
    pub checked:  Option<bool>,
+   /// Draws `checked` as a radio button, for a listener whose options say
+   /// `"radios":true`. Where a row can't end in one it stays a checkbox.
+   #[serde(default)]
+   pub radio:    bool,
    /// A Mana icon name (`ReactionPlus`), mobile drawable
    /// (`ic_mana_reaction_plus`), SVG source or `https` picture address.
    /// Without one the row draws no icon.
-   #[serde(default)]
+   #[serde(default, deserialize_with = "icon_arg")]
    pub icon:     Option<String>,
    /// `0xRRGGBB` for the label and the icon.
    #[serde(default)]
@@ -153,10 +167,41 @@ pub struct Row {
    /// Rows with a lower one go first, then the ones of older listeners.
    #[serde(default)]
    pub order:    i32,
+   /// Ids of Discord's own rows this menu goes without, on `message`.
+   #[serde(default)]
+   pub hide:     Vec<String>,
+   /// Draws the row in the muted color, and a press on it does nothing.
+   #[serde(default)]
+   pub disabled: bool,
+   /// On `status`, one of Discord's own rows (`idle`, `dnd` or `invisible`)
+   /// whose submenu lists `children` in place of its own. The rest of that row
+   /// stays Discord's, its press too. A menu without the row gets this one.
+   #[serde(default)]
+   pub replace:  Option<String>,
+}
+
+/// An icon by name, SVG source or address, or `{"emoji": "🦊"}` for the
+/// picture of an emoji.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum IconArg {
+   Text(String),
+   Emoji { emoji: String },
+}
+
+fn icon_arg<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<String>, D::Error> {
+   Ok(match Option::<IconArg>::deserialize(from)? {
+      Some(IconArg::Text(text)) => Some(text),
+      Some(IconArg::Emoji { emoji }) => {
+         Some(format!("{}{}", crate::mana_icons::EMOJI, emoji.trim()))
+      },
+      None => None,
+   })
 }
 
 /// A row in a [`Row`]'s submenu.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[expect(clippy::struct_excessive_bools, reason = "independent facts about one row")]
 pub struct Child {
    #[serde(default)]
    pub id:        String,
@@ -170,9 +215,12 @@ pub struct Child {
    /// [`Row::checked`].
    #[serde(default)]
    pub checked:   Option<bool>,
+   /// [`Row::radio`].
+   #[serde(default)]
+   pub radio:     bool,
    /// As [`Row::icon`], but a child without one shows none, like
    /// Discord's own submenu rows.
-   #[serde(default)]
+   #[serde(default, deserialize_with = "icon_arg")]
    pub icon:      Option<String>,
    /// [`Row::color`].
    #[serde(default)]
@@ -180,6 +228,9 @@ pub struct Child {
    /// The rows of a submenu this one opens.
    #[serde(default)]
    pub children:  Vec<Self>,
+   /// [`Row::disabled`]. Its own submenu still opens.
+   #[serde(default)]
+   pub disabled:  bool,
 }
 
 /// A menu being built: the targets it is on, most specific last, and the
@@ -195,11 +246,13 @@ pub struct Opened {
 
 /// A row ready to draw, with the token its press carries and its children.
 #[derive(Clone, Debug)]
+#[expect(clippy::struct_excessive_bools, reason = "independent facts about one row")]
 pub struct Shown {
    pub token:    u64,
    pub label:    String,
    pub danger:   bool,
    pub checked:  Option<bool>,
+   pub radio:    bool,
    pub icon:     Option<String>,
    pub color:    Option<u32>,
    pub children: Vec<ShownChild>,
@@ -215,19 +268,28 @@ pub struct Shown {
    pub apart:    bool,
    /// The plugin whose row it is.
    pub plugin:   String,
+   /// [`Row::hide`].
+   pub hide:     Vec<String>,
+   /// [`Row::disabled`].
+   pub disabled: bool,
+   /// [`Row::replace`].
+   pub replace:  Option<String>,
    order:        i32,
 }
 
 /// A [`Shown`] row's submenu row.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(clippy::struct_excessive_bools, reason = "independent facts about one row")]
 pub struct ShownChild {
    pub token:     u64,
    pub label:     String,
    pub separator: bool,
    pub danger:    bool,
    pub checked:   Option<bool>,
+   pub radio:     bool,
    pub icon:      Option<String>,
    pub color:     Option<u32>,
+   pub disabled:  bool,
    pub children:  Vec<Self>,
 }
 
@@ -241,6 +303,8 @@ struct Press {
    /// The ids of the submenu rows down to the pressed one.
    path:    Vec<String>,
    context: Arc<str>,
+   /// [`Row::disabled`]: the press goes nowhere.
+   dead:    bool,
 }
 
 /// Which hooks this build installed, set by [`crate::context_menu`].
@@ -290,9 +354,12 @@ pub fn supported(target: &str) -> bool {
       "guild" => hooked.guild,
       "guild-header" => hooked.guild_header,
       "folder" => hooked.folder,
+      "status" => crate::context_menu::supports(phoenix_runtime::MenuTarget::Status),
       "search-result" => hooked.search_result,
       #[cfg(x86_desktop)]
-      _ => crate::context_menu::places::hooked(target),
+      _ => {
+         crate::context_menu::places::hooked(target) || crate::context_menu::more::hooked(target)
+      },
       #[cfg(not(x86_desktop))]
       _ => false,
    }
@@ -304,17 +371,114 @@ fn known(name: &str) -> Option<&'static str> {
 }
 
 #[derive(Deserialize)]
+#[expect(clippy::struct_excessive_bools, reason = "what a listener asks for")]
 struct Options {
-   target:  String,
+   target:    String,
    #[serde(default)]
-   sliders: bool,
+   sliders:   bool,
+   #[serde(default)]
+   radios:    bool,
+   /// Asks again as Shift, Ctrl or Alt goes down or up over an open menu.
+   #[serde(default)]
+   modifiers: bool,
+   /// Has the context say the emoji the menu opened on.
+   #[serde(default)]
+   emoji:     bool,
 }
 
-/// Whether any listener's rows may have sliders.
+/// Whether a plugin asks for the emoji its rows are on.
+fn on_emoji() -> bool {
+   crate::surfaces::of(Surface::Menus, "rows")
+      .iter()
+      .any(|listener| {
+         serde_json::from_str::<Options>(&listener.options).is_ok_and(|options| options.emoji)
+      })
+}
+
+/// Has the rows of the menu with `key` asked for again.
+pub fn forget(key: u64) {
+   answers().forget_key(key);
+}
+
+/// Whether a listener with `options` follows the modifier keys.
+fn follows_modifiers(options: &str) -> bool {
+   serde_json::from_str::<Options>(options).is_ok_and(|options| options.modifiers)
+}
+
+/// The modifier keys held, as bits.
+fn modifiers_held() -> u8 {
+   Os::keys_held().map_or(0, |keys| {
+      u8::from(keys.shift) | u8::from(keys.ctrl) << 1 | u8::from(keys.alt) << 2
+   })
+}
+
+/// When a menu that follows the modifier keys was last built, while a thread
+/// watches them for it.
+static WATCHED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// How often the modifier keys are looked at under such a menu.
+const WATCH_EVERY: Duration = Duration::from_millis(50);
+/// How long a menu may stand without being built again after its keys changed,
+/// past which it is closed.
+const WATCH_GRACE: Duration = Duration::from_millis(700);
+/// How long a menu nothing happens to is watched at most.
+const WATCH_MOST: Duration = Duration::from_mins(5);
+
+/// Has the menu being built drawn again when the modifier keys change.
+fn watch_modifiers(held: u8) {
+   let mut watched = WATCHED.lock().unwrap_or_else(PoisonError::into_inner);
+   let running = watched.replace(Instant::now()).is_some();
+   drop(watched);
+   if running {
+      return;
+   }
+   let spawned = std::thread::Builder::new()
+      .name("sunbird-menu-keys".to_owned())
+      .spawn(move || {
+         let mut seen = held;
+         let mut changed = None::<Instant>;
+         loop {
+            std::thread::sleep(WATCH_EVERY);
+            let gone = WATCHED
+               .lock()
+               .unwrap_or_else(PoisonError::into_inner)
+               .take_if(|built| menu_gone(*built, changed, Instant::now()));
+            if gone.is_some() {
+               return;
+            }
+            let now = modifiers_held();
+            if now != seen {
+               seen = now;
+               changed = Some(Instant::now());
+               crate::accessories::invalidate_discord_windows();
+            }
+         }
+      });
+   if let Err(err) = spawned {
+      *WATCHED.lock().unwrap_or_else(PoisonError::into_inner) = None;
+      log::warn!("menus: rows don't follow the modifier keys: {err}");
+   }
+}
+
+/// Whether the menu last built at `built` is closed, its keys having last
+/// changed at `changed`.
+fn menu_gone(built: Instant, changed: Option<Instant>, now: Instant) -> bool {
+   changed.is_some_and(|changed| changed > built && now.duration_since(changed) > WATCH_GRACE)
+      || now.saturating_duration_since(built) > WATCH_MOST
+}
+
+/// Whether any listener's rows may have sliders or radio buttons.
 fn sliding() -> bool {
    crate::surfaces::of(Surface::Menus, "rows")
       .iter()
-      .any(|listener| has_sliders(&listener.options))
+      .any(|listener| draws_on_rows(&listener.options))
+}
+
+/// Whether a listener with `options` may answer rows with sliders or radio
+/// buttons.
+fn draws_on_rows(options: &str) -> bool {
+   serde_json::from_str::<Options>(options)
+      .is_ok_and(|options| options.sliders || options.radios)
 }
 
 /// Whether a listener with `options` may answer rows with sliders.
@@ -371,7 +535,9 @@ pub fn listened(listener: &SurfaceListener) -> Result<(), SurfaceError> {
    }
    if listener.kind == "rows" {
       answers().forget_listener(listener.id);
-      menu_sliders::want(has_sliders(&listener.options) || sliding());
+      menu_sliders::want(draws_on_rows(&listener.options) || sliding());
+      let options = serde_json::from_str::<Options>(&listener.options);
+      crate::emoji_press::want(options.is_ok_and(|options| options.emoji) || on_emoji());
    }
    Ok(())
 }
@@ -389,6 +555,7 @@ pub fn unlistened(listener: &SurfaceListener) {
    if listener.kind == "rows" {
       answers().forget_listener(listener.id);
       menu_sliders::want(sliding());
+      crate::emoji_press::want(on_emoji());
    }
 }
 
@@ -406,15 +573,19 @@ pub fn wanted_on(target: &str) -> bool {
       .any(|listener| target_of(&listener.options).is_ok_and(|on| on == target))
 }
 
-/// Answers kept per `(listener, target, key)`, with an epoch so an answer
+/// Answers kept per [`AnswerKey`], with an epoch so an answer
 /// that raced with a press cannot write stale rows back.
 struct Answers {
    epoch: u64,
-   map:   HashMap<(u64, &'static str, u64), (Vec<Row>, Instant)>,
+   map:   HashMap<AnswerKey, (Vec<Row>, Instant)>,
 }
 
+/// The listener, its target, the thing the menu is on and the modifier keys
+/// held, for a listener that follows them.
+type AnswerKey = (u64, &'static str, u64, u8);
+
 impl Answers {
-   fn fresh(&self, key: &(u64, &'static str, u64), now: Instant) -> Option<&Vec<Row>> {
+   fn fresh(&self, key: &AnswerKey, now: Instant) -> Option<&Vec<Row>> {
       self
          .map
          .get(key)
@@ -422,7 +593,7 @@ impl Answers {
          .map(|(rows, _)| rows)
    }
 
-   fn insert(&mut self, epoch: u64, key: (u64, &'static str, u64), rows: Vec<Row>, now: Instant) {
+   fn insert(&mut self, epoch: u64, key: AnswerKey, rows: Vec<Row>, now: Instant) {
       if self.epoch != epoch {
          return;
       }
@@ -535,6 +706,9 @@ fn parse_rows(json: &str) -> Option<Vec<Row>> {
       row.group
          .retain(|id| !id.is_empty() && id.len() <= AFTER_MAX);
       row.group.truncate(GROUP_MAX);
+      row.hide
+         .retain(|id| !id.is_empty() && id.len() <= AFTER_MAX);
+      row.hide.truncate(HIDE_MAX);
       budget -= 1;
       trim_children(&mut row.children, &mut budget, DEPTH_MAX);
       kept.push(row);
@@ -583,6 +757,7 @@ fn show_children(presses: &mut Presses, press: &Press, children: &[Child], dange
          let danger = child.danger || danger;
          let mut press = press.clone();
          press.path.push(child.id.clone());
+         press.dead = child.disabled;
          ShownChild {
             token: if child.separator {
                0
@@ -593,8 +768,10 @@ fn show_children(presses: &mut Presses, press: &Press, children: &[Child], dange
             separator: child.separator,
             danger,
             checked: child.checked,
+            radio: child.radio,
             icon: child.icon.clone(),
             color: child.color,
+            disabled: child.disabled,
             children: show_children(presses, &press, &child.children, danger),
          }
       })
@@ -683,6 +860,7 @@ pub fn rows(opened: &Opened) -> Vec<Shown> {
                id: row.id.clone(),
                path: Vec::new(),
                context: Arc::clone(&context),
+               dead: row.disabled,
             };
             let mut presses = PRESSES.lock().unwrap_or_else(PoisonError::into_inner);
             let children = show_children(&mut presses, &press, &row.children, row.danger);
@@ -698,6 +876,7 @@ pub fn rows(opened: &Opened) -> Vec<Shown> {
                label: row.label,
                danger: row.danger,
                checked: row.checked,
+               radio: row.radio,
                icon: row.icon,
                color: row.color,
                children,
@@ -707,6 +886,9 @@ pub fn rows(opened: &Opened) -> Vec<Shown> {
                alone: row.alone,
                apart: row.apart,
                plugin: listener.plugin.clone(),
+               hide: row.hide,
+               disabled: row.disabled,
+               replace: row.replace,
                order: row.order,
             });
          }
@@ -720,7 +902,14 @@ pub fn rows(opened: &Opened) -> Vec<Shown> {
 /// When the listener cannot be asked, rows it answered before stand, so an
 /// open menu does not flicker.
 fn rows_of(listener: &SurfaceListener, target: &'static str, opened: &Opened) -> Vec<Row> {
-   let key = (listener.id, target, opened.key);
+   let held = if follows_modifiers(&listener.options) {
+      let held = modifiers_held();
+      watch_modifiers(held);
+      held
+   } else {
+      0
+   };
+   let key = (listener.id, target, opened.key, held);
    let now = Instant::now();
    let epoch = {
       let held = answers();
@@ -751,6 +940,16 @@ pub fn holds(token: u64) -> bool {
          .contains_key(&token)
 }
 
+/// Whether `token` is of a row in the menu where you set your status.
+pub fn on_status(token: u64) -> bool {
+   PRESSES
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .map
+      .get(&token)
+      .is_some_and(|press| press.target == "status")
+}
+
 /// Sends the press behind `token` to its plugin's `pressed` listeners on its
 /// target. `false` when `token` is not one of this module's.
 pub fn press(token: u64) -> bool {
@@ -773,7 +972,7 @@ fn send(token: u64, value: Option<f64>) {
       .map
       .get(&token)
       .cloned();
-   if let Some(press) = press {
+   if let Some(press) = press.filter(|press| !press.dead) {
       answers().forget_key(press.key);
       let _ = worker().send((press, value));
    }
@@ -888,6 +1087,27 @@ mod tests {
    use super::*;
 
    #[test]
+   fn a_menu_is_watched_until_its_keys_change_without_it() {
+      let start = Instant::now();
+      let at = |ms| start + Duration::from_millis(ms);
+      assert!(!menu_gone(start, None, at(60_000)));
+      assert!(!menu_gone(start, Some(at(100)), at(200)));
+      assert!(menu_gone(start, Some(at(100)), at(900)));
+      // Built again after the change, so it is still open.
+      assert!(!menu_gone(at(110), Some(at(100)), at(900)));
+      assert!(menu_gone(start, None, start + WATCH_MOST + WATCH_EVERY));
+   }
+
+   #[test]
+   fn rows_name_the_ones_they_hide() {
+      let json = r#"[{"id":"a","label":"A","hide":["edit","","pin"]}]"#;
+      let rows = parse_rows(json).expect("parses");
+      assert_eq!(rows[0].hide, ["edit", "pin"]);
+      assert!(follows_modifiers(r#"{"target":"message","modifiers":true}"#));
+      assert!(!follows_modifiers(r#"{"target":"message"}"#));
+   }
+
+   #[test]
    fn rows_parse_and_clip() {
       let long = "x".repeat(LABEL_MAX + 5);
       let json = format!(
@@ -912,6 +1132,36 @@ mod tests {
       assert_eq!(rows[0].children[1].icon, None);
       assert!(parse_rows("{}").is_none());
       assert_eq!(parse_rows("[]"), Some(Vec::new()));
+   }
+
+   #[test]
+   fn rows_take_an_emoji_and_name_the_row_they_replace() {
+      let rows = parse_rows(
+         r#"[{"id":"a","label":"A","replace":"idle","icon":{"emoji":"\ud83e\udd8a"},"children":[
+            {"id":"c","label":"C","disabled":true,"icon":null,"children":[{"id":"d","label":"D"}]}]}]"#,
+      )
+      .unwrap();
+      assert_eq!(rows[0].icon.as_deref(), Some("emoji:\u{1F98A}"));
+      assert_eq!(rows[0].replace.as_deref(), Some("idle"));
+      assert!(!rows[0].disabled && rows[0].children[0].disabled);
+      let mut presses = Presses {
+         next:  0,
+         order: VecDeque::new(),
+         map:   HashMap::new(),
+      };
+      let press = Press {
+         plugin:  String::new(),
+         target:  "status",
+         key:     1,
+         id:      "a".to_owned(),
+         path:    Vec::new(),
+         context: Arc::from("{}"),
+         dead:    false,
+      };
+      let shown = show_children(&mut presses, &press, &rows[0].children, false);
+      // The greyed row goes nowhere, the one in its submenu does.
+      assert!(presses.map[&shown[0].token].dead);
+      assert!(!presses.map[&shown[0].children[0].token].dead);
    }
 
    #[test]
@@ -951,6 +1201,19 @@ mod tests {
       };
       assert_eq!((c.checked, c.danger), (Some(false), true));
       assert_eq!((d.checked, d.danger), (None, false));
+      assert!(!rows[0].radio && !c.radio);
+   }
+
+   #[test]
+   fn a_check_can_be_a_radio_button() {
+      let rows = parse_rows(
+         r#"[{"id":"a","label":"A","checked":true,"radio":true,"children":[{"id":"c","label":"C","checked":false,"radio":true}]}]"#,
+      )
+      .expect("rows");
+      assert!(rows[0].radio && rows[0].children[0].radio);
+      assert!(draws_on_rows(r#"{"target":"user","radios":true}"#));
+      assert!(!has_sliders(r#"{"target":"user","radios":true}"#));
+      assert!(!draws_on_rows(r#"{"target":"user"}"#));
    }
 
    #[test]
@@ -977,6 +1240,7 @@ mod tests {
          id:      "a".to_owned(),
          path:    Vec::new(),
          context: Arc::from("{}"),
+         dead:    false,
       };
       let shown = show_children(&mut presses, &press, &rows[0].children, false);
       let inner = &shown[0].children[0];
@@ -1025,6 +1289,7 @@ mod tests {
          id:      "dl".to_owned(),
          path:    vec!["png".to_owned()],
          context: Arc::from(r#"{"message_id":"1"}"#),
+         dead:    false,
       };
       let payload: serde_json::Value = serde_json::from_str(&pressed_payload(&press, None)).unwrap();
       assert_eq!(payload["id"], "dl");
@@ -1048,6 +1313,7 @@ mod tests {
             id: String::new(),
             path: Vec::new(),
             context: Arc::from("{}"),
+            dead:    false,
          }
       };
       for key in 0..PRESSES_MAX as u64 + 3 {

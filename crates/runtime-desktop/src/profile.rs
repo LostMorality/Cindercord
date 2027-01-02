@@ -70,6 +70,10 @@ use crate::{
       BoundedCache,
       batch,
    },
+   popout::{
+      Mark,
+      Tip,
+   },
    gpui::{
       self,
       BtnSize,
@@ -166,8 +170,8 @@ const SQUARE_RADIUS: f32 = 8.0;
 /// Between two buttons of the row.
 const SQUARE_GAP: f32 = 8.0;
 /// `MouseDownEvent::button`'s byte and its values.
-const MOUSE_BUTTON: usize = 0x10;
-const MOUSE_LEFT: u8 = 2;
+pub const MOUSE_BUTTON: usize = 0x10;
+pub const MOUSE_LEFT: u8 = 2;
 const MOUSE_RIGHT: u8 = 3;
 
 /// The kinds this build draws or fires.
@@ -176,12 +180,15 @@ const TABS: &str = "tabs";
 const BUTTONS: &str = "buttons";
 const NICKNAME_ICONS: &str = "nickname-icons";
 pub const PRESSED: &str = "pressed";
+/// Before the ids of the menus of these buttons, for [`row_pressed`].
+pub const MENU_ID: &str = "profile:";
+const MAX_MENU_ROWS: usize = 24;
 /// Rows of the More menu.
 const OVERFLOW_ROWS: &str = "overflow-rows";
 /// A line under each mutual server, see `mutual_rows`.
 pub const SERVER_ROWS: &str = "server-rows";
 /// Kinds of the contract this build has not hooked.
-const UNHOOKED_KINDS: [&str; 1] = ["badge-tooltip"];
+const UNHOOKED_KINDS: [&str; 2] = ["badge-tooltip", "badge-shown"];
 
 static ORIGINAL: OnceLock<RenderFn> = OnceLock::new();
 /// Which argument after `out` is `&ProfileView`, from 0.
@@ -209,6 +216,8 @@ static PRESSES: LazyLock<Mutex<Presses>> = LazyLock::new(|| Mutex::new(Presses::
 
 static PRESS_VTBL: RcFnVtbl = RcFnVtbl::for_u64(press_callback as *const c_void);
 static CHIP_VTBL: RcFnVtbl = RcFnVtbl::zst(chip_press as *const c_void);
+#[cfg(x86_desktop)]
+static CHIP_MOVE_VTBL: RcFnVtbl = RcFnVtbl::zst(chip_move as *const c_void);
 static ROLE_CHIP_VTBL: RcFnVtbl = RcFnVtbl::zst(role_chip_press as *const c_void);
 /// The builder of the action row's More button, when its calls are hooked.
 static MORE: OnceLock<MoreFn> = OnceLock::new();
@@ -269,6 +278,53 @@ struct Additions {
    tab:     Option<Arc<ListTab>>,
    /// Rows of the More menu.
    overflow: Vec<OverflowRow>,
+   /// Cards as wide as the profile's, under the buttons.
+   cards:   Vec<WideCard>,
+}
+
+/// A card of a title and round pictures, or a note where it has none.
+#[derive(Clone, Debug)]
+struct WideCard {
+   title:    String,
+   pictures: Vec<String>,
+   /// Over the last picture, which is dimmed.
+   more:     Option<String>,
+   note:     Option<String>,
+   disabled: bool,
+   /// The press table slot id its listener carries.
+   action:   u64,
+}
+
+impl WideCard {
+   /// The most pictures one shows.
+   const PICTURES: usize = 8;
+
+   fn new(answer: &ButtonAnswer, action: u64) -> Self {
+      let short = |text: &String| plain(text).chars().take(MAX_LABEL).collect::<String>();
+      let pictures = answer
+         .images
+         .iter()
+         .filter(|url| url.starts_with("https://"))
+         .take(Self::PICTURES)
+         .cloned()
+         .collect::<Vec<_>>();
+      Self {
+         title: short(&answer.label),
+         more: answer.more.as_ref().filter(|_| !pictures.is_empty()).map(short),
+         note: answer.note.as_ref().filter(|_| pictures.is_empty()).map(short),
+         pictures,
+         disabled: answer.disabled,
+         action,
+      }
+   }
+
+   fn same(&self, other: &Self) -> bool {
+      self.title == other.title
+         && self.pictures == other.pictures
+         && self.more == other.more
+         && self.note == other.note
+         && self.disabled == other.disabled
+   }
 }
 
 /// A row in the More menu.
@@ -299,7 +355,7 @@ impl Additions {
    /// and the More menu's rows.
    const fn is_empty(&self) -> bool {
       self.rows.is_empty() && self.buttons.is_empty() && self.pills.is_empty() && self.actions.is_empty()
-         && self.roles.is_empty() && self.under.is_empty()
+         && self.roles.is_empty() && self.under.is_empty() && self.cards.is_empty()
    }
 
    /// Whether both draw the same. Buttons compare by label alone, since each
@@ -313,7 +369,7 @@ impl Additions {
                && a
                   .iter()
                   .zip(b)
-                  .all(|(a, b)| a.text == b.text && a.color == b.color && a.theme == b.theme && a.icons == b.icons)
+                  .all(|(a, b)| a.text == b.text && a.slant == b.slant && a.color == b.color && a.theme == b.theme && a.icons == b.icons)
          })
          && self.buttons.len() == other.buttons.len()
          && self
@@ -326,6 +382,8 @@ impl Additions {
          && Chip::same_list(&self.roles, &other.roles)
          && Chip::same_list(&self.under, &other.under)
          && self.tab == other.tab
+         && self.cards.len() == other.cards.len()
+         && self.cards.iter().zip(&other.cards).all(|(a, b)| a.same(b))
          && self.overflow.len() == other.overflow.len()
          && self
             .overflow
@@ -356,8 +414,13 @@ struct Chip {
    action: u64,
    /// Shown above the chip on hover.
    tooltip: Option<String>,
+   /// The tooltip of an icon under the name, where it has pictures.
+   tip: Option<Arc<Tip>>,
+   /// Discord's own picture on a dark and a light theme.
+   picture: Option<[&'static str; 2]>,
    /// The cards a pill shows on, all when `None`.
    cards: Option<Vec<Card>>,
+   slant: gpui::Slant,
 }
 
 impl Chip {
@@ -372,7 +435,10 @@ impl Chip {
                && a.size.to_bits() == b.size.to_bits()
                && a.gap.to_bits() == b.gap.to_bits()
                && a.tooltip == b.tooltip
+               && a.tip == b.tip
+               && a.picture == b.picture
                && a.cards == b.cards
+               && a.slant == b.slant
          })
    }
 
@@ -595,7 +661,12 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
          }
          serde_json::to_string(&places).map_err(|_| SurfaceError::Failed)
       },
+      #[cfg(x86_desktop)]
+      "show-badge-tier" => crate::badge_window::call(call.args),
+      #[cfg(not(x86_desktop))]
+      "show-badge-tier" => Err(unhooked(Surface::Profile, call.op)),
       "popout" => crate::popout::call(call.args),
+      "menu" => open_menu(call.plugin, call.args),
       op @ ("picture" | "read-picture" | "forget-picture") => {
          if !crate::badges::hooked() {
             return Err(unhooked(Surface::Profile, op));
@@ -607,9 +678,73 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
    }
 }
 
+#[derive(Deserialize)]
+struct MenuArgs {
+   rows: Vec<crate::server_button::Row>,
+}
+
+/// The pill or square last pressed, and where.
+struct Asked {
+   button: String,
+   user:   u64,
+   at:     (f32, f32),
+}
+
+static ASKED: Mutex<Option<Asked>> = Mutex::new(None);
+
+/// Runs the `menu` operation for `plugin`: its menu where a pill or square was
+/// last pressed, or new rows for the one already open.
+fn open_menu(plugin: &str, args: &str) -> Result<String, SurfaceError> {
+   let mut args = serde_json::from_str::<MenuArgs>(args).map_err(|_| SurfaceError::Invalid)?;
+   if !crate::popout::ready() {
+      return Err(unhooked(Surface::Profile, "menu"));
+   }
+   args.rows.truncate(MAX_MENU_ROWS);
+   if args.rows.is_empty() {
+      return Err(SurfaceError::Invalid);
+   }
+   let (at, id) = ASKED
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .as_ref()
+      .map(|asked| (asked.at, menu_id(asked.user, &asked.button)))
+      .ok_or(SurfaceError::Invalid)?;
+   crate::popout::open_rows(at, plugin, &id, args.rows);
+   Ok("null".to_owned())
+}
+
+fn menu_id(user: u64, button: &str) -> String {
+   format!("{MENU_ID}{user}:{button}")
+}
+
+/// Tells `plugin` a row of its menu `id` was pressed. False when the menu is
+/// not a profile button's.
+pub fn row_pressed(plugin: &str, id: &str, row: &str) -> bool {
+   let Some((user, button)) = id.strip_prefix(MENU_ID).and_then(|id| id.split_once(':')) else {
+      return false;
+   };
+   let payload = serde_json::json!({
+      "what": "menu", "id": button, "user": user, "row": row, "mouse": "left",
+   })
+   .to_string();
+   let plugin = plugin.to_owned();
+   std::thread::spawn(move || {
+      for listener in surfaces::of(Surface::Profile, PRESSED) {
+         if listener.plugin == plugin {
+            surfaces::fire_event(&listener, &payload);
+         }
+      }
+   });
+   true
+}
+
 /// Takes a listener for a kind this build draws, refusing the rest.
 pub fn listened(listener: &SurfaceListener) -> Result<(), SurfaceError> {
    let kind = listener.kind.as_str();
+   #[cfg(x86_desktop)]
+   if kind == crate::badge_window::SHOWN {
+      return crate::badge_window::listened();
+   }
    if UNHOOKED_KINDS.contains(&kind) {
       return Err(unhooked(Surface::Profile, kind));
    }
@@ -636,6 +771,9 @@ pub fn listened(listener: &SurfaceListener) -> Result<(), SurfaceError> {
       return Err(unhooked(Surface::Profile, kind));
    }
    if kind != PRESSED {
+      if wants_banner(&listener.options) && !READS_BANNER.swap(true, Ordering::AcqRel) {
+         crate::mana_theme::request_apply();
+      }
       let _ = worker();
       clear_cache();
    } else if badges_reported() {
@@ -646,11 +784,18 @@ pub fn listened(listener: &SurfaceListener) -> Result<(), SurfaceError> {
 }
 
 pub fn unlistened(listener: &SurfaceListener) {
+   #[cfg(x86_desktop)]
+   if listener.kind == crate::badge_window::SHOWN {
+      return crate::badge_window::unlistened();
+   }
    #[cfg(all(windows, x86_desktop))]
    if listener.kind == SERVER_ROWS {
       crate::mutual_rows::stale(None);
       invalidate();
       return;
+   }
+   if listener.kind == BUTTONS {
+      follow_banner();
    }
    if listener.kind != PRESSED && draws() {
       clear_cache();
@@ -860,7 +1005,8 @@ struct OverflowAnswer {
 struct ButtonAnswer {
    id:     String,
    label:  String,
-   /// `"row"` (the default), `"banner"`, `"actions"`, `"roles"` or `"name"`.
+   /// `"row"` (the default), `"banner"`, `"actions"`, `"roles"`, `"name"` or
+   /// `"card"`.
    #[serde(default)]
    place:  Option<String>,
    /// SVG source, a URL or a Mana icon name, drawn before the label.
@@ -881,10 +1027,38 @@ struct ButtonAnswer {
    /// Shown above a pill or square on hover.
    #[serde(default)]
    tooltip: Option<String>,
+   /// The tooltip of an icon under the name, with these pictures after it:
+   /// `"verified"` or SVG source.
+   #[serde(default)]
+   tooltip_text: Option<String>,
+   #[serde(default)]
+   tooltip_icons: Vec<String>,
+   /// A picture of Discord's own to draw in its colors under the name, in
+   /// place of `icon`, and the one for a light theme.
+   #[serde(default)]
+   picture: Option<String>,
+   #[serde(default)]
+   picture_light: Option<String>,
    /// `"popout"`, `"modal"` and/or `"sidebar"`: the cards a pill shows on,
    /// all when absent.
    #[serde(default)]
    surfaces: Option<Vec<String>>,
+   /// Slants a pill's label.
+   #[serde(default)]
+   italic: bool,
+   /// How many percent as opaque a pill is, all when absent.
+   #[serde(default)]
+   opacity: Option<u8>,
+   /// A `"card"`'s round pictures, what goes over the last one, its words
+   /// without any, and whether it takes no press.
+   #[serde(default)]
+   images: Vec<String>,
+   #[serde(default)]
+   more: Option<String>,
+   #[serde(default)]
+   note: Option<String>,
+   #[serde(default)]
+   disabled: bool,
 }
 
 #[derive(Deserialize)]
@@ -995,6 +1169,7 @@ fn icon_piece(icon: &NicknameIcon) -> Option<Piece> {
       press: None,
       owner: None,
       tip: None,
+      slant: gpui::Slant::default(),
    })
 }
 
@@ -1014,12 +1189,137 @@ fn line(text: &str) -> Vec<Piece> {
       badge: false,
       owner: None,
       tip:   None,
+      slant: gpui::Slant::default(),
    }]
 }
 
 /// The `{user}` payload every profile filter gets.
 fn payload(user: u64) -> String {
    serde_json::json!({ "user": user.to_string() }).to_string()
+}
+
+/// [`payload`] for the buttons, with the color of `user`'s banner box once
+/// one was drawn.
+fn buttons_payload(user: u64) -> String {
+   let color = PAINTED
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .get(&(user, PLACE.load(Ordering::Acquire)))
+      .map(|painted| painted.rgb);
+   color.map_or_else(
+      || payload(user),
+      |rgb| serde_json::json!({ "user": user.to_string(), "banner_color": rgb }).to_string(),
+   )
+}
+
+/// The color Discord filled a profile's banner box with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Painted {
+   rgb:     u32,
+   /// [`banner_rank`] of the box it is from.
+   rank:    u8,
+   changes: u8,
+}
+
+impl Painted {
+   /// What to keep once a box of `rank` was drawn in `rgb`, `None` for no
+   /// change.
+   fn next(kept: Option<Self>, rgb: u32, rank: u8) -> Option<Self> {
+      let Some(kept) = kept else {
+         return Some(Self {
+            rgb,
+            rank,
+            changes: 0,
+         });
+      };
+      // Two cards that cannot be told apart would take turns forever.
+      (rank > kept.rank || (rank == kept.rank && rgb != kept.rgb))
+         .then_some(kept.changes)
+         .filter(|changes| *changes < MOST_CHANGES)
+         .map(|changes| {
+            Self {
+               rgb,
+               rank,
+               changes: changes + 1,
+            }
+         })
+   }
+}
+
+const MOST_CHANGES: u8 = 8;
+const MOST_PAINTED: usize = 200;
+/// By the profile's user and the channel it was opened over.
+static PAINTED: LazyLock<Mutex<HashMap<(u64, u64), Painted>>> = LazyLock::new(Mutex::default);
+static READS_BANNER: AtomicBool = AtomicBool::new(false);
+
+/// How close the box `name` is to what fills a profile's banner, `None` for
+/// another box.
+const fn banner_rank(name: &[u8]) -> Option<u8> {
+   match name {
+      b"profile-banner-host" => Some(0),
+      b"profile-banner" | b"profile-banner-modal" => Some(1),
+      b"profile-banner-art" => Some(2),
+      _ => None,
+   }
+}
+
+/// Whether a plugin's buttons want the color of the banner box.
+pub fn reads_banner() -> bool {
+   READS_BANNER.load(Ordering::Acquire)
+}
+
+/// Asks for the hook that reads the banner box, or lets it go, by what the
+/// button listeners ask for.
+fn follow_banner() {
+   let wanted = surfaces::of(Surface::Profile, BUTTONS)
+      .iter()
+      .any(|listener| wants_banner(&listener.options));
+   if READS_BANNER.swap(wanted, Ordering::AcqRel) != wanted {
+      crate::mana_theme::request_apply();
+   }
+}
+
+fn wants_banner(options: &str) -> bool {
+   serde_json::from_str::<serde_json::Value>(options)
+      .is_ok_and(|options| options["banner_color"].as_bool() == Some(true))
+}
+
+/// Keeps the color of a profile's banner box and asks for its buttons again
+/// when that changed.
+///
+/// # Safety
+/// `div` is the live `Div` named `name` whose layout begins, on the UI thread.
+pub unsafe fn banner_laid_out(name: &[u8], div: *mut u8, ids: impl FnOnce() -> Vec<u64>) {
+   let Some(rank) = banner_rank(name) else {
+      return;
+   };
+   let mut color = None;
+   // SAFETY: the caller's live `Div`, only read.
+   unsafe { gpui::restyle(div, |s| color = s.solid()) };
+   let Some(color) = color.filter(|[_, _, _, alpha]| *alpha > 0.0) else {
+      return;
+   };
+   let named = CACHE
+      .read()
+      .ok()
+      .and_then(|cache| ids().into_iter().rev().find(|id| cache.contains_key(*id)));
+   let Some(user) = named.or_else(shown) else {
+      return;
+   };
+   let key = (user, PLACE.load(Ordering::Acquire));
+   let mut painted = PAINTED.lock().unwrap_or_else(PoisonError::into_inner);
+   let Some(next) = Painted::next(painted.get(&key).copied(), gpui::hsla_to_rgb(color), rank)
+   else {
+      return;
+   };
+   if painted.len() >= MOST_PAINTED {
+      painted.clear();
+   }
+   let same = painted.insert(key, next).is_some_and(|kept| kept.rgb == next.rgb);
+   drop(painted);
+   if !same {
+      redecorate(Some(user));
+   }
 }
 
 /// Every listener's answer to `kind` for `payload`, oldest listener first.
@@ -1136,6 +1436,35 @@ fn rows_on(
       .collect()
 }
 
+/// The name of a picture in Discord's own files, unless it is not one.
+fn own_picture(name: &str) -> Option<&'static str> {
+   let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '/' | '.' | '@');
+   (name.starts_with("platforms/")
+      && name.strip_suffix(".svg").is_some()
+      && name.len() <= MAX_TOOLTIP
+      && !name.contains("..")
+      && name.chars().all(plain))
+   .then(|| gpui::intern_str(name))
+}
+
+/// The tooltip of `button` with its pictures, when it has any.
+fn picture_tip(button: &ButtonAnswer) -> Option<Arc<Tip>> {
+   let marks = button
+      .tooltip_icons
+      .iter()
+      .take(4)
+      .filter_map(|icon| {
+         if icon == "verified" {
+            Some(Mark::Verified)
+         } else {
+            crate::icons::register(icon).map(Mark::Icon)
+         }
+      })
+      .collect::<Vec<_>>();
+   let text = button.tooltip_text.as_deref().and_then(tooltip_text)?;
+   (!marks.is_empty()).then(|| Arc::new(Tip { text, marks }))
+}
+
 /// `tip` as a chip shows it, when it says anything.
 fn tooltip_text(tip: &str) -> Option<String> {
    let tip = tip.trim();
@@ -1143,6 +1472,7 @@ fn tooltip_text(tip: &str) -> Option<String> {
 }
 
 /// Asks every plugin what it adds to `user`'s profile. Blocks on them.
+#[expect(clippy::too_many_lines, reason = "one arm per place a button goes")]
 fn gather(user: u64) -> Additions {
    let payload = payload(user);
    let mut additions = Additions::default();
@@ -1155,16 +1485,17 @@ fn gather(user: u64) -> Additions {
    // buttons; banner pills and action squares float inside the card.
    let own = phoenix_runtime::account::current_user() == Some(user);
    let overflow = answers(OVERFLOW_ROWS, &payload);
+   let buttons = answers(BUTTONS, &buttons_payload(user));
    let mut presses = PRESSES.lock().unwrap_or_else(PoisonError::into_inner);
    additions.overflow = overflow_list(&overflow, user, &mut presses);
-   for button in answers(BUTTONS, &payload)
+   for button in buttons
       .iter()
       .filter_map(|answer| parse_list::<ButtonAnswer>(answer))
       .flatten()
       .take(MAX_ITEMS)
    {
       let place = button.place.as_deref().unwrap_or("row");
-      if own && place == "row" {
+      if own && matches!(place, "row" | "card") {
          continue;
       }
       let label = plain(&button.label);
@@ -1172,11 +1503,16 @@ fn gather(user: u64) -> Additions {
          .icon
          .as_deref()
          .and_then(|icon| crate::icons::path(&icon_spec(icon)));
+      let tip = picture_tip(&button);
+      let dark = button.picture.as_deref().and_then(own_picture);
+      let light = button.picture_light.as_deref().and_then(own_picture);
+      let picture = dark.map(|dark| [dark, light.unwrap_or(dark)]);
       let action = presses.add(Press::Button {
-         id: button.id,
+         id: button.id.clone(),
          user,
       });
       match place {
+         "card" => additions.cards.push(WideCard::new(&button, action)),
          "banner" | "actions" | "roles" | "name" => {
             let chip = Chip {
                label: label.chars().take(MAX_LABEL).collect(),
@@ -1188,10 +1524,16 @@ fn gather(user: u64) -> Additions {
                gap: f32::from(button.gap.unwrap_or(4).min(64)),
                action,
                tooltip: button.tooltip.as_deref().and_then(tooltip_text),
+               tip,
+               picture,
                cards: button
                   .surfaces
                   .as_ref()
                   .map(|names| Card::list(names)),
+               slant: gpui::Slant {
+                  italic: button.italic,
+                  dim:    button.opacity,
+               },
             };
             if place == "name" && under_name() {
                additions.under.push(chip);
@@ -1677,7 +2019,14 @@ fn icon_row(user: u64, icons: &[&Chip]) -> Option<gpui::RawDiv> {
    let color = crate::mana_theme::color_to_hsla(crate::mana_theme::sunbird_palette().text, None);
    for (index, chip) in icons.iter().enumerate() {
       let mut cell = gpui::h_row(0.0, false)?;
-      if let Some(path) = chip.icon {
+      let side = gpui::zoomed(chip.size);
+      if let Some(mut picture) = chip.picture.and_then(|[dark, on_light]| {
+         // Light text is on a dark theme.
+         let path = if color[2] < 0.5 { on_light } else { dark };
+         gpui::image_sized(path, side, side, gpui::gpui_px(0.0))
+      }) {
+         gpui::push_any(&mut cell, &mut picture);
+      } else if let Some(path) = chip.icon {
          if let Some(mut icon) = gpui::svg_any(path, gpui::zoomed(chip.size), color) {
             gpui::push_any(&mut cell, &mut icon);
          }
@@ -1690,7 +2039,17 @@ fn icon_row(user: u64, icons: &[&Chip]) -> Option<gpui::RawDiv> {
       };
       crate::modal::listen_mouse_down(&mut cell, std::ptr::without_provenance_mut(action), &CHIP_VTBL);
       let id = format!("sunbird-name-icon-{user}-{index}");
-      if let Some(mut any) = chip_element(cell, &id, chip) {
+      let own_tip = chip.tip.is_some()
+         && crate::popout::moves().is_some_and(|moves| {
+            let data = std::ptr::without_provenance_mut(action);
+            crate::modal::listen_mouse_move_as(&mut cell, moves, data, &CHIP_MOVE_VTBL)
+         });
+      let made = if own_tip {
+         gpui::div_any(cell)
+      } else {
+         chip_element(cell, &id, chip)
+      };
+      if let Some(mut any) = made {
          gpui::push_any(&mut row, &mut any);
       }
    }
@@ -1874,6 +2233,8 @@ fn wrap_with_panel(out: *mut RawAnyElement, drawn: bool, panel: gpui::RawDiv, ca
       }
    } else {
       gpui::style_div(&mut outer, |s| {
+         // The panel's own width is a share of this one.
+         s.length(s.at.size[0], gpui::W_FULL);
          s.length(s.at.max_size[1], gpui::W_FULL);
          s.set(s.at.overflow_y, OVERFLOW_HIDDEN);
       });
@@ -1999,7 +2360,81 @@ fn panel(user: u64, additions: &Additions, card: Card) -> Option<gpui::RawDiv> {
       panel = gpui::push_div(panel, row);
       filled = true;
    }
+   for (index, wide) in additions.cards.iter().enumerate() {
+      let id = format!("sunbird-profile-card-{user}-{index}");
+      if let Some(wide) = wide_card(&id, wide, card) {
+         panel = gpui::push_div(panel, wide);
+         filled = true;
+      }
+   }
    filled.then_some(panel)
+}
+
+/// `wide` drawn over the profile card's width: its title, then its pictures or
+/// its note at the other end.
+fn wide_card(id: &str, wide: &WideCard, card: Card) -> Option<gpui::RawDiv> {
+   /// GPUI's `JustifyContent::Center`.
+   const JUSTIFY_CENTER: u8 = 4;
+   const PICTURE: f32 = 24.0;
+   let palette = crate::mana_theme::sunbird_palette();
+   let text = crate::mana_theme::color_to_hsla(palette.text, None);
+   let [h, s_, l, _] = text;
+   let px = if card == Card::Sidebar { 14.0 } else { 12.0 };
+   let mut row = gpui::h_row(8.0, true)?;
+   gpui::style_div(&mut row, |s| {
+      s.length(s.at.size[0], gpui::W_FULL);
+      s.length(s.at.min_size[0], gpui::gpui_px(0.0));
+      s.lengths(&s.at.corner_radii, gpui::zoomed(PANEL_RADIUS));
+      s.pad_xy(12.0, 8.0);
+      s.solid_background([h, s_, l, 0.04]);
+      if wide.disabled {
+         s.float(s.at.opacity, 0.4);
+      }
+   });
+   row = gpui::push_div(row, text_div(&wide.title, px, 500.0, text)?);
+   if wide.pictures.is_empty() {
+      if let Some(note) = &wide.note {
+         row = gpui::push_div(row, text_div(note, px, 400.0, text)?);
+      }
+   } else {
+      let mut pictures = gpui::h_row(4.0, false)?;
+      gpui::style_div(&mut pictures, |s| s.float(s.at.flex_shrink, 0.0));
+      let last = wide.pictures.len() - 1;
+      for (at, url) in wide.pictures.iter().enumerate() {
+         let Some(mut image) = gpui::image_any(url, PICTURE, PICTURE, PICTURE / 2.0) else {
+            continue;
+         };
+         let more = wide.more.as_ref().filter(|_| at == last);
+         let mut face = gpui::raw_div()?;
+         gpui::style_div(&mut face, |s| {
+            if more.is_some() {
+               s.float(s.at.opacity, 0.4);
+            }
+         });
+         gpui::push_any(&mut face, &mut image);
+         let mut cell = gpui::raw_div()?;
+         gpui::style_div(&mut cell, |s| {
+            s.lengths(&s.at.size, gpui::gpui_px(PICTURE));
+            s.float(s.at.flex_shrink, 0.0);
+         });
+         cell = gpui::push_div(cell, face);
+         if let Some(more) = more {
+            let mut over = gpui::h_row(0.0, false)?;
+            gpui::style_div(&mut over, |s| {
+               s.set(s.at.position, gpui::POSITION_ABSOLUTE);
+               s.lengths(&s.at.inset, gpui::gpui_px(0.0));
+               s.set(s.at.justify_content, JUSTIFY_CENTER);
+            });
+            cell = gpui::push_div(cell, gpui::push_div(over, text_div(more, 12.0, 500.0, text)?));
+         }
+         pictures = gpui::push_div(pictures, cell);
+      }
+      row = gpui::push_div(row, pictures);
+   }
+   if !wide.disabled {
+      pressable(&mut row, id, wide.action, [h, s_, l, 0.08]);
+   }
+   Some(row)
 }
 
 /// Floats `pills` over the top corners of the element `out` holds.
@@ -2146,6 +2581,7 @@ fn pill(user: u64, index: usize, chip: &Chip) -> Option<gpui::RawDiv> {
          s.lengths(&s.at.border_widths, gpui::gpui_px(0.0));
          s.solid_background([0.0, 0.0, 0.0, 0.5]);
       }
+      chip.slant.apply(s);
    });
    if let Some(rgb) = chip.swatch {
       if let Some(dot) = swatch(rgb, SWATCH) {
@@ -2256,9 +2692,59 @@ unsafe fn chip_press(
          .unwrap_or_else(PoisonError::into_inner)
          .get(data.addr() as u64);
       if let Some(Press::Button { id, user }) = press {
+         // The profile popout stays open while a menu over it is pressed only
+         // once it knows what in it opened that.
+         // SAFETY: this listener's live hitbox.
+         let _ = unsafe { crate::popout::pressed_at(hitbox, user) };
+         if let Some(at) = crate::double_click::press_position(event.cast()) {
+            *ASKED.lock().unwrap_or_else(PoisonError::into_inner) = Some(Asked {
+               button: id.clone(),
+               user,
+               at,
+            });
+         }
          let payload = pressed_payload_with(mouse, &id, user);
          std::thread::spawn(move || surfaces::emit(Surface::Profile, PRESSED, &payload));
       }
+   });
+}
+
+/// The tooltip of the icon under a name that carries `action`.
+#[cfg(x86_desktop)]
+fn tip_of(action: u64) -> Option<Arc<Tip>> {
+   let cache = CACHE.read().ok()?;
+   cache.values().find_map(|entry| {
+      let Entry::Ready(additions) = entry else {
+         return None;
+      };
+      let chip = additions.under.iter().find(|chip| chip.action == action)?;
+      chip.tip.clone()
+   })
+}
+
+/// Shows the tooltip of the icon under the pointer. `data` is its press id.
+///
+/// # Safety
+/// Called by GPUI with the Rust ABI of a mouse-move listener.
+#[cfg(x86_desktop)]
+unsafe fn chip_move(
+   data: *const u8,
+   _event: *const u8,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   _app: *mut u8,
+) {
+   let _ = std::panic::catch_unwind(|| {
+      if phase != crate::modal::PHASE_BUBBLE || !crate::modal::hovered(hitbox, window) {
+         return;
+      }
+      // SAFETY: this listener's live hitbox.
+      let Some(at) = (unsafe { crate::popout::bounds(hitbox) }) else {
+         return;
+      };
+      let action = data.addr() as u64;
+      crate::popout::show_tip(action, at, || tip_of(action));
    });
 }
 
@@ -2452,6 +2938,40 @@ mod tests {
    use super::*;
 
    #[test]
+   fn the_banner_box_itself_has_the_last_word_on_its_color() {
+      let host = Painted::next(None, 0x11_22_33, 0).unwrap();
+      let art = Painted::next(Some(host), 0x44_55_66, 2).unwrap();
+      assert_eq!(art.rgb, 0x44_55_66);
+      assert_eq!(Painted::next(Some(art), 0x11_22_33, 0), None);
+      assert_eq!(Painted::next(Some(art), 0x44_55_66, 2), None);
+      let mut kept = art;
+      let mut turns = 0;
+      while let Some(next) = Painted::next(Some(kept), kept.rgb ^ 1, 2) {
+         kept = next;
+         turns += 1;
+      }
+      assert_eq!(turns, MOST_CHANGES - art.changes);
+      assert!(banner_rank(b"profile-banner-gif-tag").is_none());
+      assert!(wants_banner(r#"{"banner_color":true}"#) && !wants_banner("null"));
+   }
+
+   #[test]
+   fn a_color_comes_back_from_how_it_is_drawn() {
+      for rgb in [0, 0x00FF_FFFF, 0x0058_65F2, 0x00ED_4245, 0x0012_3456] {
+         assert_eq!(gpui::hsla_to_rgb(gpui::argb_to_hsla(0xFF00_0000 | rgb)), rgb);
+      }
+      assert!(own_picture("platforms/img_a.svg").is_some());
+      assert!(own_picture("platforms/../a.svg").is_none() && own_picture("https://a.svg").is_none());
+   }
+
+   #[test]
+   fn a_menus_id_says_the_button_and_its_user() {
+      assert!(menu_id(7, "a:b").starts_with(MENU_ID));
+      assert!(!row_pressed("test", "pin:3", "row"));
+      assert!(row_pressed("test", &menu_id(7, "a:b"), "row"));
+   }
+
+   #[test]
    fn a_row_with_nothing_for_the_card_is_left_out() {
       let piece = |text: &str| {
          Piece {
@@ -2464,6 +2984,7 @@ mod tests {
             badge: false,
             owner: None,
             tip:   None,
+            slant: gpui::Slant::default(),
          }
       };
       let rows = [vec![piece("a")], vec![piece("b"), piece("c")]];
@@ -2597,6 +3118,22 @@ mod tests {
       assert_eq!((bare[0].size, bare[0].gap), (Some(32), Some(6)));
       assert_eq!(buttons[1].swatch, Some(0x0F_0F0E));
       assert!(buttons[2].place.is_none() && buttons[2].swatch.is_none());
+   }
+
+   #[test]
+   fn a_card_shows_pictures_or_a_note() {
+      let cards = parse_list::<ButtonAnswer>(
+         r#"[{"id":"a","label":"Reviews","place":"card","images":["https://a.b/1","file:///x"],"more":"+3","note":"none"},
+             {"id":"b","label":"Reviews","place":"card","more":"+3","note":"None yet","disabled":true}]"#,
+      )
+      .unwrap()
+      .iter()
+      .map(|answer| WideCard::new(answer, 1))
+      .collect::<Vec<_>>();
+      assert_eq!(cards[0].pictures, ["https://a.b/1"]);
+      assert_eq!((cards[0].more.as_deref(), cards[0].note.as_deref()), (Some("+3"), None));
+      assert_eq!((cards[1].more.as_deref(), cards[1].note.as_deref()), (None, Some("None yet")));
+      assert!(cards[1].disabled && !cards[0].same(&cards[1]));
    }
 
    #[test]

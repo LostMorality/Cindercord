@@ -3,9 +3,10 @@
 //! properties through the `presence` surface's `identify` filter, and with
 //! "Spoof Requests" on, the client's web requests get them too.
 //!
-//! A pick applies the next time Discord connects from scratch (a restart or a
-//! dropped connection). The original forces that reconnect itself, which this
-//! host has no call for, so a pick offers a restart instead.
+//! A pick applies the next time Discord connects from scratch, so it has it
+//! reconnect at once through the `presence` surface's `reconnect`. That ends a
+//! call, so in one it only happens after a yes. Where the client can't, the
+//! pick waits for a restart.
 
 mod panel;
 
@@ -20,7 +21,6 @@ use std::{
 use exports::sunbird::plugin::ui_handler::Event;
 use panel::Panel;
 use sunbird::plugin::{
-   appearance::restart,
    commands::{
       Choice as CommandChoice,
       ChoiceValue,
@@ -35,14 +35,17 @@ use sunbird::plugin::{
    },
    gateway::{
       Filter,
+      OwnVoice,
       Payload,
       Subscription,
+      own_voice_state,
       subscribe,
    },
    host::{
       current_user,
       defer,
       now,
+      sleep,
    },
    json::{
       Kind,
@@ -118,6 +121,11 @@ const TAG_PICKER: u32 = 10;
 const TAG_PICK: u32 = 11;
 const TAG_INERT: u32 = 12;
 const TAG_RECONNECT: u32 = 13;
+const TAG_ASK: u32 = 14;
+/// The least time between two reconnects, and before one, so quick picks share
+/// the last one's.
+const GAP_MS: u64 = 4000;
+const SETTLE_MS: u64 = 300;
 /// The accounts' sessions by dispatch name, with the platform of each.
 const SESSIONS_REPLACE: &str = "SESSIONS_REPLACE";
 /// The notice on the settings page the panel goes in place of.
@@ -398,6 +406,10 @@ thread_local! {
    static STATE: RefCell<State> = RefCell::new(State::default());
    /// What the last identify said, of whichever account, `None` before one.
    static SENT: Cell<Option<Platform>> = const { Cell::new(None) };
+   /// The reconnect that waits, by number, so a later one takes its place.
+   static TURN: Cell<u64> = const { Cell::new(0) };
+   static RECONNECTED: Cell<u64> = const { Cell::new(0) };
+   static ASKING: Cell<bool> = const { Cell::new(false) };
    static HEARS_CONTEXT: Cell<bool> = const { Cell::new(false) };
    /// Discord's answers by account, as several can be connected at once.
    static ANSWERED: RefCell<HashMap<u64, Answered>> = RefCell::new(HashMap::new());
@@ -643,11 +655,16 @@ fn pick(platform: Platform) {
 fn picked() {
    storage::delete(REFUSED_KEY);
    storage::delete(WAITING_KEY);
-   offer();
+   if differs() {
+      let _ = storage::set(VERIFY_KEY, "true");
+      // The question outlasts the command or the click it comes from.
+      defer(TAG_ASK, 0);
+   }
 }
 
-/// Offers the restart the pick needs, when the live connection differs.
-fn offer() {
+/// Takes the pick up everywhere but on the live connection. Answers whether
+/// that one still shows another.
+fn differs() -> bool {
    let platform = effective();
    if platform != Platform::Off {
       let _ = storage::set(LAST_KEY, &platform.id().to_json());
@@ -657,16 +674,88 @@ fn offer() {
    if platform == sent() {
       storage::delete(VERIFY_KEY);
       cancel_restart();
+      TURN.set(TURN.get() + 1);
+      return false;
+   }
+   true
+}
+
+/// The voice channel or DM the account in front is in a call in.
+fn own_call() -> Option<u64> {
+   match own_voice_state() {
+      OwnVoice::Joined(state) => Some(state.channel),
+      OwnVoice::Unknown | OwnVoice::Outside => None,
+   }
+}
+
+/// Whether a reconnect can end a call, also while Discord hasn't told.
+fn may_end_call() -> bool {
+   !matches!(own_voice_state(), OwnVoice::Outside)
+}
+
+/// Connects anew for the pick, in a call only after a yes.
+async fn ask_to_reconnect() {
+   if !may_end_call() {
+      reconnect(None).await;
       return;
    }
-   let _ = storage::set(VERIFY_KEY, "true");
+   if ASKING.replace(true) {
+      return;
+   }
+   let title = "Leave your call?";
+   let body = "Changing platform reconnects Discord as a new session. That drops your voice call \
+               and ends any stream. Your pick is saved either way and applies the next time \
+               Discord fully reconnects, like after a restart.";
+   let answer = choose(Some(title.to_owned()), Some(body.to_owned()), vec![
+      Choice {
+         label:  "Reconnect now".to_owned(),
+         icon:   None,
+         danger: true,
+      },
+      Choice {
+         label:  "Later".to_owned(),
+         icon:   None,
+         danger: false,
+      },
+   ])
+   .await;
+   ASKING.set(false);
+   if answer == Some(0) {
+      reconnect(own_call()).await;
+   }
+}
+
+/// Connects anew, unless the pick changed back or a call other than `agreed`
+/// was joined while it waited.
+async fn reconnect(agreed: Option<u64>) {
+   let turn = TURN.get() + 1;
+   TURN.set(turn);
+   let since = now().saturating_sub(RECONNECTED.get());
+   let wait = GAP_MS.saturating_sub(since).max(SETTLE_MS);
+   sleep(u32::try_from(wait).unwrap_or(u32::MAX)).await;
+   if TURN.get() != turn || effective() == sent() {
+      return;
+   }
+   if own_call().is_some_and(|call| agreed != Some(call)) {
+      defer(TAG_ASK, 0);
+      return;
+   }
+   RECONNECTED.set(now());
+   let done = call(
+      Surface::Presence.name(),
+      PresenceOp::Reconnect.name(),
+      "{}",
+   );
+   if done.as_deref().is_ok_and(|json| json == "true") {
+      return;
+   }
+   if let Err(err) = done {
+      write(Level::Info, &format!("no reconnect: {}", err.name()));
+   }
    request_restart();
    show_toast(
-      &format!(
-         "Platform: {}. Shows after Discord next connects (restart to apply now)",
-         current().label()
-      ),
-      ToastKind::Message,
+      "Couldn't reconnect to Discord. Your platform changes the next time Discord connects.",
+      ToastKind::Critical,
    );
 }
 
@@ -682,12 +771,10 @@ fn identify(payload: &str) -> Option<String> {
    let at = now();
    let mut refused = false;
    let waiting = storage::get(WAITING_KEY).and_then(|json| json.parse::<u64>().ok());
-   if !real {
-      if waiting.is_some_and(|since| at.saturating_sub(since) > ANSWER_MS) {
-         refused = true;
-         let _ = storage::set(REFUSED_KEY, "true");
-         storage::delete(VERIFY_KEY);
-      }
+   if !real && waiting.is_some_and(|since| at.saturating_sub(since) > ANSWER_MS) {
+      refused = true;
+      let _ = storage::set(REFUSED_KEY, "true");
+      storage::delete(VERIFY_KEY);
    }
    let spoofing = !real && !flag(REFUSED_KEY) && platform.spoof(&properties);
    // Only a READY listener can tell that Discord answered.
@@ -873,14 +960,14 @@ fn menu_rows() -> Vec<Choice> {
       .collect()
 }
 
-/// The submenu on the `menus` surface, with a check on the current pick.
+/// The submenu on the `menus` surface, with a radio button on each pick.
 fn surface_rows() -> String {
    let now = current();
    let children = ALL
       .iter()
       .map(|platform| {
          format!(
-            r#"{{"id":"{}","label":"{}","checked":{}}}"#,
+            r#"{{"id":"{}","label":"{}","checked":{},"radio":true}}"#,
             platform.id(),
             platform.label(),
             *platform == now
@@ -900,10 +987,10 @@ fn on_self(payload: &Value) -> bool {
    user.is_some() && user == current_user()
 }
 
-/// Adds the rows through the `menus` surface, which draws checks.
+/// Adds the rows through the `menus` surface, which draws which one is picked.
 fn listen_rows() -> Result<Vec<Listener>, UiError> {
    let menus = Surface::Menus.name();
-   let options = r#"{"target":"user"}"#;
+   let options = r#"{"target":"user","radios":true}"#;
    Ok(vec![
       listen(TAG_ROWS, menus, MenusKind::Rows.name(), options)?,
       listen(TAG_PRESSED, menus, MenusKind::Pressed.name(), options)?,
@@ -935,7 +1022,7 @@ struct PlatformSpoofer;
    version: "1.1.1",
    min_sunbird: "2026.12.25.1200",
    author: "Cindercord",
-   warning: "Discord doesn't allow this, so use it at your own risk. Discord turns some features on per platform, so things like Quests or Orbs may hide while you show as something else. Restart to apply",
+   warning: "Discord doesn't allow this, so use it at your own risk. Discord turns some features on per platform, so things like Quests or Orbs may hide while you show as something else",
 )]
 impl Plugin for PlatformSpoofer {
    async fn init() -> Result<(), String> {
@@ -1032,9 +1119,17 @@ impl Plugin for PlatformSpoofer {
                });
             });
          }
-         // A refusal from before stands until the next pick.
-         if effective() != Platform::Off && !flag(REFUSED_KEY) {
-            offer();
+         // A refusal from before stands until the next pick. Nothing asks to
+         // reconnect here, as nobody picked anything.
+         if effective() != Platform::Off && !flag(REFUSED_KEY) && differs() {
+            let _ = storage::set(VERIFY_KEY, "true");
+            show_toast(
+               &format!(
+                  "Platform: {}. Shows after Discord next connects",
+                  current().label()
+               ),
+               ToastKind::Message,
+            );
          }
       }
       if Options::load().spoof_requests && !flag(CONFIRMED_KEY) {
@@ -1108,6 +1203,10 @@ impl Plugin for PlatformSpoofer {
    }
 
    async fn deferred(tag: u32, refused: u64) {
+      if tag == TAG_ASK {
+         ask_to_reconnect().await;
+         return;
+      }
       if tag != TAG_IDENTIFIED {
          return;
       }
@@ -1147,11 +1246,13 @@ impl Plugin for PlatformSpoofer {
       let Some(platform) = Platform::from_id(&wanted) else {
          return Outcome::Reply("That isn't one of the platforms in the list.".to_owned());
       };
+      let asks = if may_end_call() {
+         "You're in a call, so Discord asks before it reconnects."
+      } else {
+         "Discord reconnects for a second."
+      };
       pick(platform);
-      Outcome::Reply(format!(
-         "Switching to **{}**. It shows after Discord restarts.",
-         platform.label()
-      ))
+      Outcome::Reply(format!("Switching to **{}**. {asks}", platform.label()))
    }
 
    async fn setting_changed(key: OptionsKey, options: Options) {
@@ -1235,16 +1336,8 @@ impl Plugin for PlatformSpoofer {
             let picker = STATE.with_borrow_mut(|state| state.picker.take());
             drop(picker);
          },
-         (TAG_RECONNECT, Event::Press) => {
-            // A pick Discord refused is tried again.
-            storage::delete(REFUSED_KEY);
-            storage::delete(WAITING_KEY);
-            let _ = storage::set(VERIFY_KEY, "true");
-            if let Err(err) = restart() {
-               write(Level::Warn, &format!("restarting: {err:?}"));
-               show_toast("Couldn't restart Discord", ToastKind::Critical);
-            }
-         },
+         // A pick Discord refused is tried again.
+         (TAG_RECONNECT, Event::Press) => picked(),
          _ => {},
       }
    }

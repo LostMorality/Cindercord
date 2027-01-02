@@ -69,7 +69,7 @@ use crate::{
 };
 
 /// The four hooks, in the order of `Paints::subject`.
-const GLYPH: usize = 0;
+pub(super) const GLYPH: usize = 0;
 pub const IMAGE: usize = 1;
 const SVG: usize = 2;
 pub const QUAD: usize = 3;
@@ -85,6 +85,9 @@ pub static HOOKS: [Hook; 4] = [
 type Floats = [f32; 4];
 
 thread_local! {
+   /// How the letter being painted is blurred, and how often it is painted.
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   static VEILED: Cell<Option<(super::veil::Look, u16)>> = const { Cell::new(None) };
    /// What a hooked call reads in place of Discord's own argument.
    static FLOATS: Cell<Floats> = const { Cell::new([0.0; 4]) };
    static PATH: Cell<Text> = const { Cell::new(Text::EMPTY) };
@@ -150,6 +153,8 @@ unsafe fn painted<const KIND: usize>(mut call: Call) -> usize {
       } else {
          // SAFETY: the paint function `KIND`'s own arguments.
          unsafe { record_part(KIND, &call) };
+         // SAFETY: as above.
+         unsafe { note_message(KIND, &call) };
       }
       if KIND == GLYPH && let Some(found) = FOUND.get() {
          let slot = found.paints.subject[GLYPH];
@@ -181,6 +186,20 @@ unsafe fn painted<const KIND: usize>(mut call: Call) -> usize {
          });
       }
    });
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   if KIND == GLYPH
+      && let Some((look, times)) = VEILED.take()
+      && let Some(found) = FOUND.get()
+   {
+      let mut done = false;
+      guard("blurring a letter", || {
+         // SAFETY: the caller's call, which nothing passed on yet.
+         done = unsafe { super::veil::letter(&call, found.paints.subject[GLYPH], look, times) };
+      });
+      if done {
+         return 0;
+      }
+   }
    #[cfg(x86_desktop)]
    if KIND == IMAGE {
       let mut done = false;
@@ -283,6 +302,7 @@ unsafe fn drawn_part(kind: usize, call: &Call, stack: Stack<'_>) -> Option<&'sta
 ///
 /// # Safety
 /// `call` is of the hooked paint function `kind`.
+#[allow(clippy::too_many_lines, reason = "one pass over what each kind takes")]
 unsafe fn repaint(kind: usize, call: &mut Call) {
    if kind == SVG {
       // SAFETY: the caller's call of `paint_svg`.
@@ -293,6 +313,8 @@ unsafe fn repaint(kind: usize, call: &mut Call) {
    let mut plain = *call;
    let x = &mut call.x;
    let window = x[0];
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   VEILED.set(None);
    #[cfg(x86_desktop)]
    if kind == IMAGE
       && super::gray::wanted()
@@ -376,6 +398,19 @@ unsafe fn repaint(kind: usize, call: &mut Call) {
       }
       // SAFETY: the color or corner radii the function reads, four floats.
       let mut floats = unsafe { (x[subject] as *const Floats).read_unaligned() };
+      #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+      if let Some(Prop::PictureFilter(filter)) = props
+         .clone()
+         .rfind(|prop| matches!(prop, Prop::PictureFilter(_)))
+         // SAFETY: the window being painted.
+         && let Some((look, times)) = unsafe { super::veil::look(filter, stack, window) }
+      {
+         if kind == GLYPH {
+            VEILED.set(Some((look, times)));
+         } else if kind == IMAGE {
+            super::veil::picture(look);
+         }
+      }
       for prop in props {
          match prop {
             Prop::TextColor(color) => floats = color_to_hsla(*color, None),
@@ -695,7 +730,7 @@ fn set(sides: &mut Floats, side: u8, value: Option<f32>) {
 /// # Safety
 /// `x` are the arguments of `paint_quad`.
 unsafe fn measure_quad(x: &[usize; super::PLACES]) {
-   let icons = crate::double_click::wasm_clicks() || crate::context_menu::toolbar_secondary();
+   let icons = crate::double_click::finds_headers() || crate::context_menu::toolbar_secondary();
    let composer = crate::composer::room::active();
    if !icons && !composer {
       return;
@@ -716,6 +751,28 @@ unsafe fn measure_quad(x: &[usize; super::PLACES]) {
    }
    if composer {
       crate::composer::room::quad_painted(color, bounds);
+   }
+}
+
+/// Notes where the text of the message [`crate::message_bounds`] looks for is
+/// painted.
+///
+/// # Safety
+/// `call` is of the paint function `kind`, not the quad's.
+unsafe fn note_message(kind: usize, call: &Call) {
+   if kind == SVG || !crate::message_bounds::wanted() {
+      return;
+   }
+   // SAFETY: `Window`'s paint function's own window.
+   let Some(stack) = FOUND.get().and_then(|found| unsafe { found.stack(call.x[0]) }) else {
+      return;
+   };
+   if kind == GLYPH {
+      crate::message_bounds::painted(stack.names(0), call.float(1, 1), None);
+   } else if call.x[1] != 0 {
+      // SAFETY: the bounds an image is painted in, four floats.
+      let [_, y, _, height] = unsafe { (call.x[1] as *const Floats).read_unaligned() };
+      crate::message_bounds::painted(stack.names(0), y, Some(height));
    }
 }
 
@@ -994,19 +1051,27 @@ fn split(bounds: Floats, angle: f32, share: f32) -> [[Floats; 2]; 2] {
 /// box's top, right, bottom and left edge, and its alpha. A shadow lies only
 /// outside its box, or inside it when `inset`, as in CSS.
 fn shade(shadow: &Shadow) -> Vec<(Floats, f32)> {
-   let toward: f32 = if shadow.inset { -1.0 } else { 1.0 };
+   shadow_rings(
+      shadow.inset,
+      [shadow.x, shadow.y, shadow.blur, shadow.spread],
+      color_to_hsla(shadow.color, None)[3],
+   )
+}
+
+/// [`shade`] of a shadow by its lengths and how opaque it is.
+pub fn shadow_rings(inset: bool, [x, y, blur, spread]: [f32; 4], full: f32) -> Vec<(Floats, f32)> {
+   let toward: f32 = if inset { -1.0 } else { 1.0 };
    let reach = |far: f32| {
-      let far = shadow.spread + far;
+      let far = spread + far;
       [
-         toward.mul_add(-shadow.y, far),
-         toward.mul_add(shadow.x, far),
-         toward.mul_add(shadow.y, far),
-         toward.mul_add(-shadow.x, far),
+         toward.mul_add(-y, far),
+         toward.mul_add(x, far),
+         toward.mul_add(y, far),
+         toward.mul_add(-x, far),
       ]
       .map(|width| width.max(0.0))
    };
-   let full = color_to_hsla(shadow.color, None)[3];
-   if shadow.blur <= 0.0 {
+   if blur <= 0.0 {
       return vec![(reach(0.0), full)];
    }
    // How dark a blurred edge is `at` blurs out of it, near enough a Gaussian's.
@@ -1014,7 +1079,7 @@ fn shade(shadow: &Shadow) -> Vec<(Floats, f32)> {
       let up = f32::midpoint(1.0, -at).clamp(0.0, 1.0);
       full * up * up * 2.0f32.mul_add(-up, 3.0)
    };
-   let steps = if shadow.blur <= 4.0 { 8_u8 } else { 20 };
+   let steps = if blur <= 4.0 { 8_u8 } else { 20 };
    let mut under = 0.0;
    let mut layers = Vec::new();
    for step in 0..steps {
@@ -1022,7 +1087,7 @@ fn shade(shadow: &Shadow) -> Vec<(Floats, f32)> {
       let want = dark(at);
       let add = (want - under) / (1.0 - under).max(1.0e-3);
       under = want;
-      let widths = reach(at * shadow.blur);
+      let widths = reach(at * blur);
       if widths.iter().any(|&width| width > 0.0) && add > 0.0 {
          layers.push((widths, add));
       } else {

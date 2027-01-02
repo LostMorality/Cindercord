@@ -236,3 +236,30 @@ scenario!(animates_a_badge_whose_art_is_a_gif, |app| {
       None,
    ]);
 });
+
+scenario!(leaves_the_donor_lists_out_for_hide_client_badges, |app| {
+   let donor = Entry {
+      badge: "https://badges.vencord.dev/donor.png",
+      tooltip: "Donor",
+      ..CONTRIBUTOR
+   };
+   let translator = Entry {
+      r#mod:   "equicord",
+      badge:   "https://badges.equicord.org/translator.png",
+      tooltip: "Equicord Translator",
+   };
+   let user = wearing(app, &[donor, CONTRIBUTOR, translator, NEKOCORD]);
+   let block = |on, value| {
+      app.offer_shared("hide-client-badges", "blockDonorLists", on, &serde_json::json!(value));
+   };
+   let all = ["Donor", "Contributor", "Equicord Translator", "Cat", "Nitro"];
+
+   assert_eq!(profile(app, user), all);
+   block(true, true);
+   assert_eq!(profile(app, user), ["Contributor", "Cat", "Nitro"]);
+   block(true, false);
+   assert_eq!(profile(app, user), all);
+   // Turned off with the switch still on.
+   block(false, true);
+   assert_eq!(profile(app, user), all);
+});

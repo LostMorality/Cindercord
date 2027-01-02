@@ -10,6 +10,7 @@ use phoenix_runtime::{
    CommandOutcome,
    arguments::{
       Argument,
+      Attachment,
       Value,
    },
 };
@@ -69,6 +70,17 @@ fn picked(name: &str, value: Value) -> Argument {
       name: name.to_owned(),
       value,
    }
+}
+
+fn attached(filename: &str, bytes: Vec<u8>) -> Argument {
+   picked(
+      "image",
+      Value::Attachment(Attachment {
+         filename: filename.to_owned(),
+         content_type: String::new(),
+         bytes,
+      }),
+   )
 }
 
 fn url() -> Argument {
@@ -150,6 +162,14 @@ scenario!(puts_the_gif_into_the_message_box, |app| {
    );
 });
 
+scenario!(pets_an_attached_image, |app| {
+   let _channel = served(app);
+   let image = attached("fox.bmp", picture(8));
+   assert_eq!(app.command_with("petpet", vec![image]), CommandOutcome::Nothing);
+   app.wait_until("the gif", |app| !app.staged_files().is_empty());
+   assert_eq!(app.toasts(), Vec::<String>::new());
+});
+
 scenario!(makes_a_gif_and_sends_it_once_you_say_so, |app| {
    let channel = ready(app);
    app.reply_with(
@@ -229,10 +249,9 @@ scenario!(refuses_what_it_cannot_make, |app| {
       told(app, vec![picked("delay", Value::Integer(10)), url()]),
       "Delay must be at least 20."
    );
-   // The picker is closed without a file.
    assert_eq!(
-      told(app, vec![picked("image", Value::Boolean(true))]),
-      "No Image specified!"
+      told(app, vec![attached("notes.txt", Vec::new())]),
+      "Upload is not an image"
    );
 });
 

@@ -5,9 +5,11 @@ use phoenix_runtime::{
 use plugin_harness::{
    App,
    Event,
+   Host,
    Message,
    scenario,
 };
+use serde_json::json;
 
 /// What the logger draws under message `id`, wherever this client takes it.
 fn under(app: &App, id: u64) -> Vec<String> {
@@ -58,6 +60,32 @@ scenario!(
             .join("")
             .contains("see you [-soon-]{+later+}")
       );
+
+      let runs = |app: &App| {
+         let drawn = app.decorations(Decoration::MessageEdits, 900).remove(0).detail;
+         let read = |runs: Vec<phoenix_runtime::Run>| {
+            runs
+               .into_iter()
+               .map(|run| (run.text, run.color))
+               .collect::<Vec<_>>()
+         };
+         (
+            drawn.versions.into_iter().map(read).collect::<Vec<_>>(),
+            read(drawn.current),
+         )
+      };
+      let (kept, gone, new) = (
+         ("see you ".to_owned(), None),
+         ("soon".to_owned(), Some("#f47068".to_owned())),
+         ("later".to_owned(), Some("#85e89d".to_owned())),
+      );
+      assert_eq!(runs(app), (
+         vec![vec![kept.clone(), gone.clone(), new.clone()]],
+         Vec::new()
+      ));
+      app.setting("separatedDiffs").switch(true);
+      assert_eq!(runs(app), (vec![vec![kept.clone(), gone]], vec![kept, new]));
+      app.setting("separatedDiffs").switch(false);
 
       disable.press(&edited);
       assert!(enable.shown_on(&edited) && !disable.shown_on(&edited));
@@ -272,6 +300,68 @@ scenario!(logs_list_and_clear_history_only_on_disk, |app| {
    press("Clear All Logs");
    app.restart();
    assert!(!open().contains("old "));
+});
+
+/// The files of message `id` drawn as taken off, by id and by place.
+fn taken_off(app: &App, id: u64) -> Vec<u64> {
+   app.decorations(Decoration::MessageMedia, id)
+      .into_iter()
+      .flat_map(|drawn| drawn.detail.only)
+      .collect()
+}
+
+scenario!(
+   a_file_taken_off_stays_marked_until_the_message_is_read_anew,
+   |app| {
+      if !matches!(app.host(), Host::Windows) {
+         return;
+      }
+      let message = |files: &[u64], edited: Option<&str>| {
+         let files = files
+            .iter()
+            .map(|id| json!({ "id": id.to_string(), "filename": format!("{id}.png") }))
+            .collect::<Vec<_>>();
+         json!({
+            "id": "900", "channel_id": "1", "content": "look", "flags": 0, "embeds": [],
+            "timestamp": "2026-12-01T10:00:00.000000+00:00", "edited_timestamp": edited,
+            "author": { "id": "77", "username": "ann" }, "attachments": files,
+         })
+         .to_string()
+      };
+      app.gateway_json(Event::MessageCreate, &message(&[7001, 7002], None));
+      let first = "2026-12-01T10:01:00.000000+00:00";
+      app.gateway_json(Event::MessageUpdate, &message(&[7001], Some(first)));
+      assert_eq!(taken_off(app, 900), [7002, 1]);
+
+      // An edit it missed put another file in that place.
+      let second = "2026-12-01T10:02:00.000000+00:00";
+      app.gateway_json(Event::MessageCreate, &message(&[7001, 7003], Some(second)));
+      assert!(taken_off(app, 900).is_empty());
+   }
+);
+
+scenario!(an_import_keeps_which_files_were_taken_off, |app| {
+   const FILE: &str = r#"{"messages":[
+      {"message_id":"1318000000000000001","channel_id":"5","author_id":"7","status":"EDITED",
+       "content":"look","edit_history":[{"content":"b.png","removed":true,"at":1734296200000}],
+       "removed_attachments":[{"id":"7001","filename":"a.png"},{"id":"7002","filename":"b.png"}],
+       "message":{"id":"1318000000000000001","channel_id":"5","content":"look",
+         "timestamp":"2024-12-15T20:55:30.123Z","embeds":[],
+         "attachments":[{"id":"7001","filename":"a.png"},
+                        {"id":"7002","filename":"b.png","deleted":true}],
+         "author":{"id":"7","username":"ann"}}}
+   ]}"#;
+   if !uses_database() || !matches!(app.host(), Host::Windows) {
+      return;
+   }
+   app.setting("daysToKeep").number(0.0);
+   app.setting("keepAcrossRestarts").switch(true);
+   let path = std::env::temp_dir().join(format!("sunbird-files-{}.json", std::process::id()));
+   std::fs::write(&path, FILE).unwrap();
+   app.pick_path(&path);
+   app.setting("importLogs").press();
+   std::fs::remove_file(&path).unwrap();
+   assert_eq!(taken_off(app, 1_318_000_000_000_000_001), [7002, 1]);
 });
 
 scenario!(imports_the_originals_export, |app| {

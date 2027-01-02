@@ -4,8 +4,8 @@
 //! Puts your favorite emojis first in the message box's `:` autocomplete, and
 //! adds emoji aliases: short names of your own that find an emoji there.
 //!
-//! An alias is given to an emoji from the menu of a message that has it, and
-//! the settings page lists them.
+//! An alias is given to an emoji from the menu of a message that has it or
+//! from its own in the emoji picker, and the settings page lists them.
 //!
 //! Favorites come from Discord's synced frecency settings (the same list the
 //! emoji picker's star edits), read once at start and again whenever another
@@ -438,21 +438,25 @@ impl Plugin for FavoriteEmojiFirst {
       )
       .map_err(|err| format!("{}: needs the composer surface", err.name()))?;
       let mut listeners = vec![listener];
-      for (tag, kind) in [
-         (MENU_TAG, MenusKind::Rows),
-         (PRESSED_TAG, MenusKind::Pressed),
+      for (tag, kind, target) in [
+         (MENU_TAG, MenusKind::Rows, "message"),
+         (PRESSED_TAG, MenusKind::Pressed, "message"),
+         (MENU_TAG, MenusKind::Rows, "textarea"),
+         (PRESSED_TAG, MenusKind::Pressed, "textarea"),
+         (MENU_TAG, MenusKind::Rows, "expression-picker"),
+         (PRESSED_TAG, MenusKind::Pressed, "expression-picker"),
       ] {
          match listen(
             tag,
             Surface::Menus.name(),
             kind.name(),
-            r#"{"target":"message"}"#,
+            &format!(r#"{{"target":"{target}","emoji":true}}"#),
          ) {
             Ok(listener) => listeners.push(listener),
             Err(err) => {
                write(
                   Level::Warn,
-                  &format!("no row in message menus: {}", err.name()),
+                  &format!("no row in {target} menus: {}", err.name()),
                )
             },
          }

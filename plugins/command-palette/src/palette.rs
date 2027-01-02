@@ -56,6 +56,10 @@ use crate::{
    rank,
    store::Store,
    sunbird::plugin::{
+      appearance::{
+         Look,
+         element_rules,
+      },
       host::{
          now,
          running_on,
@@ -63,13 +67,15 @@ use crate::{
       types::Platform,
       ui::{
          Align,
+         BoxShadow,
          BoxStyle,
          Justify,
          Label,
+         Layer,
          Mounted,
          Node,
          UiError,
-         open_overlay,
+         open_dimmed_overlay,
       },
    },
 };
@@ -87,6 +93,10 @@ const VISIBLE_ACTIONS: usize = 7;
 /// The most rows drawn at once.
 const MOST: usize = 200;
 const SUGGESTIONS: usize = 6;
+/// How dark Discord gets behind it, in percent.
+const DIM: u8 = 45;
+/// The search box has no frame of its own.
+const FRAMELESS: &str = "#workspace > TextInput::box { background: transparent; border-color: transparent; }";
 /// How long the search box has to have been empty for Backspace to go back.
 const EMPTY_MS: u64 = 150;
 
@@ -118,6 +128,8 @@ pub struct Palette {
    pub form:      Option<Form>,
    marks:         Vec<Mark>,
    search:        Option<Node>,
+   /// Takes the frame off `search`.
+   frameless:     Option<Look>,
    header:        Slot,
    lower:         Slot,
    filler:        Slot,
@@ -172,6 +184,18 @@ fn action_style(selected: bool) -> BoxStyle {
    }
 }
 
+/// A shadow `y` pixels under what throws it.
+fn below(y: i32, blur: i32, color: &str) -> BoxShadow {
+   BoxShadow {
+      x: 0,
+      y,
+      blur,
+      spread: 0,
+      color: color.to_owned(),
+      inset: false,
+   }
+}
+
 const fn bright(selected: bool) -> &'static str {
    if selected { BRIGHT } else { TEXT }
 }
@@ -190,6 +214,7 @@ impl Palette {
          radius: 14,
          ..BOX
       })?;
+      card.set_box_shadow(&[below(4, 16, "#00000059"), below(20, 60, "#00000080")])?;
       let (header, lower, filler) = (Slot::new()?, Slot::new()?, Slot::new()?);
       card.insert(&header.place, None);
       card.insert(&lower.place, None);
@@ -211,12 +236,13 @@ impl Palette {
          form: None,
          marks: Vec::new(),
          search: None,
+         frameless: None,
          header,
          lower,
          filler,
          footer: Slot::new()?,
          mac: running_on() == Platform::Macos,
-         _shown: open_overlay(&root)?,
+         _shown: open_dimmed_overlay(&root, DIM)?,
          _root: root,
       };
       palette.show(store)?;
@@ -534,13 +560,16 @@ impl Palette {
    }
 
    fn draw_header(&mut self) -> Result<(), UiError> {
+      let searches = self.page().is_none_or(|page| page.shape() == Shape::List);
       let header = boxed(&BoxStyle {
-         gap: 12,
+         // The search box brings as much room of its own.
+         gap: if searches { 0 } else { 12 },
          height: Some(HEADER),
          padding: (18, 0),
          ..LINE
       })?;
       self.search = None;
+      self.frameless = None;
       if self.page().is_some() {
          let back = Node::create_box(BACK, &BoxStyle {
             align: Align::Center,
@@ -573,6 +602,7 @@ impl Palette {
             let _ = search.focus_input();
             header.insert(&search, None);
             self.search = Some(search);
+            self.frameless = element_rules(FRAMELESS).ok();
          },
       }
       self.header.put(Some(header));
@@ -718,7 +748,6 @@ impl Palette {
          fill: false,
          width: Some(300),
          min_width: Some(300),
-         margin: (10, 10),
          padding: (0, 6),
          background: some(ELEVATED),
          border: some(HAIRLINE),
@@ -735,6 +764,14 @@ impl Palette {
       )?;
       panel.insert(&title, None);
       panel.insert(&scrolled(&list, 260)?, None);
+      panel.set_box_shadow(&[below(12, 40, "#00000080")])?;
+      panel.set_layer(Some(Layer {
+         top:    None,
+         right:  Some(10),
+         bottom: Some(10),
+         left:   None,
+         floats: false,
+      }))?;
       Ok(panel)
    }
 
@@ -865,20 +902,12 @@ impl Palette {
          } else {
             self.draw_rows()?
          };
+         let body = around(&BOX, &[main])?;
          if let Some(chosen) = self.actions {
-            let beside = around(
-               &BoxStyle {
-                  align: Align::End,
-                  ..LINE
-               },
-               &[main, self.draw_actions(chosen)?],
-            )?;
-            lower.insert(&beside, None);
-            LIST
-         } else {
-            lower.insert(&main, None);
-            height
+            body.insert(&self.draw_actions(chosen)?, None);
          }
+         lower.insert(&body, None);
+         height
       };
       lower.insert(&rule()?, None);
       self.footer = Slot::new()?;

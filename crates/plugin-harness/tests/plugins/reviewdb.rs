@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use plugin_harness::{
    Api,
    App,
@@ -202,3 +204,40 @@ scenario!(
       assert!(scored(app));
    }
 );
+
+scenario!(a_profile_shows_who_left_reviews, |app| {
+   let friend = app.user();
+   let answers = |count: u32, opted_out: bool| {
+      app.web(
+         &format!("{API}/users/{}/reviews?flags=0&offset=0", friend.id()),
+         200,
+         &json!({
+            "success": true, "reviewCount": count, "hasNextPage": false, "hasOptedOut": opted_out,
+            "reviews": (1..=u64::from(count)).map(|id| review(id, 600 + id, "hi")).collect::<Vec<_>>(),
+         }),
+      );
+   };
+   answers(9, false);
+   let _ = app.profile_buttons(friend);
+   app.elapse(Duration::from_millis(100));
+   let card = &app.profile_buttons(friend)[0];
+   assert_eq!(card["label"], "User Reviews");
+   assert_eq!(card["place"], "card");
+   assert_eq!(card["images"].as_array().map(Vec::len), Some(4));
+   assert_eq!(card["more"], "+6");
+   assert!(card.get("note").is_none() && card.get("disabled").is_none());
+});
+
+scenario!(a_profile_without_reviews_says_so, |app| {
+   let friend = app.user();
+   app.web(
+      &format!("{API}/users/{}/reviews?flags=0&offset=0", friend.id()),
+      200,
+      &json!({ "success": true, "reviewCount": 0, "hasNextPage": false, "hasOptedOut": true, "reviews": [] }),
+   );
+   assert_eq!(app.profile_buttons(friend)[0]["note"], "No reviews yet");
+   app.elapse(Duration::from_millis(100));
+   let card = &app.profile_buttons(friend)[0];
+   assert_eq!(card["note"], "User opted out");
+   assert_eq!(card["disabled"], true);
+});

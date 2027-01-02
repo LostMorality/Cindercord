@@ -115,6 +115,9 @@ extern "C" fn init() {
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 fn desktop() {
    logging();
+   // Discord has no console, so a panic caught further down would leave no
+   // trace of where it was.
+   panic::set_hook(Box::new(|info| log::error!("{info}")));
    #[cfg(windows)]
    {
       windows::name_timezone();

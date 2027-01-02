@@ -296,6 +296,12 @@ mod tests {
          Some(Permission::GatewaySend)
       );
       assert_eq!(Surface::Presence.needs_for("exit-idle"), None);
+      assert_eq!(Surface::PluginStore.needs_for("shared"), None);
+      assert_eq!(Surface::PluginStore.needs_for("set-toolbox"), None);
+      assert_eq!(
+         Surface::PluginStore.needs_for("press-toolbox"),
+         Some(Permission::Hooks)
+      );
       assert_eq!(Surface::Composer.needs(), None);
    }
 

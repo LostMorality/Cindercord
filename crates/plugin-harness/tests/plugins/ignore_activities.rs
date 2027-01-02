@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use phoenix_runtime::{
    Chosen,
+   Surface,
    gateway::{
       SendAction,
       observe_send,
@@ -109,4 +110,100 @@ scenario!(a_change_sends_the_presence_again_once, |app| {
    let mark =
       json!([{"name": "x", "type": 3, "application_id": "5", "details": "presence-refresh"}]);
    assert_eq!(sent(&mark), json!([]), "the refresh status went out");
+});
+
+fn import(app: &plugin_harness::App) {
+   app.settings_card(Some("importCustomRPC"))
+      .expect("the import button")
+      .press(0);
+}
+
+scenario!(
+   the_custom_rpc_id_joins_the_list_once,
+   storage = None,
+   settings = &[("idsList", Chosen::Text("12,99 , 12".to_owned()))],
+   |app| {
+      app.offers(Surface::SettingsPages);
+      app.restart();
+      assert_eq!(
+         app.settings_card(Some("importCustomRPC")).unwrap().texts(),
+         ["Import the application id of the CustomRPC plugin to the filter list"]
+      );
+      import(app);
+      assert_eq!(app.toasts(), ["CustomRPC application ID is not set."]);
+      app.offer_shared("custom-rpc", "appID", false, &json!("77"));
+      import(app);
+      assert_eq!(app.toasts().len(), 1);
+      app.setting("listMode").pick("1");
+      app.setting("ignorePlaying").switch(false);
+      let listed = json!([{"name": "Mine", "type": 0, "application_id": "77"}]);
+      assert_eq!(sent(&listed), json!([]));
+      import(app);
+      assert_eq!(
+         app.toasts()[1..],
+         ["CustomRPC application ID is already added."]
+      );
+   }
+);
+
+#[track_caller]
+fn row(app: &plugin_harness::App, game: &Value) -> bool {
+   let rows = app.menu_rows("registered-game", game);
+   assert_eq!(rows.len(), 1, "{rows:?}");
+   assert_eq!(rows[0]["label"], "Enable Activity");
+   rows[0]["checked"].as_bool().expect("a checkbox")
+}
+
+fn press_row(app: &plugin_harness::App, game: &Value) {
+   app.press_menu_row("registered-game", game, &["ignore-activities-toggle-activity"]);
+}
+
+scenario!(a_registered_game_can_be_ignored, offers = Surface::Menus, |app| {
+   let game = json!({"id": "11", "name": "Game", "exe_path": "c:/a/a.exe"});
+   let own = json!({"name": "Mine", "exe_path": "c:/b/mine.exe"});
+   app.see_games(json!([game, {"id": null, "name": "Mine", "exe_path": "c:/b/mine.exe"}]));
+   let playing = json!([
+      {"name": "Game", "type": 0, "application_id": "11"},
+      {"name": "Mine", "type": 0}
+   ]);
+   assert!(row(app, &game) && row(app, &own));
+   press_row(app, &game);
+   assert!(!row(app, &game) && row(app, &own));
+   assert_eq!(names(&sent(&playing)), ["Mine"]);
+   press_row(app, &own);
+   assert_eq!(names(&sent(&playing)), [] as [&str; 0]);
+
+   app.restart();
+   assert!(!row(app, &game), "it is kept");
+   app.setting("idsList").text("11");
+   assert_eq!(names(&sent(&playing)), ["Game"], "the whitelist wins");
+   app.setting("idsList").text("");
+   press_row(app, &game);
+   press_row(app, &own);
+   assert_eq!(sent(&playing), playing);
+
+   press_row(app, &game);
+   app.see_games(json!([]));
+   app.restart();
+   assert!(row(app, &game), "a game Discord forgot is no longer ignored");
+});
+
+scenario!(an_activity_in_the_launcher_can_be_ignored, |app| {
+   const ACTIVITY: u64 = 880_218_394_199_220_334;
+   let name = format!("launcher-search-activity-{ACTIVITY}");
+   let eye = || {
+      let pins = app.pins(&name, ACTIVITY);
+      assert_eq!(pins.len(), 1, "{pins:?}");
+      pins[0]["tooltip"].as_str().expect("a tooltip").to_owned()
+   };
+   let activity = json!([{"name": "Together", "type": 0, "application_id": ACTIVITY.to_string()}]);
+   assert_eq!(eye(), "Disable Activity");
+   app.press_pin(&name, ACTIVITY);
+   assert_eq!(eye(), "Enable Activity");
+   assert_eq!(sent(&activity), json!([]));
+   app.restart();
+   assert_eq!(eye(), "Enable Activity", "an activity is no registered game");
+   app.press_pin(&name, ACTIVITY);
+   assert_eq!(eye(), "Disable Activity");
+   assert_eq!(sent(&activity), activity);
 });

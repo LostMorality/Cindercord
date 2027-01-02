@@ -123,10 +123,14 @@ use sunbird_sdk::{
    DecorationPart,
    DecorationParts,
    DecorationsOp,
+   Detail,
    Event,
    MenuRow,
    MenusKind,
+   MessageBodyKind,
+   MessageBodyOp,
    NoticesOp,
+   Run,
    SettingsPagesOp,
    Slot,
    Surface,
@@ -610,6 +614,9 @@ struct Entry {
    attachments: Vec<AttachmentData>,
    #[json(default)]
    changes:     Vec<Change>,
+   /// Attachments an edit took off that are still shown, by id and by place.
+   #[json(default)]
+   gone:        Vec<u64>,
    deleted_at:  Option<u64>,
    #[json(default)]
    silent_at:   Option<u64>,
@@ -653,6 +660,8 @@ thread_local! {
    /// Messages whose earlier versions show without what changed marked.
    static NO_DIFF: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
    static LISTENERS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
+   /// Holds the deleted messages the client was told of, and which those were.
+   static KEPT: RefCell<Option<(Listener, Vec<u64>)>> = const { RefCell::new(None) };
    /// Each person's DM channel, for the Clear Message Log row on people.
    static DMS: RefCell<HashMap<u64, u64>> = RefCell::new(HashMap::new());
    static HEADER: RefCell<Option<(Node, Mounted)>> = const { RefCell::new(None) };
@@ -664,6 +673,8 @@ thread_local! {
    /// Whether the host draws Discord markup under messages, naming mentions
    /// and dating timestamps itself.
    static HOST_MARKUP: Flag<bool> = const { Flag::new(false) };
+   /// Earlier versions can be drawn as markdown with their changes colored.
+   static VERSIONS: Flag<bool> = const { Flag::new(false) };
 }
 
 /// The decoration whose text the host draws as Discord markup. Hosts from
@@ -1129,6 +1140,15 @@ fn edited_timestamp(snapshot: &str) -> Option<String> {
    }
 }
 
+/// Those of `gone` that are among `attachments`, by id and by place there.
+fn still_gone(gone: &[u64], attachments: &[AttachmentData]) -> Vec<u64> {
+   (0_u64..)
+      .zip(attachments)
+      .filter(|(_, attachment)| gone.contains(&attachment.id))
+      .flat_map(|(place, attachment)| [attachment.id, place])
+      .collect()
+}
+
 fn remember(message: &Message, options: &Options) -> bool {
    let (Some(id), Some(content), Some(snapshot)) =
       (message.id(), message.content(), slim_json(message, None))
@@ -1137,7 +1157,8 @@ fn remember(message: &Message, options: &Options) -> bool {
    };
    let user = message.author();
    let author = user.as_ref().and_then(|author| author.id());
-   STATE.with_borrow_mut(|state| {
+   let mut moved = false;
+   let logged = STATE.with_borrow_mut(|state| {
       if own(options, author, state.account) {
          state.record_ignored(message);
          return false;
@@ -1160,6 +1181,9 @@ fn remember(message: &Message, options: &Options) -> bool {
             })
          })
          .collect();
+      let gone = still_gone(&entry.gone, &entry.attachments);
+      moved = entry.gone != gone;
+      entry.gone = gone;
       entry.channel = message.channel().or(entry.channel);
       entry.guild = message.guild().or(entry.guild);
       entry.author = author.or(entry.author);
@@ -1168,7 +1192,11 @@ fn remember(message: &Message, options: &Options) -> bool {
       }
       entry.message = Some(snapshot);
       has_history(entry)
-   })
+   });
+   if moved {
+      media_changed(id);
+   }
+   logged
 }
 
 fn last_at(entry: &Entry) -> u64 {
@@ -1344,35 +1372,38 @@ struct HistoryDialog {
 }
 
 impl HistoryDialog {
-   fn text(&self) -> Option<String> {
+   /// The version picked, with what the newest changed in it.
+   fn runs(&self) -> Option<Vec<Run>> {
       let version = self.versions.get(self.at)?;
       let newest = self.versions.last()?;
-      let marked = (self.diff
-         && !version.removed
-         && !markup::formatted(&version.text)
-         && !markup::formatted(&newest.text))
-      .then(|| {
-         if self.apart {
-            diff::taken_out(&version.text, &newest.text)
-         } else {
-            diff::marked(&version.text, &newest.text)
-         }
-      })
-      .flatten();
-      Some(marked.unwrap_or_else(|| version.text.clone()))
+      let marks = match (self.diff && !version.removed, self.apart) {
+         (false, _) => Marks::Off,
+         (true, false) => Marks::Together,
+         (true, true) => Marks::Separate,
+      };
+      Some(marks.runs(&version.text, &newest.text).0)
    }
 
    fn redraw(&mut self) {
-      let Some(text) = self.text() else {
+      let Some(runs) = self.runs() else {
          return;
       };
-      let Ok(shown) = Node::create_markup(Hook::HistoryTabs.into(), &text) else {
+      let Ok(shown) = version_node(&runs) else {
          return;
       };
       self.column.remove(&self.shown);
       self.column.insert(&shown, None);
       self.shown = shown;
    }
+}
+
+/// A version of a message in its dialog, which phones draw without its colors.
+fn version_node(runs: &[Run]) -> Result<Node, UiError> {
+   let tag = Hook::HistoryTabs.into();
+   Node::create_version_text(tag, &Run::list(runs)).or_else(|_| {
+      let text = runs.iter().map(|run| run.text.as_str()).collect::<String>();
+      Node::create_markup(tag, &text)
+   })
 }
 
 /// Opens Vencord's Message Edit History on message `id`: a tab for each
@@ -1446,7 +1477,7 @@ fn show_history(id: u64) {
          }),
       )?;
       let tabs = Node::create_tabs(tag, &tabs)?;
-      let shown = Node::create_markup(tag, &versions[newest].1.text)?;
+      let shown = version_node(&[Run::plain(&versions[newest].1.text)])?;
       column.insert(&diff, None);
       column.insert(&tabs, None);
       column.insert(&shown, None);
@@ -1534,6 +1565,15 @@ fn after(text: &str, note: &str) -> String {
    }
 }
 
+/// Says more of the drawing `render` is about to return.
+fn detail(detail: &Detail<'_>) {
+   let _ = call(
+      Surface::Decorations.name(),
+      DecorationsOp::Detail.name(),
+      &detail.json(),
+   );
+}
+
 /// How earlier versions mark what the next one changed.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Marks {
@@ -1584,6 +1624,72 @@ impl Marks {
          Marks::Separate => diff::separated(old, new),
       }
    }
+
+   /// The version `old` as runs with what `new` changed in it, and `new` with
+   /// the same when it goes in the message rather than under `old`. Marks
+   /// inside formatting would break it.
+   fn runs(self, old: &str, new: &str) -> (Vec<Run>, Vec<Run>) {
+      let plain = vec![Run::plain(old)];
+      if self == Marks::Off
+         || old == new
+         || markup::formatted(old)
+         || markup::formatted(new)
+      {
+         return (plain, Vec::new());
+      }
+      let parts = diff::parts(old, new);
+      if self == Marks::Together {
+         return (colored(parts), Vec::new());
+      }
+      let kept = diff::view(&parts, diff::Side::New);
+      (
+         if kept.is_empty() { plain } else { colored(kept) },
+         colored(diff::view(&parts, diff::Side::Old)),
+      )
+   }
+}
+
+/// `parts` in Vencord's colors.
+fn colored(parts: Vec<diff::Part>) -> Vec<Run> {
+   parts
+      .into_iter()
+      .map(|(side, text)| {
+         Run {
+            text,
+            color: match side {
+               diff::Side::Both => None,
+               diff::Side::Old => Some("#f47068"),
+               diff::Side::New => Some("#85e89d"),
+            },
+         }
+      })
+      .collect()
+}
+
+/// The earlier versions of `entry` as runs, and the message's own text when
+/// what was added is shown in it.
+fn history_runs(entry: &Entry, marks: Marks) -> (Vec<Vec<Run>>, Vec<Run>) {
+   let mut current = Vec::new();
+   let versions = marks
+      .changes(entry)
+      .into_iter()
+      .map(|(change, next)| {
+         if change.removed {
+            return vec![Run::plain(&format!("Removed {}", escape(&change.text)))];
+         }
+         let (mut runs, updated) = marks.runs(&change.text, next);
+         if next == entry.content {
+            if updated.iter().any(|run| run.color.is_some()) {
+               current = updated;
+            }
+         } else if !updated.is_empty() {
+            runs.push(Run::plain("\n"));
+            runs.extend(updated);
+         }
+         runs
+      })
+      .collect();
+   (versions, current)
 }
 
 /// Whether message `id`'s earlier versions mark what changed.
@@ -1817,6 +1923,7 @@ fn entry_from_json(id: u64, text: &str) -> Option<Entry> {
          .unwrap_or_default(),
       attachments,
       changes: Vec::new(),
+      gone: Vec::new(),
       deleted_at: None,
       silent_at: None,
       channel: copy.get("channel_id").and_then(|id| id.unsigned()),
@@ -1926,9 +2033,53 @@ fn history_changed(id: u64) {
    }
 }
 
+fn media_changed(id: u64) {
+   MEDIA.with_borrow(|media| {
+      if let Some(media) = media {
+         media.invalidate(Some(id));
+      }
+   });
+}
+
+/// Tells the client which messages in the chat are deleted, for other plugins.
+fn mark_kept(options: &Options) {
+   if KEPT.with_borrow(Option::is_none) {
+      return;
+   }
+   let ids = STATE.with_borrow(|state| {
+      let mut ids = state
+         .seen
+         .iter()
+         .filter(|(_, entry)| {
+            entry.deleted_at.is_some() && !excluded_entry(options, entry, state.account)
+         })
+         .map(|(id, _)| *id)
+         .collect::<Vec<_>>();
+      ids.sort_unstable();
+      ids
+   });
+   KEPT.with_borrow_mut(|kept| {
+      let Some((_, told)) = kept.as_mut().filter(|(_, told)| *told != ids) else {
+         return;
+      };
+      let list = ids
+         .iter()
+         .map(|id| format!("\"{id}\""))
+         .collect::<Vec<_>>()
+         .join(",");
+      let _ = call(
+         Surface::MessageBody.name(),
+         MessageBodyOp::MarkDeleted.name(),
+         &format!(r#"{{"ids":[{list}]}}"#),
+      );
+      *told = ids;
+   });
+}
+
 /// Folds the messages shown as deleted, or none while the setting is off.
 fn refold() {
    let options = Options::load();
+   mark_kept(&options);
    if !options.collapse_deleted {
       FOLD.take();
       return;
@@ -2241,6 +2392,22 @@ fn target_rows(target: MenuTarget, id: Option<u64>) -> Vec<String> {
 /// The "Message Logger" row's id on the `menus` surface, and its fixed
 /// children's.
 const LOGGER_ROW: &str = "message-logger";
+/// Discord's rows that act on a message that is still there, the first section
+/// of web's menu, which a deleted one goes without.
+const FIRST_ROWS: [&str; 12] = [
+   "add-reaction",
+   "reactions",
+   "edit",
+   "reply",
+   "forward",
+   "thread",
+   "pin",
+   "publish",
+   "bookmark",
+   "reminder",
+   "apps",
+   "resend",
+];
 const OPEN_LOGS: &str = "open-logs";
 const REMOVE_MESSAGE: &str = "remove-message";
 const HIDE_MESSAGE: &str = "hide-from-message-loggers";
@@ -2382,8 +2549,20 @@ fn logger_rows(payload: &sunbird::plugin::json::Value) -> Option<String> {
          r#"{{"id":"{HIDE_MESSAGE}","label":"Delete Message (Hide From Message Loggers)","danger":true}}"#
       ));
    }
+   let deleted = logger_message(payload).is_some_and(|id| {
+      STATE.with_borrow(|state| {
+         state.seen.get(&id).is_some_and(|entry| {
+            entry.deleted_at.is_some() && !excluded_entry(&options, entry, state.account)
+         })
+      })
+   });
+   let hide = if deleted {
+      format!(r#""hide":["{}"],"#, FIRST_ROWS.join("\",\""))
+   } else {
+      String::new()
+   };
    Some(format!(
-      r#"[{{"id":"{LOGGER_ROW}","label":"Message Logger","apart":true,"children":[{}]}}]"#,
+      r#"[{{"id":"{LOGGER_ROW}","label":"Message Logger","apart":true,{hide}"children":[{}]}}]"#,
       children.join(",")
    ))
 }
@@ -2795,6 +2974,24 @@ impl Plugin for MessageLogger {
       DELETED.set(Some(deleted));
       DELETED_TEXT.set(deleted_text);
       if desktop() {
+         let parts = call(
+            Surface::Decorations.name(),
+            DecorationsOp::Supports.name(),
+            "null",
+         )
+         .map(DecorationParts::new)
+         .unwrap_or_default();
+         KEPT.set(
+            listen(
+               Hook::LoggerPressed.into(),
+               Surface::MessageBody.name(),
+               MessageBodyKind::Deleted.name(),
+               "null",
+            )
+            .ok()
+            .map(|listener| (listener, Vec::new())),
+         );
+         VERSIONS.set(parts.has(DecorationPart::Versions));
          EDITS.set(decorate(Hook::Edits.into(), Decoration::MessageEdits.name(), 1).ok());
          ROW.set(decorate(Hook::Row.into(), Decoration::MessageRow.name(), 1).ok());
          TOOLBAR.set(decorate(Hook::Toolbar.into(), Decoration::MessageToolbar.name(), 1).ok());
@@ -2986,6 +3183,7 @@ impl Plugin for MessageLogger {
                });
             }
             let keep_attachments = options.keep_attachments && logged;
+            let mut gone = Vec::new();
             if !removed.is_empty() && keep_attachments {
                let original = old
                   .as_ref()
@@ -2999,12 +3197,17 @@ impl Plugin for MessageLogger {
                   .get("attachments")
                   .map(|value| value.items())
                   .unwrap_or_default();
+               let kept = attachments.len();
                attachments.extend(original.into_iter().filter(|attachment| {
                   attachment
                      .get("id")
                      .and_then(|id| id.unsigned())
                      .is_some_and(|id| removed.iter().any(|gone| gone.id == id))
                }));
+               for (place, attachment) in (0_u64..).zip(&attachments).skip(kept) {
+                  gone.extend(attachment.get("id").and_then(|id| id.unsigned()));
+                  gone.push(place);
+               }
                value.set("attachments", &attachments.to_json());
                let _ = set_raw_json(payload, &value.to_text());
                changes.push(Change {
@@ -3042,9 +3245,11 @@ impl Plugin for MessageLogger {
                }
                entry.message = slim_json(&message, entry.message.as_deref());
                entry.changes = changes;
+               entry.gone = gone;
             });
             if old.is_some() {
                history_changed(id);
+               media_changed(id);
             }
             if changed {
                learn_dm(Some(channel), message.guild());
@@ -3129,7 +3334,9 @@ impl Plugin for MessageLogger {
       STATE.with_borrow(|state| {
          let entry = state.seen.get(&id)?;
          let edits = matches!(tag, Hook::History | Hook::Edits);
-         if (edits && entry.changes.is_empty()) || (!edits && entry.deleted_at.is_none()) {
+         let gone = matches!(tag, Hook::Media) && !entry.gone.is_empty();
+         if (edits && entry.changes.is_empty()) || (!edits && !gone && entry.deleted_at.is_none())
+         {
             return None;
          }
          let options = Options::load();
@@ -3225,6 +3432,16 @@ impl Plugin for MessageLogger {
                   }
                })
             },
+            Hook::Media if entry.deleted_at.is_none() => {
+               detail(&Detail {
+                  only: &entry.gone,
+                  ..Detail::default()
+               });
+               Some(Rendered {
+                  pieces: Vec::new(),
+                  tint:   None,
+               })
+            },
             Hook::Toolbar | Hook::Media => {
                entry.deleted_at.map(|_| {
                   Rendered {
@@ -3262,6 +3479,14 @@ impl Plugin for MessageLogger {
                });
                if missing {
                   defer(Hook::Names.into(), id);
+               }
+               if VERSIONS.get() {
+                  let (versions, current) = history_runs(entry, Marks::of(&options, id));
+                  detail(&Detail {
+                     versions: &versions,
+                     current: &current,
+                     ..Detail::default()
+                  });
                }
                Some(Rendered { pieces, tint: None })
             },

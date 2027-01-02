@@ -189,6 +189,8 @@ pub struct Chip {
    pub kind: ChipKind,
    /// The key that takes it, drawn as a small key cap.
    pub hint: Option<String>,
+   /// What a hover says about it.
+   pub tooltip: Option<String>,
 }
 
 /// A row of chips over the message box, like a phone keyboard's suggestion
@@ -515,6 +517,8 @@ fn pager_pressed(press: PagerPress) {
 
 /// Drops what `plugin` floats, when it stops.
 pub fn forget(plugin: &str) {
+   #[cfg(x86_desktop)]
+   super::mark::forget(plugin);
    let lines = {
       let mut lines = LINES.lock().unwrap_or_else(PoisonError::into_inner);
       let before = lines.len();
@@ -664,7 +668,7 @@ pub fn decorate(sret: *mut RawAnyElement, channel: u64) {
    }
    let pager = pager.and_then(|pager| pager_row(&pager));
    let float = if popup.is_some() || strip.is_some() {
-      let Some(float) = floating(popup.as_ref(), strip.as_ref()) else {
+      let Some(float) = floating(popup.as_ref(), strip.as_ref(), Insets::MESSAGE_BOX) else {
          return;
       };
       Some(float)
@@ -705,6 +709,45 @@ pub fn decorate(sret: *mut RawAnyElement, channel: u64) {
    write_any(wrap, sret);
 }
 
+/// The popup and strip set for the text field `field`, over the box it is in.
+#[cfg(x86_desktop)]
+pub(super) fn over_field(field: u64) -> Option<RawAnyElement> {
+   let popup = POPUP
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .clone()
+      .filter(|popup| popup.channel == field);
+   let strip = STRIP
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .clone()
+      .filter(|strip| strip.channel == field);
+   if popup.is_none() && strip.is_none() {
+      return None;
+   }
+   gpui::div_any(floating(popup.as_ref(), strip.as_ref(), Insets::FIELD)?)
+}
+
+/// How far a box's edge and its text are inside what the popup hangs from.
+#[derive(Clone, Copy)]
+struct Insets {
+   edge: f32,
+   text: f32,
+}
+
+impl Insets {
+   const MESSAGE_BOX: Self = Self {
+      edge: BOX_INSET,
+      text: TEXT_INSET,
+   };
+   /// The box that follows a field's focus holds nothing but its text.
+   #[cfg_attr(not(x86_desktop), allow(dead_code, reason = "other fields are read on x86 only"))]
+   const FIELD: Self = Self {
+      edge: 0.0,
+      text: 0.0,
+   };
+}
+
 /// The absolutely placed column above the bar.
 /// Discord's floating surface, as the original strip and menus use, kept
 /// near opaque so a see-through theme over a wallpaper can't wash it out.
@@ -717,7 +760,7 @@ fn floating_background() -> [f32; 4] {
    [h, s, l, a.max(0.92)]
 }
 
-fn floating(popup: Option<&Popup>, strip: Option<&Strip>) -> Option<RawDiv> {
+fn floating(popup: Option<&Popup>, strip: Option<&Strip>, insets: Insets) -> Option<RawDiv> {
    let palette = mana_theme::sunbird_palette();
    let mut column = v_stack(6.0)?;
    style_div(&mut column, |s| {
@@ -725,8 +768,8 @@ fn floating(popup: Option<&Popup>, strip: Option<&Strip>) -> Option<RawDiv> {
       // 6px clear of the box, as the original strip.
       s.length(s.at.inset[2], gpui::fraction(1.0));
       s.length(s.at.padding[2], zoomed(6.0));
-      s.length(s.at.inset[1], gpui_px(BOX_INSET));
-      s.length(s.at.inset[3], gpui_px(BOX_INSET));
+      s.length(s.at.inset[1], gpui_px(insets.edge));
+      s.length(s.at.inset[3], gpui_px(insets.edge));
       s.set(s.at.align_items, ALIGN_START);
    });
    if let Some(popup) = popup {
@@ -758,7 +801,7 @@ fn floating(popup: Option<&Popup>, strip: Option<&Strip>) -> Option<RawDiv> {
       column = push_div(column, list);
    }
    if let Some(strip) = strip {
-      column = push_div(column, placed(strip)?);
+      column = push_div(column, placed(strip, insets.text)?);
    }
    Some(column)
 }
@@ -771,7 +814,7 @@ fn pad(s: &gpui::Style, x: f32, y: f32) {
 }
 
 /// The strip in a row as wide as the box, at its [`Place`].
-fn placed(strip: &Strip) -> Option<RawDiv> {
+fn placed(strip: &Strip, text_inset: f32) -> Option<RawDiv> {
    let mut row = gpui::h_row(0.0, false)?;
    let (margin, justify) = match &strip.place {
       Place::Word(_) => (8.0, ALIGN_START),
@@ -794,7 +837,7 @@ fn placed(strip: &Strip) -> Option<RawDiv> {
          s.float(s.at.flex_shrink, 0.0);
          s.length(s.at.line_height, gpui_px(1.0));
          s.length(s.at.size[1], gpui_px(1.0));
-         s.length(s.at.margin[3], zoomed(TEXT_INSET - margin));
+         s.length(s.at.margin[3], zoomed(text_inset - margin));
          s.length(s.at.margin[1], zoomed(-highlight_middle(&strip.chips)));
       });
       let mut holder = gpui::h_row(0.0, false)?;
@@ -964,7 +1007,12 @@ fn strip_row(strip: &Strip) -> Option<RawDiv> {
       // Chip `index` rides in the data pointer, one past it so it is never
       // null.
       modal::listen_mouse_down(&mut cell, ptr::without_provenance_mut(index + 1), &CHIP_VTBL);
-      row = push_div(row, cell);
+      let Some(tooltip) = &chip.tooltip else {
+         row = push_div(row, cell);
+         continue;
+      };
+      let id = format!("phoenix-strip-{index}");
+      push_any(&mut row, &mut super::buttons::with_tooltip(cell, &id, tooltip)?);
    }
    Some(row)
 }
@@ -1073,7 +1121,7 @@ fn pager_page(page: usize, selected: bool, strong: [f32; 4]) -> Option<RawDiv> {
    let color = if selected { [0.0, 0.0, 1.0, 1.0] } else { strong };
    let mut cell = pager_button(&format!("phoenix-pager-{page}"), color, !selected)?;
    if selected {
-      let fill = token("brand-500", mana_theme::sunbird_palette().accent);
+      let fill = token("background-brand", mana_theme::sunbird_palette().accent);
       style_div(&mut cell, |s| s.solid_background(mana_theme::color_to_hsla(fill, None)));
    }
    cell = push_div(cell, pager_label(&page.to_string(), color)?);

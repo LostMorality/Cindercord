@@ -24,9 +24,11 @@ use crate::{
 const LYRICA: &str = "https://lyrica.thororen.com/lyrics/";
 const GOOGLE: &str = "https://translate.googleapis.com/translate_a/single";
 const CACHED: &str = "lyrics:";
-const ORIGINAL: &str = "Lyrica";
+pub const ORIGINAL: &str = "Lyrica";
 const TRANSLATED: &str = "Translated";
 const ROMANIZED: &str = "Romanized";
+/// The versions of a song's lyrics, those made from the first after it.
+pub const VERSIONS: [&str; 3] = [ORIGINAL, TRANSLATED, ROMANIZED];
 /// A line that ended this long ago is no longer the current one.
 const LINE_SECONDS: f64 = 8.0;
 
@@ -146,7 +148,16 @@ fn save(id: &str, version: &str, lines: &[Line]) {
    }
 }
 
-fn saved(id: &str, version: &str) -> Option<Vec<Line>> {
+/// The versions of the song `id` that are kept.
+pub fn versions(id: &str) -> Vec<&'static str> {
+   let song = storage::get(&format!("{CACHED}{id}")).as_deref().and_then(Value::parse);
+   VERSIONS
+      .into_iter()
+      .filter(|version| song.as_ref().is_some_and(|song| song.get(version).is_some()))
+      .collect()
+}
+
+pub fn saved(id: &str, version: &str) -> Option<Vec<Line>> {
    let song = Value::parse(&storage::get(&format!("{CACHED}{id}"))?)?;
    Some(decoded(&song.get(version)?)).filter(|lines| !lines.is_empty())
 }
@@ -182,10 +193,18 @@ pub async fn original(id: &str, artist: &str, song: &str) -> Result<Option<Vec<L
    Ok(lines)
 }
 
-fn failed(title: &str, body: &str) {
+pub fn failed(title: &str, body: &str) {
    if options::on(options::TOASTS) {
       notify(title, Some(body), false);
    }
+}
+
+/// Whether `lines` are in letters that need no romanization.
+pub fn is_plain(lines: &[Line]) -> bool {
+   lines
+      .iter()
+      .flat_map(|line| &line.text)
+      .all(|text| text.is_ascii())
 }
 
 /// `lines` translated or romanized as `to` says, or `None` where they are to
@@ -211,12 +230,7 @@ pub async fn converted(
    if let Some(lines) = saved(id, to) {
       return Some(lines);
    }
-   if romanize
-      && lines
-         .iter()
-         .flat_map(|line| &line.text)
-         .all(|text| text.is_ascii())
-   {
+   if romanize && is_plain(lines) {
       return None;
    }
    let done = google(lines, romanize, &current).await;

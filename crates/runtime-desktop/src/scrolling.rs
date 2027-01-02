@@ -127,6 +127,8 @@ struct Bar {
    content: u64,
    /// The pointer and the box's offset when its thumb was pressed.
    drag:    Option<(phoenix_ui_desktop::Pointer, f32)>,
+   /// The nodes whose end [`at_end`] last told of.
+   told:    Option<u64>,
 }
 
 #[derive(Default)]
@@ -202,6 +204,7 @@ pub fn attach(
          handle,
          content: 0,
          drag: None,
+         told: None,
       });
    }
    let bar = open.get_mut(id)?;
@@ -231,6 +234,47 @@ pub fn attach(
    thumb(height, at.offset[1], at.range[1])
 }
 
+/// Whether this build tells how far a box is scrolled.
+pub fn ready() -> bool {
+   LAYOUT.get().is_some()
+}
+
+/// Tracks `div` as [`attach`] does and returns whether it is within `margin` of
+/// its end, once for every `nodes` it holds.
+pub fn at_end(
+   div: &mut RawDiv,
+   id: &str,
+   nodes: &[PageNode],
+   margin: f32,
+   window: *mut c_void,
+   app: *mut c_void,
+) -> bool {
+   let before = bars().open.get(id).map(|bar| bar.content);
+   attach(div, id, nodes, 0.0, window, app);
+   let mut bars = bars();
+   let Some(bar) = bars.open.get_mut(id) else {
+      return false;
+   };
+   // GPUI knows how high new nodes are a frame after they are drawn.
+   if before != Some(bar.content) || bar.told == Some(bar.content) {
+      return false;
+   }
+   let near = bar
+      .handle
+      .position()
+      .is_some_and(|at| is_near(at.offset[1], at.range[1], margin));
+   if near {
+      bar.told = Some(bar.content);
+   }
+   drop(bars);
+   near
+}
+
+/// Whether a box scrolled to `offset` of `range` is within `margin` of its end.
+fn is_near(offset: f32, range: f32, margin: f32) -> bool {
+   range + offset <= margin
+}
+
 fn keys(nodes: &[PageNode], into: &mut DefaultHasher) {
    for node in nodes {
       node.key.hash(into);
@@ -257,8 +301,17 @@ pub fn grab(id: &str) {
 mod tests {
    use super::{
       Thumb,
+      is_near,
       thumb,
    };
+
+   #[test]
+   fn the_end_is_near_within_the_margin() {
+      assert!(is_near(0.0, 0.0, 400.0), "nothing to scroll");
+      assert!(!is_near(-100.0, 1000.0, 400.0));
+      assert!(is_near(-600.0, 1000.0, 400.0));
+      assert!(is_near(-1000.0, 1000.0, 0.0));
+   }
 
    #[test]
    fn a_thumb_spans_its_share_of_the_box() {

@@ -99,13 +99,37 @@ struct LocalMessage<'a> {
    mention_everyone: bool,
    mentions:         [(); 0],
    mention_roles:    [(); 0],
-   attachments:      [(); 0],
+   attachments:      &'a RawValue,
    embeds:           &'a RawValue,
    components:       [(); 0],
    pinned:           bool,
    timestamp:        &'a str,
    edited_timestamp: Option<()>,
    author:           Sender<'a>,
+   #[serde(skip_serializing_if = "Option::is_none")]
+   reactions:        Option<&'a RawValue>,
+}
+
+/// What else a local message has, as `show-local-with` takes it.
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+pub struct Rest {
+   flags:       Option<u32>,
+   attachments: Option<Box<RawValue>>,
+   reactions:   Option<Box<RawValue>>,
+}
+
+impl Rest {
+   /// The object in `json`, `None` where a field is not what a message has.
+   #[must_use]
+   pub fn read(json: &str) -> Option<Self> {
+      let rest = serde_json::from_str::<Self>(json).ok()?;
+      let sound = [&rest.attachments, &rest.reactions]
+         .into_iter()
+         .flatten()
+         .all(|list| serde_json::from_str::<Vec<Map<String, Value>>>(list.get()).is_ok());
+      sound.then_some(rest)
+   }
 }
 
 #[derive(Serialize)]
@@ -126,13 +150,14 @@ pub struct Options<'a> {
 /// returns its id. Nothing is sent to Discord.
 #[must_use]
 pub fn add(channel_id: &str, content: &str, options: &Options<'_>) -> Option<String> {
-   add_for(channel_id, content, options, None)
+   add_for(channel_id, content, options, &Rest::default(), None)
 }
 
 pub(crate) fn add_for(
    channel_id: &str,
    content: &str,
    options: &Options<'_>,
+   rest: &Rest,
    target: Option<gateway::Destination>,
 ) -> Option<String> {
    let event = gateway::event("MESSAGE_CREATE")?;
@@ -143,6 +168,7 @@ pub(crate) fn add_for(
    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed) & 0x3F_FFFF;
    let id = (millis.saturating_sub(DISCORD_EPOCH_MS) << 22 | sequence).to_string();
    let timestamp = iso8601(now.as_secs(), now.subsec_millis());
+   let none = RawValue::from_string("[]".to_owned()).ok()?;
    let message = LocalMessage {
       id: &id,
       nonce: &id,
@@ -150,12 +176,12 @@ pub(crate) fn add_for(
       guild_id: options.guild_id,
       content,
       kind: 0,
-      flags: EPHEMERAL,
+      flags: rest.flags.unwrap_or(EPHEMERAL),
       tts: false,
       mention_everyone: false,
       mentions: [],
       mention_roles: [],
-      attachments: [],
+      attachments: rest.attachments.as_deref().unwrap_or(&none),
       embeds: options.embeds,
       components: [],
       pinned: false,
@@ -175,6 +201,7 @@ pub(crate) fn add_for(
             })
          },
       },
+      reactions: rest.reactions.as_deref(),
    };
    let json = serde_json::to_string(&message).expect("a local message serializes");
    gateway::enqueue_for(event, json, target);
@@ -255,5 +282,17 @@ mod tests {
       );
       assert!(shown_user(r#"{"id":"7"}"#).is_none());
       assert!(shown_user("null").is_none());
+   }
+
+   #[test]
+   fn the_rest_of_a_message_is_lists_of_objects() {
+      let read = super::Rest::read;
+      let rest = read(r#"{"flags":0,"reactions":[{"count":1}]}"#).unwrap();
+      assert_eq!(rest.flags, Some(0));
+      assert_eq!(rest.reactions.unwrap().get(), r#"[{"count":1}]"#);
+      assert!(read("{}").is_some_and(|rest| rest.attachments.is_none()));
+      assert!(read(r#"{"attachments":"no"}"#).is_none());
+      assert!(read(r#"{"reactions":[1]}"#).is_none());
+      assert!(read("no").is_none());
    }
 }

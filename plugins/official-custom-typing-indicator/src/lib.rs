@@ -55,7 +55,11 @@ use sunbird::plugin::{
       SwitchSpec,
       define_page,
    },
-   surfaces::call,
+   surfaces::{
+      Listener,
+      call,
+      listen,
+   },
    tweaks::{
       Held,
       take,
@@ -69,6 +73,7 @@ use sunbird::plugin::{
 use sunbird_sdk::{
    Event,
    PresenceOp,
+   SettingsPagesKind,
    Surface,
    Tweak,
 };
@@ -149,6 +154,7 @@ fn sync_plain(show_others: bool) {
 }
 
 thread_local! {
+   static PAGE: RefCell<Option<Listener>> = const { RefCell::new(None) };
    static HELD: RefCell<(Vec<Subscription>, Option<Interceptor>)> =
       const { RefCell::new((Vec::new(), None)) };
 }
@@ -469,6 +475,13 @@ impl Plugin for OfficialCustomTypingIndicator {
          }),
       });
       HELD.set((hooks, Some(settings)));
+      let opened = listen(
+         0,
+         Surface::SettingsPages.name(),
+         SettingsPagesKind::OwnOpened.name(),
+         "null",
+      );
+      PAGE.set(opened.ok());
       emojis::load().await;
       editor::draw_all();
       if current_user().is_some() {
@@ -545,6 +558,10 @@ impl Plugin for OfficialCustomTypingIndicator {
 
    async fn setting_changed(_key: OptionsKey, options: Options) {
       sync_plain(options.show_others);
+   }
+
+   async fn surface_event(_tag: u32, _area: String, _kind: String, _payload: String) {
+      editor::look_at_motion();
    }
 
    async fn setting_pressed(key: String) {
