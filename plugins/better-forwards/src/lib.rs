@@ -465,7 +465,8 @@ struct BetterForwards;
    settings: Options,
    grants: [discord_write, gateway, surfaces],
    description: "Message forward utilities including NSFW bypass and UI improvements.",
-   version: "1.1.0",
+   version: "1.2.0",
+   min_sunbird: "2027.01.02.0130",
    author: "thororen, sadan, nin0dev, VillainsRule, Davri",
    tags: Hook,
 )]

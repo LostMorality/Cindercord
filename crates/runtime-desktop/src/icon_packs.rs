@@ -249,7 +249,7 @@ pub fn path(name: &str) -> Option<&'static str> {
 
 /// `bytes` as SVG source: kept when already SVG, wrapped in `<svg><image>` for
 /// raster formats, or `None` for unrecognized data.
-fn drawable(bytes: Vec<u8>, hint: Option<&str>) -> Option<Vec<u8>> {
+pub fn drawable(bytes: Vec<u8>, hint: Option<&str>) -> Option<Vec<u8>> {
    let mime = shared::sniff_mime(&bytes, hint)?;
    if mime == "image/svg+xml" {
       return Some(bytes);

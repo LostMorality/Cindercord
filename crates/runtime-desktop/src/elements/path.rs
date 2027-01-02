@@ -18,6 +18,11 @@ use crate::gpui::SharedString;
 
 /// The longest name read.
 const LONGEST: usize = 512;
+/// What the type name of Discord's text component ends in.
+pub const TEXT: &[u8] = b"::components::text::Text";
+/// The ID the `Div` of such a text gets while accessibility is on, and only
+/// then. It is left out, for a text to be the same element either way.
+const TEXT_ID: &[u8] = b"mana-text";
 
 /// Where an `ElementId` holds a name, and where a static name can be.
 #[derive(Clone, Copy)]
@@ -58,9 +63,27 @@ pub struct Stack<'a> {
    bytes: &'a [u8],
    entry: usize,
    names: &'a Names,
+   /// It ended in a [`TEXT_ID`].
+   text:  bool,
 }
 
 impl<'a> Stack<'a> {
+   fn read(bytes: &'a [u8], entry: usize, names: &'a Names) -> Self {
+      let mut stack = Self {
+         bytes,
+         entry,
+         names,
+         text: false,
+      };
+      if let Some(last) = stack.len().checked_sub(1)
+         && stack.is_text_id(last)
+      {
+         stack.bytes = &bytes[..last * entry];
+         stack.text = true;
+      }
+      stack
+   }
+
    /// The ID stack of `window`, laid out as `at` says.
    ///
    /// # Safety
@@ -76,13 +99,8 @@ impl<'a> Stack<'a> {
          } else {
             (window.add(at.data), capacity)
          };
-         (!data.is_null() && len <= 256).then(|| {
-            Self {
-               bytes: slice::from_raw_parts(data, len * at.entry),
-               entry: at.entry,
-               names,
-            }
-         })
+         (!data.is_null() && len <= 256)
+            .then(|| Self::read(slice::from_raw_parts(data, len * at.entry), at.entry, names))
       }
    }
 
@@ -97,7 +115,21 @@ impl<'a> Stack<'a> {
          bytes: unsafe { slice::from_raw_parts(id, at.entry) },
          entry: at.entry,
          names,
+         text: false,
       }
+   }
+
+   /// Whether the ID of the `Div` laid out now is one left out.
+   pub const fn is_text(&self) -> bool {
+      self.text
+   }
+
+   fn is_text_id(&self, index: usize) -> bool {
+      self.entry_name(index) == Some(TEXT_ID)
+         && index
+            .checked_sub(1)
+            .and_then(|above| self.entry_name(above))
+            .is_some_and(|name| name.ends_with(TEXT))
    }
 
    pub const fn len(&self) -> usize {
@@ -115,9 +147,16 @@ impl<'a> Stack<'a> {
       Some(usize::from_ne_bytes(word.try_into().ok()?))
    }
 
-   /// The name of entry `index`, if it has one: a `SharedString` whose tag,
-   /// length and place make sense, else none.
+   /// The name of entry `index`, if it has one that is not left out.
    pub fn name(&self, index: usize) -> Option<&'a [u8]> {
+      self
+         .entry_name(index)
+         .filter(|&name| name != TEXT_ID || !self.is_text_id(index))
+   }
+
+   /// The name entry `index` holds: a `SharedString` whose tag, length and
+   /// place make sense, else none.
+   fn entry_name(&self, index: usize) -> Option<&'a [u8]> {
       let entry = self.bytes.get(index * self.entry..(index + 1) * self.entry)?;
       let (_, at) = self.names.variants.into_iter().find(|&(tag, at)| {
          entry[0] == tag && at + size_of::<SharedString>() <= entry.len()
@@ -165,8 +204,9 @@ pub struct Frame {
    pub div:    usize,
    /// Every name on its path.
    pub names:  NameSet,
-   /// Whether a `::before` and an `::after` were added to its children.
-   pub added:  [bool; 2],
+   /// How many children were added first, a background image and a
+   /// `::before`, and last, an `::after`.
+   pub added:  [usize; 2],
    /// The height Discord gave it, as [`Level::height`].
    pub height: Option<u32>,
 }
@@ -230,12 +270,8 @@ pub mod tests {
    };
 
    impl<'a> Stack<'a> {
-      pub const fn new(bytes: &'a [u8]) -> Self {
-         Self {
-            bytes,
-            entry: ENTRY,
-            names: &NAMES,
-         }
+      pub fn new(bytes: &'a [u8]) -> Self {
+         Self::read(bytes, ENTRY, &NAMES)
       }
    }
 
@@ -292,5 +328,26 @@ pub mod tests {
       ]);
       assert_eq!(levels[1].place, Some((2, 3)));
       assert_eq!(stack.name(3), None, "an ID without a name");
+   }
+
+   /// Accessibility gives the `Div` of a text an ID, which no rule is to see.
+   #[test]
+   fn the_id_accessibility_gives_a_text_is_left_out() {
+      let text = Some("mana::components::text::Text");
+      let seen = |names: &[Option<&'static str>]| {
+         let bytes = stack(names);
+         let stack = Stack::new(&bytes);
+         let names = stack
+            .names(0)
+            .map(|name| String::from_utf8_lossy(name).into_owned())
+            .collect::<Vec<_>>();
+         (names, stack.len(), stack.is_text())
+      };
+      let (names, len, _) = seen(&[Some("header"), text]);
+      assert_eq!(seen(&[Some("header"), text, Some("mana-text")]), (names, len, true));
+      let (names, len, given) = seen(&[text, Some("mana-text"), Some("link")]);
+      assert_eq!((&names[1..], len, given), (&["link".to_owned()][..], 3, false));
+      let roll = seen(&[Some("HoverRoll"), Some("mana-text")]);
+      assert_eq!((roll.0.len(), roll.1, roll.2), (2, 2, false), "one that always has it");
    }
 }

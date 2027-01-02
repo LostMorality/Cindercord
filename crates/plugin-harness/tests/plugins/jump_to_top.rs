@@ -1,30 +1,17 @@
-use std::{
-   panic::{
-      AssertUnwindSafe,
-      catch_unwind,
-   },
-   time::Duration,
-};
-
 use phoenix_runtime::MountSlot;
 use plugin_harness::{
    App,
-   Channel,
    scenario,
 };
 
-/// Longer than the plugin takes to see that another channel opened.
-const SEEN: Duration = Duration::from_millis(900);
-
-fn open(app: &App, channel: Channel) {
-   let _open = channel.open();
-   app.elapse(SEEN);
+fn button_shows(app: &App) {
+   app.wait_until("the button", |app| app.has_button(MountSlot::HeaderActions));
 }
 
 scenario!(jumps_to_the_start_of_a_server_channel, |app| {
    let server = app.server();
-   let channel = server.channel();
-   open(app, channel);
+   let channel = server.channel().open();
+   button_shows(app);
    let button = app.button(MountSlot::HeaderActions);
    assert_eq!(button.label(), "Jump To Top");
    button.press();
@@ -37,8 +24,8 @@ scenario!(jumps_to_the_start_of_a_server_channel, |app| {
 });
 
 scenario!(jumps_to_the_start_of_a_dm, |app| {
-   let dm = app.dm_with(app.user());
-   open(app, dm);
+   let dm = app.dm_with(app.user()).open();
+   button_shows(app);
    app.button(MountSlot::HeaderActions).press();
    let id = dm.id();
    assert_eq!(app.opened(), [format!(
@@ -46,10 +33,15 @@ scenario!(jumps_to_the_start_of_a_dm, |app| {
    )]);
 });
 
-scenario!(has_no_button_outside_a_channel, |app| {
-   app.elapse(SEEN);
-   let found = catch_unwind(AssertUnwindSafe(|| {
-      app.button(MountSlot::HeaderActions).press()
-   }));
-   assert!(found.is_err(), "a button with no channel open");
+scenario!(has_no_button_without_a_channel_or_on_a_forum_post, |app| {
+   assert!(!app.has_button(MountSlot::HeaderActions));
+   let server = app.server();
+   let _channel = server.channel().open();
+   button_shows(app);
+   let _post = server.forum_post().open();
+   app.wait_until("the button leaving", |app| {
+      !app.has_button(MountSlot::HeaderActions)
+   });
+   let _channel = server.channel().open();
+   button_shows(app);
 });

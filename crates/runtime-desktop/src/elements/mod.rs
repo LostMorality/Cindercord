@@ -30,6 +30,7 @@ macro_rules! hook {
          x5: usize,
          x6: usize,
          x7: usize,
+         x8: usize,
          d0: f64,
          d1: f64,
          d2: f64,
@@ -40,7 +41,7 @@ macro_rules! hook {
          d7: f64,
       ) -> usize {
          let call = $crate::elements::Call {
-            x: [x0, x1, x2, x3, x4, x5, x6, x7],
+            x: [x0, x1, x2, x3, x4, x5, x6, x7, x8],
             d: [d0, d1, d2, d3, d4, d5, d6, d7],
          };
          // SAFETY: Discord's own call of the hooked function.
@@ -88,6 +89,7 @@ pub mod gradient;
 mod layout;
 #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
 pub mod lens;
+mod image;
 mod letters;
 mod look;
 mod paint;
@@ -96,6 +98,8 @@ mod picture;
 mod region;
 #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
 mod veil;
+#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+mod video;
 #[cfg(all(windows, x86_desktop))] pub mod sharp;
 #[cfg(all(windows, target_arch = "x86_64"))] mod win64;
 
@@ -114,7 +118,10 @@ use std::{
       self,
       AssertUnwindSafe,
    },
-   path::Path,
+   path::{
+      Path,
+      PathBuf,
+   },
    ptr::NonNull,
    rc::Rc,
    sync::{
@@ -241,6 +248,7 @@ static PUBLISHED: Mutex<Published> = Mutex::new(Published {
    read:     None,
    elements: None,
    fonts:    Vec::new(),
+   images:   Vec::new(),
    new:      false,
 });
 
@@ -252,7 +260,7 @@ struct Laid {
    look:  Look,
 }
 
-/// The newest rules `apply` was given, and the font files they bring.
+/// The newest rules `apply` was given, and the files they bring.
 struct Published {
    /// Identical rules in different folders can reference different fonts.
    folder:   String,
@@ -261,6 +269,8 @@ struct Published {
    elements: Option<Arc<Elements>>,
    /// Empty until the files are read.
    fonts:    Fonts,
+   /// Empty until the files are read.
+   images:   image::Images,
    /// Not yet taken by a flush.
    new:      bool,
 }
@@ -568,6 +578,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          gray::install(ix);
          #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
          {
+            video::install(ix);
             lens::install(image, ix);
             voice_message::install(image, ix);
             #[cfg(windows)]
@@ -664,6 +675,7 @@ fn hooks(sheet: Option<&Sheet>) -> [(&'static Hook, bool); 7] {
          ending(Target::Image)
             || graying()
             || lens
+            || sheet.is_some_and(image::wanted)
             || crate::message_bounds::wanted()
             || recording,
       ),
@@ -823,6 +835,7 @@ pub fn apply(
    }
    published.elements = elements.cloned();
    published.fonts = Vec::new();
+   published.images = Vec::new();
    published.new = true;
    drop(published);
    if let Some(elements) = elements {
@@ -833,6 +846,7 @@ pub fn apply(
          .faces
          .iter()
          .any(|face| matches!(face.src, Src::Url(_)))
+         || !elements.images().is_empty()
    }) else {
       return;
    };
@@ -843,6 +857,7 @@ pub fn apply(
    );
    let read = move || {
       let fonts = fonts(&elements.faces, &file, home.as_deref());
+      let (images, bytes) = image::read(&elements, &file, home.as_deref());
       let mut published = PUBLISHED.lock().unwrap_or_else(PoisonError::into_inner);
       if published
          .elements
@@ -850,7 +865,9 @@ pub fn apply(
          .is_some_and(|now| Arc::ptr_eq(now, &elements))
       {
          published.fonts = fonts;
+         published.images = images;
          published.new = true;
+         crate::icons::set_images(bytes);
          drop(published);
          crate::mana_theme::request_apply();
       }
@@ -859,30 +876,32 @@ pub fn apply(
    if cfg!(test) {
       read();
    } else if let Err(err) = std::thread::Builder::new()
-      .name("sunbird-fonts".into())
+      .name("sunbird-theme-files".into())
       .spawn(read)
    {
-      log::warn!("element rules: no thread to read a theme's fonts: {err}");
+      log::warn!("element rules: no thread to read a theme's files: {err}");
    }
+}
+
+/// The file theme `file` names `url`, when it is inside the theme's folder.
+fn contained(url: &str, file: &str, home: Option<&Path>) -> Option<PathBuf> {
+   let themes = home?.join("themes").canonicalize().ok()?;
+   let folder = file.split_once('/').map_or("", |(folder, _)| folder);
+   let base = themes.join(folder);
+   if !base.starts_with(&themes) || Path::new(url).is_absolute() {
+      return None;
+   }
+   let path = fs::canonicalize(base.join(url)).ok()?;
+   path.starts_with(&base).then_some(path)
 }
 
 /// Reads the font files of `faces`, those inside the themes folder. None is
 /// taken back: Discord keeps the fonts it looked up, and may look for their
 /// family again.
 fn fonts(faces: &[Face], file: &str, home: Option<&Path>) -> Fonts {
-   let themes = home.and_then(|home| home.join("themes").canonicalize().ok());
-   let contained = |url: &str| {
-      let themes = themes.as_deref()?;
-      let folder = file.split_once('/').map_or("", |(folder, _)| folder);
-      let base = themes.join(folder);
-      if !base.starts_with(themes) || Path::new(url).is_absolute() {
-         return None;
-      }
-      let path = fs::canonicalize(base.join(url)).ok()?;
-      path.starts_with(&base).then_some(path)
-   };
    let families = |url: &str| {
-      let path = contained(url).ok_or_else(|| format!("no font file {url} in the themes folder"))?;
+      let path = contained(url, file, home)
+         .ok_or_else(|| format!("no font file {url} in the themes folder"))?;
       crate::gpui_font::load(&path)
    };
    faces
@@ -910,6 +929,7 @@ pub fn flush(mode: ThemeMode) -> bool {
 struct Flushed {
    elements:   Option<Arc<Elements>>,
    fonts:      Fonts,
+   images:     image::Images,
    /// What the last flush put in effect, which `off` may have taken since.
    showing:    Option<(Arc<Elements>, ThemeMode)>,
    generation: u64,
@@ -921,15 +941,32 @@ struct Flushed {
    padding:    bool,
 }
 
+/// Whether anything reads what Discord draws besides the theme.
+fn wants_recording() -> bool {
+   inspecting()
+      || crate::edits::clicking()
+      || crate::reactors::wanted()
+      || crate::pins::wanted()
+      || crate::box_trees::wanted()
+      || reads_fields()
+      || crate::bodies::wanted()
+      || crate::toolbar::native()
+      || folds_permissions()
+      || crate::profile::reads_banner()
+      || dates_friends()
+}
+
 impl Flushed {
    fn flush(&mut self, mode: ThemeMode) -> bool {
       let taken = {
          let mut published = PUBLISHED.lock().unwrap_or_else(PoisonError::into_inner);
          std::mem::take(&mut published.new)
-            .then(|| (published.elements.clone(), published.fonts.clone()))
+            .then(|| (published.elements.clone(), published.fonts.clone(), published.images.clone()))
       };
-      let taken = taken.is_some_and(|(elements, fonts)| {
-         (self.elements, self.fonts) = (elements, fonts);
+      let mut pictured = false;
+      let taken = taken.is_some_and(|(elements, fonts, images)| {
+         pictured = self.images != images;
+         (self.elements, self.fonts, self.images) = (elements, fonts, images);
          self.fonts(self.elements.as_deref())
       });
       let handed = match crate::gpui_font::add_loaded() {
@@ -966,21 +1003,13 @@ impl Flushed {
       }
       let showing = self.elements.clone().filter(|_| why.is_none());
       let same = match (&self.showing, &showing) {
-         (Some((before, was)), Some(now)) => Arc::ptr_eq(before, now) && *was == mode,
+         (Some((before, was)), Some(now)) => {
+            Arc::ptr_eq(before, now) && *was == mode && !pictured
+         },
          (None, None) => true,
          _ => false,
       };
-      let recording = inspecting()
-         || crate::edits::clicking()
-         || crate::reactors::wanted()
-         || crate::pins::wanted()
-         || crate::box_trees::wanted()
-         || reads_fields()
-         || crate::bodies::wanted()
-         || crate::toolbar::native()
-         || folds_permissions()
-         || crate::profile::reads_banner()
-         || dates_friends();
+      let recording = wants_recording();
       let recorded = RECORDING.load(Ordering::Acquire);
       let paints = [
          graying(),
@@ -1016,6 +1045,7 @@ impl Flushed {
       IN_EFFECT.set(showing.map(|elements| {
          Rc::new(InEffect {
             elements,
+            images: self.images.clone(),
             mode,
             generation,
          })
@@ -1088,10 +1118,11 @@ impl Flushed {
    }
 }
 
-/// Every register an argument can be in: the integer ones, then the float
-/// ones whole.
+/// Every register an argument can be in: the integer ones, and what the SVG
+/// painter takes past them, then the float ones whole.
 #[cfg(not(all(windows, target_arch = "x86_64")))]
 type PassFn = unsafe extern "C-unwind" fn(
+   usize,
    usize,
    usize,
    usize,
@@ -1113,20 +1144,20 @@ type PassFn = unsafe extern "C-unwind" fn(
 #[cfg(all(windows, target_arch = "x86_64"))]
 type PassFn = unsafe extern "C" fn();
 
+/// The integer registers and the SVG painter's ninth argument, or the places
+/// [`win64`] passes on, some of them on the stack.
+const INTS: usize = if cfg!(all(windows, target_arch = "x86_64")) { 12 } else { 9 };
 /// Win64 has four float registers, each standing for an argument's place.
 const FLOATS: usize = if cfg!(all(windows, target_arch = "x86_64")) { 4 } else { 8 };
 
-/// The integer registers, or the places [`win64`] passes on, some of them on
-/// the stack.
-const PLACES: usize = if cfg!(all(windows, target_arch = "x86_64")) { 12 } else { 8 };
 
 /// The registers of one call, so that a hook passes on whatever the function
-/// takes, and not only what the hook reads: the first [`PLACES`] integer
+/// takes, and not only what the hook reads: the first [`INTS`] integer
 /// arguments, or on Win64 places, and the float registers.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
 struct Call {
-   x: [usize; PLACES],
+   x: [usize; INTS],
    d: [f64; FLOATS],
 }
 
@@ -1169,11 +1200,11 @@ impl Call {
       #[cfg(not(all(windows, target_arch = "x86_64")))]
       {
          let Self {
-            x: [x0, x1, x2, x3, x4, x5, x6, x7],
+            x: [x0, x1, x2, x3, x4, x5, x6, x7, x8],
             d: [d0, d1, d2, d3, d4, d5, d6, d7],
          } = *self;
          // SAFETY: forwarded from the caller.
-         unsafe { target(x0, x1, x2, x3, x4, x5, x6, x7, d0, d1, d2, d3, d4, d5, d6, d7) }
+         unsafe { target(x0, x1, x2, x3, x4, x5, x6, x7, x8, d0, d1, d2, d3, d4, d5, d6, d7) }
       }
    }
 }
@@ -1265,6 +1296,7 @@ pub fn goes_by(name: &str) -> bool {
 /// The rules of the mode in effect.
 struct InEffect {
    elements:   Arc<Elements>,
+   images:     image::Images,
    mode:       ThemeMode,
    /// Counts what the flush put in effect, for what is kept per sheet.
    generation: u64,
@@ -1398,6 +1430,7 @@ mod tests {
          read:     None,
          elements: None,
          fonts:    Vec::new(),
+         images:   Vec::new(),
          new:      true,
       };
       flush(ThemeMode::Dark);
@@ -1436,7 +1469,7 @@ mod tests {
       }
       let hook = hook!("panics", panics);
       let call = Call {
-         x: [0; super::PLACES],
+         x: [0; super::INTS],
          d: [0.0; super::FLOATS],
       };
       // SAFETY: the detour reads nothing.

@@ -50,8 +50,10 @@ enum Grant {
    DiscordRead,
    DiscordWrite,
    Http,
+   Links,
    Database,
    Files,
+   FilePicker,
    Messages,
    Native,
    Apps,
@@ -61,6 +63,7 @@ enum Grant {
    GlobalShortcuts,
    DroppedFiles,
    LocalSockets,
+   Ipc,
 }
 
 impl Grant {
@@ -71,8 +74,10 @@ impl Grant {
          "discord_read" => Ok(Self::DiscordRead),
          "discord_write" => Ok(Self::DiscordWrite),
          "http" => Ok(Self::Http),
+         "links" => Ok(Self::Links),
          "database" => Ok(Self::Database),
          "files" => Ok(Self::Files),
+         "file_picker" => Ok(Self::FilePicker),
          "messages" => Ok(Self::Messages),
          "native" => Ok(Self::Native),
          "apps" => Ok(Self::Apps),
@@ -82,12 +87,13 @@ impl Grant {
          "global_shortcuts" => Ok(Self::GlobalShortcuts),
          "dropped_files" => Ok(Self::DroppedFiles),
          "local_sockets" => Ok(Self::LocalSockets),
+         "ipc" => Ok(Self::Ipc),
          _ => {
             Err(syn::Error::new(
                ident.span(),
-               "not a grant: gateway, rewrite, discord_read, discord_write, http, database, files, \
-                messages, native, apps, plugins, gateway_send, surfaces, global_shortcuts, \
-                dropped_files, local_sockets",
+               "not a grant: gateway, rewrite, discord_read, discord_write, http, links, \
+                database, files, file_picker, messages, native, apps, plugins, gateway_send, \
+                surfaces, global_shortcuts, dropped_files, local_sockets, ipc",
             ))
          },
       }
@@ -100,8 +106,10 @@ impl Grant {
          Self::DiscordRead => "with-discord-read",
          Self::DiscordWrite => "with-discord-write",
          Self::Http => "with-http",
+         Self::Links => "with-links",
          Self::Database => "with-database",
          Self::Files => "with-files",
+         Self::FilePicker => "with-file-picker",
          Self::Messages => "with-messages",
          Self::Native => "with-native",
          Self::Apps => "with-apps",
@@ -111,6 +119,7 @@ impl Grant {
          Self::GlobalShortcuts => "with-global-shortcuts",
          Self::DroppedFiles => "with-dropped-files",
          Self::LocalSockets => "with-local-sockets",
+         Self::Ipc => "with-ipc",
       }
    }
 }
@@ -119,6 +128,8 @@ impl Grant {
 #[derive(Default, Serialize)]
 #[serde(rename_all = "kebab-case")]
 struct Manifest {
+   #[serde(skip_serializing_if = "Option::is_none")]
+   id:          Option<String>,
    #[serde(skip_serializing_if = "Option::is_none")]
    description: Option<String>,
    #[serde(skip_serializing_if = "Option::is_none")]
@@ -172,6 +183,7 @@ impl Parse for Plugin {
                   grants.push(Grant::parse(&ident)?);
                }
             },
+            "id" => manifest.id = Some(input.parse::<LitStr>()?.value()),
             "description" => manifest.description = Some(input.parse::<LitStr>()?.value()),
             "version" => manifest.version = Some(input.parse::<LitStr>()?.value()),
             "author" => manifest.author = Some(input.parse::<LitStr>()?.value()),
@@ -207,7 +219,7 @@ impl Parse for Plugin {
             _ => {
                return Err(syn::Error::new(
                   key.span(),
-                  "expected tags, settings, grants, description, version, author, enabled, \
+                  "expected tags, settings, grants, id, description, version, author, enabled, \
                    platform, warning, unlisted, restart, min_sunbird or min_discord",
                ));
             },
@@ -306,6 +318,7 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
    let gateway_send = has(|grant| matches!(grant, Grant::GatewaySend));
    let surfaces = has(|grant| matches!(grant, Grant::Surfaces));
    let dropped_files = has(|grant| matches!(grant, Grant::DroppedFiles));
+   let ipc = has(|grant| matches!(grant, Grant::Ipc));
 
    let handlers = quote!(exports::sunbird::plugin);
    let imports = quote!(sunbird::plugin);
@@ -695,6 +708,56 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
             impl #handlers::dm_list_handler::Guest for SunbirdExports {
                async fn on_dm_section(event: #imports::ui::DmSectionEvent) {
                   <#ty as Plugin>::dm_section(event).await;
+               }
+            }
+         },
+      },
+      Handler {
+         export:  "ipc-handler",
+         grant:   Some(("ipc", ipc)),
+         methods: &["ipc_request", "ipc_event", "ipc_services_changed"],
+         items:   quote! {
+            /// Another plugin called `method` of the service registered under
+            /// `tag`. `caller` is the id it declares, and the payload and the
+            /// answer are JSON.
+            async fn ipc_request(
+               _tag: Tag,
+               _caller: String,
+               _method: String,
+               _payload: String,
+            ) -> Result<String, String> {
+               Err("not implemented".to_owned())
+            }
+
+            /// An event subscribed to under `tag`, with its JSON payload.
+            async fn ipc_event(_tag: Tag, _event: String, _payload: String) {}
+
+            /// After `ipc::watch_services`, a service came or went.
+            async fn ipc_services_changed() {}
+         },
+         forward: quote! {
+            impl #handlers::ipc_handler::Guest for SunbirdExports {
+               async fn on_request(
+                  tag: u32,
+                  caller: String,
+                  method: String,
+                  payload: String,
+               ) -> Result<String, String> {
+                  let Ok(tag) = Tag::try_from(tag) else {
+                     return Err(format!("no tag {tag}"));
+                  };
+                  <#ty as Plugin>::ipc_request(tag, caller, method, payload).await
+               }
+
+               async fn on_event(tag: u32, event: String, payload: String) {
+                  let Ok(tag) = Tag::try_from(tag) else {
+                     return;
+                  };
+                  <#ty as Plugin>::ipc_event(tag, event, payload).await;
+               }
+
+               async fn on_services_changed() {
+                  <#ty as Plugin>::ipc_services_changed().await;
                }
             }
          },
@@ -1204,6 +1267,9 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
    if gateway_send {
       errors.push(quote!(#imports::gateway_send::SendError));
    }
+   if has(|grant| matches!(grant, Grant::FilePicker)) {
+      errors.push(quote!(#imports::file_picker::PickError));
+   }
    if has(|grant| matches!(grant, Grant::Files)) {
       errors.push(quote!(#imports::files::FileError));
    }
@@ -1237,6 +1303,26 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
                   FetchError::Timeout => "timeout".to_owned(),
                   FetchError::TooLarge => "too-large".to_owned(),
                   FetchError::Network(reason) => reason,
+               }
+            }
+         }
+      }
+   });
+
+   let ipc_error = ipc.then(|| {
+      quote! {
+         impl From<#imports::ipc::IpcError> for String {
+            fn from(err: #imports::ipc::IpcError) -> Self {
+               use #imports::ipc::IpcError;
+               match err {
+                  IpcError::Invalid(reason) | IpcError::Rejected(reason) => reason,
+                  IpcError::NotFound => "not-found".to_owned(),
+                  IpcError::VersionMismatch => "version-mismatch".to_owned(),
+                  IpcError::AlreadyExists => "already-exists".to_owned(),
+                  IpcError::LimitReached => "limit-reached".to_owned(),
+                  IpcError::Unavailable => "unavailable".to_owned(),
+                  IpcError::Cancelled => "cancelled".to_owned(),
+                  IpcError::Timeout => "timeout".to_owned(),
                }
             }
          }
@@ -1280,9 +1366,22 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
       )*
       #fetch_error
       #socket_error
+      #ipc_error
 
       #json_traits
       #named_endpoints
+
+      /// A temporary banner with just a title.
+      impl Default for #imports::notifications::NotifyOptions {
+         fn default() -> Self {
+            Self {
+               body: None,
+               sticky: false,
+               picture: None,
+               link: None,
+            }
+         }
+      }
 
       /// An optional text option without choices, bounds or suggestions, to
       /// fill in with `..Default::default()`.

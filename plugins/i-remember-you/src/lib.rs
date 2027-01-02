@@ -370,9 +370,9 @@ struct IRememberYou;
    platform: "desktop",
    grants: [gateway, discord_read, surfaces],
    description: "Locally saves everyone you've been communicating with (including servers), in case of lose",
-   version: "1.0.1",
+   version: "1.1.0",
    author: "zoodogood, Key, _.tt",
-   min_sunbird: "2026.12.24.1700",
+   min_sunbird: "2027.01.02.0130",
 )]
 impl Plugin for IRememberYou {
    async fn init() -> Result<(), String> {

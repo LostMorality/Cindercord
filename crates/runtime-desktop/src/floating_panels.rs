@@ -731,7 +731,7 @@ pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
 /// remembered at: a card laid out against a shrinking spacer would be drawn
 /// somewhere its own position does not say, and the next drag would have to
 /// take up that difference before the panel moved at all.
-fn place(card: RawDiv, at: (f32, f32)) -> Option<RawDiv> {
+pub fn place(card: RawDiv, at: (f32, f32)) -> Option<RawDiv> {
    let mut frame = gpui::raw_div()?;
    gpui::style_div(&mut frame, |s| {
       s.set(s.at.position, POSITION_ABSOLUTE);

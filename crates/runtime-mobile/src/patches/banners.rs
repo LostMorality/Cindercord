@@ -53,6 +53,11 @@ pub enum BannerAction {
    /// Opens Settings on the Discord update page.
    OpenDiscordUpdate,
    JsCallback,
+   /// Opens a URL the plugin of the wasm session `session` may open.
+   OpenLink {
+      session: u64,
+      url:     String,
+   },
 }
 
 /// Specification for a native Discord in-app notification banner.
@@ -94,6 +99,11 @@ pub fn show_banner(
 /// Dismisses an in-app notification banner early if it is still visible.
 pub fn dismiss_banner(id: u32) {
    queue(Job::DismissBanner(id));
+}
+
+/// Takes the links of the wasm session `session` off its banners.
+pub fn forget_links(session: u64) {
+   queue(Job::ForgetBannerLinks(session));
 }
 
 /// Delay after the first `Op::Root` before showing cold-start banners so they
@@ -279,6 +289,20 @@ impl Patches {
       }
       out.push(Op::Delete { ids: slot.all });
       (out, had_js)
+   }
+
+   /// Leave visible and queued banners readable after their plugin stops.
+   pub fn forget_links(&mut self, session: u64) {
+      let waiting = self
+         .banner_queue
+         .pending
+         .iter_mut()
+         .map(|spec| &mut spec.action);
+      for action in waiting.chain(self.banner_actions.values_mut()) {
+         if matches!(action, BannerAction::OpenLink { session: owner, .. } if *owner == session) {
+            *action = BannerAction::None;
+         }
+      }
    }
 
    fn press_banner(&mut self, id: u32) -> (Vec<Op>, BannerAction) {
@@ -510,6 +534,53 @@ pub fn pressed(id: u32) -> Vec<Op> {
             banner_press(&engine, id);
          }
       },
+      BannerAction::OpenLink { url, .. } => {
+         if let Err(err) = crate::picker::open(&url) {
+            log::error!("opening a banner's link: {err}");
+            let _ = crate::picker::toast("Couldn't open the link");
+         }
+      },
    }
    ops
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   fn spec(id: u32, session: Option<u64>) -> BannerSpec {
+      BannerSpec {
+         id,
+         title: "New quest".to_owned(),
+         body: None,
+         icon: None,
+         accent: None,
+         duration_ms: 0,
+         action: session.map_or(BannerAction::None, |session| {
+            BannerAction::OpenLink {
+               session,
+               url: "discord://-/quest-home".to_owned(),
+            }
+         }),
+      }
+   }
+
+   #[test]
+   fn a_closed_session_takes_only_its_links_off_its_banners() {
+      let mut state = Patches::default();
+      for (id, session) in [(1, None), (2, Some(1)), (3, Some(2))] {
+         state.banner_queue.pending.push(spec(id, session));
+         state.banner_actions.insert(id, spec(id, session).action);
+      }
+      state.forget_links(1);
+      let linked = |action: &BannerAction| matches!(action, BannerAction::OpenLink { .. });
+      let waiting = state
+         .banner_queue
+         .pending
+         .iter()
+         .map(|spec| linked(&spec.action));
+      assert_eq!(waiting.collect::<Vec<_>>(), [false, false, true]);
+      let shown = [1, 2, 3].map(|id| linked(&state.banner_actions[&id]));
+      assert_eq!(shown, [false, false, true]);
+   }
 }

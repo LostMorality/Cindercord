@@ -503,9 +503,9 @@ struct StatusPresets;
    platform: "desktop",
    grants: [gateway, discord_write, surfaces],
    description: "Allows you to remember your statuses and set them later",
-   version: "1.0.1",
+   version: "1.1.0",
    author: "i am me",
-   min_sunbird: "2026.12.24.1700",
+   min_sunbird: "2027.01.02.0130",
 )]
 impl Plugin for StatusPresets {
    async fn init() -> Result<(), String> {

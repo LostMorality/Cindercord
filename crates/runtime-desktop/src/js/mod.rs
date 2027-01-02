@@ -139,6 +139,8 @@ pub struct Desktop<'js> {
    pub double_taps:      RefCell<Vec<(u64, String, Function<'js>)>>,
    /// `phoenix.ui.onEvent("rowClick")` handlers by id and plugin.
    pub row_clicks:       RefCell<Vec<(u64, String, Function<'js>)>>,
+   #[cfg(all(windows, x86_desktop))]
+   pub selections:       RefCell<HashMap<u64, (String, Function<'js>)>>,
    /// `phoenix.ui.addHeaderButton` handlers by id and plugin.
    pub header_buttons:   RefCell<Vec<(u64, String, Function<'js>)>>,
    /// `phoenix.ui.addHoverBarButton` buttons.
@@ -193,6 +195,17 @@ fn unload_server_tooltips(registry: &Desktop<'_>, name: &str) {
       server_tooltip::set_active_count(tooltips.len());
       server_tooltip::clear_cache();
    }
+}
+
+/// Drops the selection buttons `name` registered.
+#[cfg(all(windows, x86_desktop))]
+fn unload_selections(registry: &Desktop<'_>, name: &str) {
+   registry.selections.borrow_mut().retain(|id, (plugin, _)| {
+      if plugin == name {
+         crate::selection::remove(*id);
+      }
+      plugin != name
+   });
 }
 
 /// Drops the accessories, member decorations, server tooltip lines, context
@@ -285,6 +298,9 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
    registry.double_taps.borrow_mut().retain(|(_, plugin, _)| plugin != name);
    registry.row_clicks.borrow_mut().retain(|(_, plugin, _)| plugin != name);
    ui::refresh_row_clicks(&registry);
+
+   #[cfg(all(windows, x86_desktop))]
+   unload_selections(&registry, name);
 
    registry
       .header_buttons

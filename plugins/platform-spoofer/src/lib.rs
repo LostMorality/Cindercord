@@ -1019,8 +1019,8 @@ struct PlatformSpoofer;
    settings: Options,
    grants: [gateway, surfaces, plugins],
    description: "A revival of the removed PlatformSpoofer. Pick what platform people see you on (phone, web, console and more), and stay logged in if Discord refuses it.",
-   version: "1.1.1",
-   min_sunbird: "2026.12.25.1200",
+   version: "1.2.0",
+   min_sunbird: "2027.01.02.0130",
    author: "Cindercord",
    warning: "Discord doesn't allow this, so use it at your own risk. Discord turns some features on per platform, so things like Quests or Orbs may hide while you show as something else",
 )]

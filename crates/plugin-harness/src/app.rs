@@ -65,14 +65,17 @@ use crate::{
       Device,
       Discord,
       Expressions,
+      STATUS,
       username,
    },
    go_live::Stream,
    recorder::{
       ACCOUNT,
       Host,
+      Placement,
       RECORDER,
       answer,
+      on_network,
    },
    session::{
       Paths,
@@ -778,6 +781,7 @@ pub enum Event {
    ChannelCreate,
    GuildMemberListUpdate,
    VoiceStateUpdateBatch,
+   VoiceServerUpdate,
    StreamCreate,
    StreamDelete,
    MessageCreate,
@@ -786,6 +790,7 @@ pub enum Event {
    MessageDelete,
    UserGuildSettingsUpdate,
    UserConnectionsUpdate,
+   MessageDeleteBulk,
    GuildMemberUpdate,
 }
 
@@ -798,6 +803,7 @@ impl Event {
          Self::ChannelCreate => "CHANNEL_CREATE",
          Self::GuildMemberListUpdate => "GUILD_MEMBER_LIST_UPDATE",
          Self::VoiceStateUpdateBatch => "VOICE_STATE_UPDATE_BATCH",
+         Self::VoiceServerUpdate => "VOICE_SERVER_UPDATE",
          Self::StreamCreate => "STREAM_CREATE",
          Self::StreamDelete => "STREAM_DELETE",
          Self::MessageCreate => "MESSAGE_CREATE",
@@ -806,6 +812,7 @@ impl Event {
          Self::MessageDelete => "MESSAGE_DELETE",
          Self::UserGuildSettingsUpdate => "USER_GUILD_SETTINGS_UPDATE",
          Self::UserConnectionsUpdate => "USER_CONNECTIONS_UPDATE",
+         Self::MessageDeleteBulk => "MESSAGE_DELETE_BULK",
          Self::GuildMemberUpdate => "GUILD_MEMBER_UPDATE",
       }
    }
@@ -843,10 +850,12 @@ pub enum Read {
 }
 
 /// A banner a plugin showed.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Banner {
    pub title: String,
    pub body:  String,
+   /// What a press on it opens.
+   pub link:  Option<String>,
 }
 
 /// Something the client tells Discord by itself, with no message sent.
@@ -907,6 +916,7 @@ impl Draft {
 /// A message as Discord took it from the gateway, after the plugin saw it.
 #[derive(Deserialize)]
 pub struct Received {
+   /// Text from Discord, and a number from some plugins.
    #[serde(default)]
    id:                serde_json::Value,
    #[serde(default)]
@@ -1160,6 +1170,8 @@ impl Posted {
 
 #[derive(Serialize)]
 struct Embed {
+   #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+   kind:  Option<&'static str>,
    url:   String,
    #[serde(skip_serializing_if = "Option::is_none")]
    title: Option<String>,
@@ -1395,7 +1407,19 @@ impl Message {
    #[must_use]
    pub fn embed(mut self) -> Self {
       self.embeds.push(Embed {
+         kind:  None,
          url:   "https://example.com/".to_owned(),
+         title: None,
+      });
+      self
+   }
+
+   /// With a media preview such as an `image` or `gifv`.
+   #[must_use]
+   pub fn media_embed(mut self, kind: &'static str, url: &str) -> Self {
+      self.embeds.push(Embed {
+         kind:  Some(kind),
+         url:   url.to_owned(),
          title: None,
       });
       self
@@ -1423,6 +1447,7 @@ impl Message {
    #[must_use]
    pub fn video(mut self, url: &str, title: &str) -> Self {
       self.embeds.push(Embed {
+         kind:  None,
          url:   url.to_owned(),
          title: Some(title.to_owned()),
       });
@@ -1581,8 +1606,19 @@ impl App {
    /// first, none on a phone.
    #[must_use]
    pub fn message_buttons(&self) -> Vec<Action<'_>> {
+      self.buttons_in(MenuTarget::MessageToolbar)
+   }
+
+   /// The buttons the plugin has in the box a message is edited in, oldest
+   /// first, none on a phone.
+   #[must_use]
+   pub fn edit_buttons(&self) -> Vec<Action<'_>> {
+      self.buttons_in(MenuTarget::EditBox)
+   }
+
+   fn buttons_in(&self, target: MenuTarget) -> Vec<Action<'_>> {
       RECORDER
-         .actions(MenuTarget::MessageToolbar)
+         .actions(target)
          .into_iter()
          .map(|(id, label)| {
             Action {
@@ -1678,6 +1714,24 @@ impl App {
       }
    }
 
+   /// Every row the plugin added to the menu of the message box's `+` button,
+   /// in the order it added them. They answer as rows on the open channel.
+   #[must_use]
+   pub fn attach_actions(&self) -> Vec<ChannelAction<'_>> {
+      RECORDER
+         .actions(MenuTarget::Attach)
+         .into_iter()
+         .map(|(id, label)| {
+            ChannelAction {
+               app: self,
+               id,
+               target: MenuTarget::Attach,
+               label,
+            }
+         })
+         .collect()
+   }
+
    /// Every row the plugin added to the menu where you set your status, in
    /// the order it added them. They answer as rows on yourself. Empty on a
    /// client with no such menu.
@@ -1741,6 +1795,7 @@ impl App {
             ChannelAction {
                app: self,
                id,
+               target: MenuTarget::Channel,
                label,
             }
          })
@@ -1790,6 +1845,12 @@ impl App {
       RECORDER.voice_resends()
    }
 
+   /// Whether a plugin has a button mounted in `slot`.
+   #[must_use]
+   pub fn has_button(&self, slot: MountSlot) -> bool {
+      RECORDER.button(slot).is_some()
+   }
+
    /// A new server the account is in, with no channels.
    #[must_use]
    pub fn server(&self) -> Server {
@@ -1810,19 +1871,6 @@ impl App {
    /// Sets Discord's language, like `de` or `en-GB`.
    pub fn language(&self, language: &str) {
       RECORDER.discord(|discord| discord.set_language(language));
-   }
-
-   /// The status the account picked, as its settings have it.
-   #[must_use]
-   pub fn status(&self) -> String {
-      RECORDER.discord(|discord| discord.status())
-   }
-
-   /// Picks `status`, like `idle`, in Discord's own menu, and tells the
-   /// plugins.
-   pub fn pick_status(&self, status: &str) {
-      RECORDER.discord(|discord| discord.set_status(status));
-      self.change(Change::Settings);
    }
 
    /// Has Discord refuse the next `times` status changes of the plugin.
@@ -1872,6 +1920,33 @@ impl App {
    /// Hides what the account plays from others, as Discord's own setting does.
    pub fn hide_game_activity(&self) {
       RECORDER.discord(Discord::hide_game);
+   }
+
+   /// The status the account's settings hold, like `online` or `dnd`.
+   #[must_use]
+   pub fn status(&self) -> String {
+      RECORDER.discord(|discord| discord.status().to_owned())
+   }
+
+   /// Has the user pick `status`.
+   ///
+   /// # Panics
+   ///
+   /// When Discord has no such status.
+   pub fn set_status(&self, status: &str) {
+      RECORDER
+         .discord(|discord| discord.set_text(STATUS, status))
+         .expect("Discord has the status");
+   }
+
+   /// [`Self::set_status`], and Discord tells the plugins of it.
+   ///
+   /// # Panics
+   ///
+   /// When Discord has no such status.
+   pub fn pick_status(&self, status: &str) {
+      self.set_status(status);
+      self.change(Change::Settings);
    }
 
    /// A new DM.
@@ -2000,7 +2075,9 @@ impl App {
       };
       let sent = serde_json::to_vec(answer).expect("the answer is JSON");
       let got = match discord::watch_response("GET", &url) {
-         Some(watched) => discord::run_response_hooks(watched, 200, sent).1,
+         Some(watched) => {
+            on_network(|| discord::hook_response(watched, 200, sent)).wait().1
+         },
          None => sent,
       };
       self.settle();
@@ -2010,11 +2087,7 @@ impl App {
    /// The banners the plugin showed, oldest first.
    #[must_use]
    pub fn banners(&self) -> Vec<Banner> {
-      RECORDER
-         .banners()
-         .into_iter()
-         .map(|(title, body)| Banner { title, body })
-         .collect()
+      RECORDER.banners()
    }
 
    /// Whether `report`, which the client sends by itself, reaches Discord.
@@ -2186,6 +2259,12 @@ impl App {
       let mut tweaks = RECORDER.tweaks();
       tweaks.sort_by_key(|tweak| format!("{tweak:?}"));
       tweaks
+   }
+
+   /// Has the client refuse `tweak` from here on, as a build does whose hook
+   /// was not found.
+   pub fn lack(&self, tweak: Tweak) {
+      RECORDER.lack(tweak);
    }
 
    /// The active replacement for a bundled desktop sound.
@@ -2911,6 +2990,12 @@ impl App {
    #[must_use]
    pub fn looks(&self) -> Vec<Look> {
       RECORDER.looks()
+   }
+
+   /// Whether the plugin has a page open.
+   #[must_use]
+   pub fn has_page(&self) -> bool {
+      RECORDER.page().is_some()
    }
 
    /// The page the plugin has open.
@@ -3671,6 +3756,38 @@ impl App {
       RECORDER.dm_list()
    }
 
+   /// What the plugin takes out of the DM list and puts in its heading, as its
+   /// newest `dm-list` listener asks.
+   ///
+   /// # Panics
+   ///
+   /// When those options are not JSON.
+   #[must_use]
+   pub fn dm_filter(&self) -> Option<serde_json::Value> {
+      let listeners = RECORDER.listeners(Surface::Window, "dm-list");
+      listeners
+         .last()
+         .map(|listener| serde_json::from_str(&listener.options).expect("options are JSON"))
+   }
+
+   /// Presses the plugin's button in the DM list's heading and waits until
+   /// settled.
+   ///
+   /// # Panics
+   ///
+   /// When it has none.
+   pub fn press_dm_heading(&self) {
+      let listeners = RECORDER.listeners(Surface::Window, "dm-list");
+      let listener = listeners.last().expect("a dm-list listener");
+      phoenix_runtime::wasm_surface_event(listener.id, "{}");
+      self.settle();
+   }
+
+   /// Has the client's DM list be one no plugin can change.
+   pub fn plain_dm_list(&self) {
+      RECORDER.plain_dm_list();
+   }
+
    /// Sends a DM list header interaction event to the plugin and waits until settled.
    pub fn dm_section(&self, event: DmSectionEvent) {
       phoenix_runtime::wasm_dm_section(None, event);
@@ -3756,6 +3873,25 @@ impl App {
       serde_json::from_str(&message?).ok()
    }
 
+   /// The messages the plugin had Discord drop, as if they were deleted.
+   /// Discord takes them like a change [`Self::edited`] reads.
+   #[must_use]
+   pub fn dropped(&self) -> Vec<u64> {
+      #[derive(Deserialize)]
+      struct Dropped {
+         id: String,
+      }
+      while self.session.taken().is_some() {}
+      self.change(Change::Typing {
+         user:    ACCOUNT + 1,
+         channel: 1,
+      });
+      std::iter::from_fn(|| self.session.taken())
+         .filter_map(|taken| serde_json::from_str::<Dropped>(&taken).ok())
+         .filter_map(|dropped| dropped.id.parse().ok())
+         .collect()
+   }
+
    /// What the plugin draws at `spot` for the thing with `id`, by priority,
    /// once it has finished what drawing it started.
    ///
@@ -3820,6 +3956,12 @@ impl Server {
    #[must_use]
    pub fn stage(self) -> Channel {
       Channel(RECORDER.discord(|discord| discord.add_stage(self.0)))
+   }
+
+   /// A post in a new forum in it.
+   #[must_use]
+   pub fn forum_post(self) -> Channel {
+      Channel(RECORDER.discord(|discord| discord.add_forum_post(self.0)))
    }
 
    /// `user` as a member of it, joining them first.
@@ -4243,6 +4385,17 @@ impl Page<'_> {
          })
          .unwrap_or_else(|| panic!("no checkbox {label:?} among {:?}", self.checkboxes()));
       phoenix_runtime::wasm_page_event(self.id, PageEvent::Toggled(key, !checked));
+      self.app.settle();
+   }
+
+   /// Closes it as its X, Esc or a click outside does.
+   ///
+   /// # Panics
+   ///
+   /// When the plugin is still running ten seconds later.
+   pub fn dismiss(&self) {
+      RECORDER.dismiss_page(self.id);
+      phoenix_runtime::wasm_page_event(self.id, PageEvent::Dismissed);
       self.app.settle();
    }
 
@@ -4695,6 +4848,13 @@ impl Action<'_> {
       &self.label
    }
 
+   /// Where the plugin put this row, none where it stays at the end of the
+   /// menu.
+   #[must_use]
+   pub fn place(&self) -> Option<Placement> {
+      RECORDER.action_place(self.id)
+   }
+
    /// Whether the row shows in the menu of `message`.
    ///
    /// # Panics
@@ -4818,6 +4978,12 @@ impl UserAction<'_> {
       &self.label
    }
 
+   /// Where the plugin put this row, as [`Action::place`].
+   #[must_use]
+   pub fn place(&self) -> Option<Placement> {
+      RECORDER.action_place(self.id)
+   }
+
    /// Whether the row shows in the menu on `user`.
    ///
    /// # Panics
@@ -4895,13 +5061,24 @@ impl ServerAction<'_> {
       assert!(taken, "the plugin is too far behind to take the press");
       self.app.settle();
    }
+
+   /// Presses submenu `row` in this action's menu on `server` and waits.
+   pub fn press_row(&self, row: u32, server: Server) {
+      let me = phoenix_runtime::account::current_user();
+      let taken =
+         phoenix_runtime::wasm_menu_press(self.id, Some(row), MenuTarget::Guild, server.0, me);
+      assert!(taken, "the plugin is too far behind to take the press");
+      self.app.settle();
+   }
 }
 
-/// A row a plugin added to the menu on a channel.
+/// A row a plugin added to the menu on a channel, or to the one of a message
+/// box's `+` button.
 pub struct ChannelAction<'app> {
-   app:   &'app App,
-   id:    u64,
-   label: String,
+   app:    &'app App,
+   id:     u64,
+   target: MenuTarget,
+   label:  String,
 }
 
 impl ChannelAction<'_> {
@@ -4910,18 +5087,23 @@ impl ChannelAction<'_> {
       &self.label
    }
 
+   /// Where the plugin put this row, as [`Action::place`].
+   #[must_use]
+   pub fn place(&self) -> Option<Placement> {
+      RECORDER.action_place(self.id)
+   }
+
    /// Whether the row shows in the menu on `channel`.
    #[must_use]
    pub fn shown_on(&self, channel: Channel) -> bool {
-      phoenix_runtime::wasm_menu_asked(self.id, MenuTarget::Channel, channel.0)
+      phoenix_runtime::wasm_menu_asked(self.id, self.target, channel.0)
          .expect("the plugin answers whether its row shows")
    }
 
    /// Presses the row in the menu on `channel` and waits for the plugin to finish.
    pub fn press(&self, channel: Channel) {
       let me = phoenix_runtime::account::current_user();
-      let taken =
-         phoenix_runtime::wasm_menu_press(self.id, None, MenuTarget::Channel, channel.0, me);
+      let taken = phoenix_runtime::wasm_menu_press(self.id, None, self.target, channel.0, me);
       assert!(taken, "the plugin is too far behind to take the press");
       self.app.settle();
    }
@@ -4930,7 +5112,7 @@ impl ChannelAction<'_> {
    #[must_use]
    pub fn children(&self, channel: Channel) -> Vec<String> {
       let registered = RECORDER.action_children(self.id);
-      let dynamic = phoenix_runtime::wasm_menu_children(self.id, MenuTarget::Channel, channel.0)
+      let dynamic = phoenix_runtime::wasm_menu_children(self.id, self.target, channel.0)
          .expect("the plugin answers its submenu rows")
          .into_iter()
          .map(|choice| choice.label)
@@ -4945,8 +5127,7 @@ impl ChannelAction<'_> {
    /// Presses submenu `row` in this action's menu on `channel` and waits.
    pub fn press_row(&self, row: u32, channel: Channel) {
       let me = phoenix_runtime::account::current_user();
-      let taken =
-         phoenix_runtime::wasm_menu_press(self.id, Some(row), MenuTarget::Channel, channel.0, me);
+      let taken = phoenix_runtime::wasm_menu_press(self.id, Some(row), self.target, channel.0, me);
       assert!(taken, "the plugin is too far behind to take the press");
       self.app.settle();
    }
@@ -4975,7 +5156,7 @@ pub fn run(test: &str, body: impl FnOnce(&App)) {
 ///
 /// For the same reasons as [`run`].
 pub fn run_with_storage(test: &str, storage: Option<&str>, body: impl FnOnce(&App)) {
-   run_with_settings(test, storage, &[], body);
+   run_with_settings(test, storage, &[], &[], body);
 }
 
 /// Like [`run`], for a plugin that doesn't start on a client without `area`.
@@ -4985,10 +5166,11 @@ pub fn run_with_storage(test: &str, storage: Option<&str>, body: impl FnOnce(&Ap
 /// For the same reasons as [`run`].
 pub fn run_offering(test: &str, area: Surface, body: impl FnOnce(&App)) {
    RECORDER.offer(area);
-   run_with_settings(test, None, &[], body);
+   run_with_settings(test, None, &[], &[], body);
 }
 
-/// Like [`run_with_storage`], with the user's choices in place before migration.
+/// Like [`run_with_storage`], with the user's choices in place before migration
+/// and `scripts`, JS plugins by name, bundled beside the plugin.
 ///
 /// # Panics
 ///
@@ -4997,6 +5179,7 @@ pub fn run_with_settings(
    test: &str,
    storage: Option<&str>,
    settings: &[(&str, Chosen)],
+   scripts: &[(&str, &str)],
    body: impl FnOnce(&App),
 ) {
    // Without the test binary's own crate name, as the test harness spells it.
@@ -5009,7 +5192,7 @@ pub fn run_with_settings(
 
    if let Some(host) = env::var(AS).ok().and_then(|host| host.parse::<Host>().ok()) {
       let paths = Paths::from_env(host).unwrap_or_else(|err| panic!("{err}"));
-      let session = Session::start_with_storage(&paths, host, &plugin, storage, settings)
+      let session = Session::start_with_storage(&paths, host, &plugin, storage, settings, scripts)
          .unwrap_or_else(|err| panic!("{err}"));
       match session.state().unwrap_or_else(|err| panic!("{err}")) {
          PluginState::Unsupported { .. } => {},

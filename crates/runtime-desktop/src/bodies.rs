@@ -487,7 +487,12 @@ const HELD: [&[u8]; 1] = [PREFIX];
 pub fn is_held(pattern: &str) -> bool {
    HELD
       .iter()
-      .any(|prefix| pattern.as_bytes().starts_with(prefix))
+      .any(|prefix| {
+         pattern.as_bytes().starts_with(prefix)
+            || pattern
+               .strip_suffix('*')
+               .is_some_and(|start| prefix.starts_with(start.as_bytes()))
+      })
 }
 
 /// Puts those boxes among the children of `div` that something goes in, or
@@ -1051,6 +1056,17 @@ mod tests {
          b"edited-1583000000000000001",
       ] {
          assert_eq!(named(other), None);
+      }
+   }
+
+   #[cfg(x86_desktop)]
+   #[test]
+   fn a_family_around_the_text_is_held() {
+      for held in ["message-content-900", "message-content-*", "message-content*", "message-*"] {
+         assert!(is_held(held), "{held}");
+      }
+      for other in ["message-content", "message-row-*", "quest-tile"] {
+         assert!(!is_held(other), "{other}");
       }
    }
 

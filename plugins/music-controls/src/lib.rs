@@ -40,6 +40,12 @@ use sunbird::plugin::{
       now,
       sleep,
    },
+   ipc::{
+      self,
+      Access,
+      Registration,
+      Service,
+   },
    log::{
       Level,
       write,
@@ -129,6 +135,7 @@ enum Hook {
    Sessions,
    Connections,
    Install,
+   Service,
 }
 
 /// What handlers are told of: their own business, or something in the nodes of
@@ -236,6 +243,8 @@ struct State {
    /// Since when each player, Spotify's and TIDAL's, has been paused.
    paused:  [Option<u64>; 2],
    _hooks:  Vec<Subscription>,
+   /// Tells other plugins that a pause came from here.
+   service: Option<Registration>,
 }
 
 thread_local! {
@@ -936,15 +945,27 @@ fn follow_tidal() {
    }
 }
 
+/// Said before Spotify is, so whoever undoes pauses leaves this one alone.
+fn tell_paused() {
+   STATE.with_borrow(|state| {
+      if let Some(service) = &state.service
+         && let Err(err) = service.publish("paused", "null")
+      {
+         write(Level::Info, &format!("telling of the pause: {err:?}"));
+      }
+   });
+}
+
 struct MusicControls;
 
 #[sunbird_sdk::plugin(
    platform: "desktop",
    tags: Told,
-   grants: [gateway, discord_read, surfaces, http, local_sockets],
+   grants: [gateway, discord_read, surfaces, http, local_sockets, ipc],
+   id: "cindercord.music-controls",
    description: "Music Controls and Lyrics for multiple services",
-   version: "1.0.1",
-   min_sunbird: "2026.12.23.1730",
+   version: "1.1.1",
+   min_sunbird: "2027.01.02.0130",
    author: "V, afn, KraXen72, Av32000, nin0dev, thororen, vMohammad, Joona",
 )]
 impl Plugin for MusicControls {
@@ -967,7 +988,19 @@ impl Plugin for MusicControls {
             .ok()
       })
       .collect();
-      STATE.with_borrow_mut(|state| state._hooks = hooks);
+      let service = ipc::register(Hook::Service.into(), &Service {
+         name:    "spotify".to_owned(),
+         version: "1.0.0".to_owned(),
+         access:  Access::Public,
+         methods: Vec::new(),
+         events:  vec!["paused".to_owned()],
+      })
+      .map_err(|err| write(Level::Info, &format!("no service for other plugins: {err:?}")))
+      .ok();
+      STATE.with_borrow_mut(|state| {
+         state._hooks = hooks;
+         state.service = service;
+      });
       lay_out();
       follow_spotify();
       follow_tidal();
@@ -1093,7 +1126,12 @@ impl Plugin for MusicControls {
       match tag {
          Hook::SpotifyShuffle => spotify::shuffle().await,
          Hook::SpotifyPrevious => spotify::previous(restarts).await,
-         Hook::SpotifyPlay => spotify::toggle().await,
+         Hook::SpotifyPlay => {
+            if spotify::player().playing {
+               tell_paused();
+            }
+            spotify::toggle().await;
+         },
          Hook::SpotifyNext => spotify::next().await,
          Hook::SpotifyRepeat => spotify::repeat().await,
          Hook::TidalShuffle => tidal::shuffle().await,

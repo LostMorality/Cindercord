@@ -334,10 +334,15 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
    #[cfg(all(x86_desktop, windows))]
    // SAFETY: the host's live window, which outlives `original` below.
    let pointer = (!key_down).then(|| unsafe { crate::clipboard_paste::Dispatching::enter(window, app) });
+   #[cfg(all(windows, x86_desktop))]
+   // SAFETY: the event still belongs to this dispatcher until original takes it.
+   let selection = unsafe { crate::selection::input(window, event, layout.tag) };
    // SAFETY: forwards the host's live window, owned event, and app unchanged.
    let mut result = unsafe { original(window, event, app) };
    #[cfg(all(x86_desktop, windows))]
    drop(pointer);
+   #[cfg(all(windows, x86_desktop))]
+   selection.apply();
    #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
    if let crate::elements::lens::Input::PutBack(at) = lens {
       // SAFETY: the dispatcher's window stays live until it returns.

@@ -68,6 +68,20 @@ def morphe [] {
    | ignore
 }
 
+# The mirror lays itself out from the same releases, and every six hours without this, so a failure
+# here never fails a build's effect. The token reaches it like `morphe`'s.
+def mirror [] {
+   try {
+      (
+         http post --content-type application/json --headers (headers)
+            https://api.github.com/repos/sunbird-tools/mirror/dispatches {event_type: deploy}
+      )
+      | ignore
+   } catch {|err|
+      print $"the mirror was not told: ($err.msg)"
+   }
+}
+
 def main [] {
    error make {msg: "usage: publish.nu tag | release | prerelease"}
 }
@@ -109,6 +123,7 @@ def "main release" [--version: string, --site: path] {
       upload $release $asset
    }
    deploy
+   mirror
    morphe
 }
 
@@ -134,4 +149,5 @@ def "main prerelease" [--rev: string, --site: path] {
    }
    upload $release ($site | path join site.tar.gz)
    deploy
+   mirror
 }

@@ -411,7 +411,7 @@ unsafe extern "C" fn react_detour(node: Node, shown: usize, cx: Context) -> Node
 /// middle clicks, which a command never tells of.
 fn over(built: Node, button: &context_menu::ToolbarButton) -> Node {
    let key = gpui::intern_str(&format!("sunbird-context-{}", button.action));
-   buttons::push_component(built, key, button.token, &OVER_VTBL)
+   buttons::push_component(built, key, button.token, &raw const OVER_VTBL)
 }
 
 static OVER_VTBL: RcFnVtbl = RcFnVtbl {

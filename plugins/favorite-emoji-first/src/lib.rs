@@ -424,8 +424,8 @@ struct FavoriteEmojiFirst;
    platform: "desktop",
    grants: [surfaces, discord_read, gateway, messages],
    description: "Puts your favorite emoji first in the emoji autocomplete and also has emoji alias.",
-   version: "1.2.0",
-   min_sunbird: "2026.12.26.0600",
+   version: "1.3.0",
+   min_sunbird: "2027.01.02.0130",
    author: "Aria, Ven, justjxke",
 )]
 impl Plugin for FavoriteEmojiFirst {

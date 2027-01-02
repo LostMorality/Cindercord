@@ -585,9 +585,9 @@ struct BypassStatus;
    platform: "desktop",
    grants: [gateway, surfaces],
    description: "Still get notifications from specific sources when in do not disturb mode. Right-click on users/channels/guilds to set them to bypass do not disturb mode.",
-   version: "1.0.1",
+   version: "1.1.0",
    author: "Inbestigator",
-   min_sunbird: "2026.12.25.1200",
+   min_sunbird: "2027.01.02.0130",
    tags: Hook,
    settings: Options,
 )]

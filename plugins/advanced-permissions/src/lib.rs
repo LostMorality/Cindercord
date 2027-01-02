@@ -96,7 +96,8 @@ struct AdvancedPermissions;
    settings: Options,
    grants: [surfaces],
    description: "Show advanced permissions card by default.",
-   version: "0.1.3",
+   version: "0.2.0",
+   min_sunbird: "2027.01.02.0130",
    author: "bastih18",
 )]
 impl Plugin for AdvancedPermissions {

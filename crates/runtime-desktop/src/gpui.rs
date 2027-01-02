@@ -1276,6 +1276,7 @@ fn open_license(index: usize) {
 fn open_add_repository() {
    crate::modal::open_prompt(crate::modal::Prompt {
       title:     "Plugin repository: an https:// index URL or a GitHub owner/repo".to_owned(),
+      submit:    "Add",
       on_submit: Arc::new(confirm_repository),
    });
 }
@@ -2356,11 +2357,23 @@ pub fn is_column(div: &mut RawDiv) -> bool {
    unsafe { is_column_at((&raw mut *div).cast()) }
 }
 
+/// Whether the `Div` at `div` lays its children out side by side.
+///
+/// # Safety
+/// As [`restyle`].
+pub unsafe fn is_row_at(div: *mut u8) -> bool {
+   let mut flex = false;
+   // SAFETY: the caller's live Div.
+   unsafe {
+      restyle(div, |s| flex = s.read::<u8>(s.at.display) == Some(DISPLAY_FLEX));
+      flex && !is_column_at(div)
+   }
+}
+
 /// Which way the `Div` at `div` lays its children out, as a byte of its style.
 ///
 /// # Safety
 /// As [`restyle`].
-#[cfg(x86_desktop)]
 unsafe fn direction_at(div: *mut u8) -> Option<u8> {
    let mut found = None;
    // SAFETY: the caller's live Div.
@@ -2372,7 +2385,6 @@ unsafe fn direction_at(div: *mut u8) -> Option<u8> {
 ///
 /// # Safety
 /// As [`restyle`].
-#[cfg(x86_desktop)]
 pub unsafe fn is_column_at(div: *mut u8) -> bool {
    /// The direction [`v_stack`] sets.
    static COLUMN: OnceLock<Option<u8>> = OnceLock::new();
@@ -3545,7 +3557,8 @@ pub fn image_sized(source: &str, width: u64, height: u64, radius: u64) -> Option
    })
 }
 
-fn image_styled(source: &str, look: impl FnOnce(&Style)) -> Option<RawAnyElement> {
+/// An `img(source)`, read as [`image_any`] does, with `style` written.
+pub fn image_styled(source: &str, style: impl FnOnce(&Style)) -> Option<RawAnyElement> {
    let sym = SYMBOLS.get()?;
    let img = IMG.get()?;
    let mut built = RawImg::zeroed();
@@ -3565,19 +3578,18 @@ fn image_styled(source: &str, look: impl FnOnce(&Style)) -> Option<RawAnyElement
    // SAFETY: the `Img`'s boxed `StyleRefinement`, at the offset decoded from
    // `Img` style setters, which the locator bounds by the `Img`'s size and
    // `locate_img` by `IMG_CAP`.
-   let style = unsafe {
+   let ptr = unsafe {
       built
          .as_mut_ptr()
          .add(img.style_box)
          .cast::<*mut u8>()
          .read_unaligned()
    };
-   if !style.is_null() {
-      let s = Style {
-         ptr: style,
-         at:  &sym.layout.style,
-      };
-      look(&s);
+   if !ptr.is_null() {
+      style(&Style {
+         ptr,
+         at: &sym.layout.style,
+      });
    }
    let mut any = MaybeUninit::<RawAnyElement>::uninit();
    // SAFETY: moves the `Img` into a 32-byte `AnyElement`.
@@ -3644,6 +3656,12 @@ fn inline_row(b: &Builder, pieces: &[Piece], font_px: f32) -> RawDiv {
 /// The text size of pieces after a member's or DM recipient's name, in px at
 /// 100% zoom.
 pub const NAME_PIECE_PX: f32 = 13.0;
+
+/// `pieces` in a row, as after a name.
+#[cfg(x86_desktop)]
+pub fn pieces_row(pieces: &[Piece]) -> Option<RawDiv> {
+   Some(inline_row(&Builder::new(SYMBOLS.get()?), pieces, NAME_PIECE_PX))
+}
 
 /// The box an icon gets in a row of `font_px` text, in px at 100% zoom.
 pub const fn icon_px(font_px: f32) -> f32 {

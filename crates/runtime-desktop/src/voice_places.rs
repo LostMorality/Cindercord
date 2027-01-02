@@ -323,7 +323,7 @@ unsafe extern "C" fn card(
    if !VOICE_CARD.active() || user < MIN_SNOWFLAKE {
       return node;
    }
-   buttons::push_component(node, "sunbird-voice-card", user, &CARD_VTBL)
+   buttons::push_component(node, "sunbird-voice-card", user, &raw const CARD_VTBL)
 }
 
 unsafe extern "C" fn call(
@@ -339,7 +339,7 @@ unsafe extern "C" fn call(
    if !INCOMING_CALL.active() || channel < MIN_SNOWFLAKE {
       return node;
    }
-   buttons::push_component(node, "sunbird-incoming-call", channel, &CALL_VTBL)
+   buttons::push_component(node, "sunbird-incoming-call", channel, &raw const CALL_VTBL)
 }
 
 static CARD_VTBL: RcFnVtbl = RcFnVtbl {

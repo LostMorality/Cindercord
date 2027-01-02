@@ -35,11 +35,13 @@ use sunbird::plugin::{
    tweaks::{
       Held,
       hide,
+      take,
    },
 };
 use sunbird_sdk::{
    Api,
    Event,
+   Tweak,
 };
 
 /// What brings people's nameplates and server tags.
@@ -232,11 +234,12 @@ struct Options {
 }
 
 impl Options {
-   /// The keys to take off everyone.
-   fn stripped(&self) -> Vec<String> {
+   /// The keys to take off everyone. A tag only goes with its data, which
+   /// does not come back, where the client can't `hide` it.
+   fn stripped(&self, hides_tags: bool) -> Vec<String> {
       [
          (self.nameplates, "nameplate"),
-         (self.clan_tags, "primary_guild"),
+         (self.clan_tags && !hides_tags, "primary_guild"),
       ]
       .into_iter()
       .filter(|(on, _)| *on)
@@ -275,6 +278,13 @@ impl Options {
             let _ = writeln!(rules, "{elements} {{ display: none; }}");
          }
       }
+      if self.clan_tags {
+         // A tag is a container only while accessibility is on.
+         rules.push_str(
+            "ClanTag::image { display: none; }\nClanTag::box { background: transparent; \
+             }\nClanTag::text { color: transparent; }\n",
+         );
+      }
       if self.audio_menus {
          // Without its menu a button is round on both sides again.
          rules.push_str("#mute-button, #deafen-button { border-radius: 8px; }\n");
@@ -300,6 +310,7 @@ struct State {
    options:   Option<Options>,
    look:      Option<Look>,
    held:      Vec<(&'static str, Held)>,
+   tags:      Option<Held>,
    events:    Vec<Subscription>,
    responses: Vec<Interceptor>,
    profile:   Option<Interceptor>,
@@ -338,7 +349,15 @@ impl State {
          }
       }
 
-      let people = !options.stripped().is_empty();
+      if !options.clan_tags {
+         self.tags = None;
+      } else if self.tags.is_none() {
+         self.tags = take(Tweak::HideServerTags.name())
+            .inspect_err(|err| write(Level::Warn, &format!("server tags: {}", err.name())))
+            .ok();
+      }
+
+      let people = !options.stripped(self.tags.is_some()).is_empty();
       if !people {
          self.events.clear();
          self.responses.clear();
@@ -379,7 +398,7 @@ impl State {
       let keys = self
          .options
          .as_ref()
-         .map(Options::stripped)
+         .map(|options| options.stripped(self.tags.is_some()))
          .unwrap_or_default();
       if !keys.is_empty() {
          json.remove_deep(&keys, None);
@@ -434,8 +453,8 @@ struct Declutter;
    settings: Options,
    grants: [discord_write, gateway, rewrite],
    description: "Cleans up Discord by removing non-essential UI elements like profile effects, shop tabs, boosts, and more.",
-   version: "1.0.1",
-   min_sunbird: "2026.12.24.1700",
+   version: "1.1.0",
+   min_sunbird: "2027.01.02.0130",
    author: "Leon135, prism, Kyuuhachi, SomeAspy",
 )]
 impl Plugin for Declutter {

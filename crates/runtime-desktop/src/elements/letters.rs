@@ -204,14 +204,18 @@ thread_local! {
    static SET: RefCell<Vec<(usize, Rc<Lettering>)>> = const { RefCell::new(Vec::new()) };
    /// The `Interactivity` of each text set here, which is not to be set again.
    static MADE: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+   /// What goes beside the first text in the container at this depth, which
+   /// had none outside the containers in it.
+   static WAITING: Cell<Option<(usize, Beside)>> = const { Cell::new(None) };
 }
 
 /// Sets the plain text among the children of the `Div` at `div` as its `own`
 /// rules and those of the containers around it say, the first of it with
-/// `beside` around it. Its frame is `depth` and its `Interactivity` is at
-/// `id`. `component` if it is the one of Discord's own texts, which hold no
-/// plain text. Whether `beside` went around all its children, for want of a
-/// text to be set with it.
+/// `beside` around it, which waits for the first in the containers it holds if
+/// it has none. Its frame is `depth` and its `Interactivity` is at `id`.
+/// `component` if it is the one of Discord's own texts, which hold no plain
+/// text. Whether `beside` went around all its children, for want of a text to
+/// be set with it.
 ///
 /// # Safety
 /// `div` is a live `Div` whose children are not laid out yet.
@@ -226,6 +230,11 @@ pub unsafe fn inherit(
    if depth == 0 {
       let _ = MADE.try_with(|made| made.try_borrow_mut().map(|mut made| made.clear()));
    }
+   let waiting = WAITING
+      .try_with(Cell::take)
+      .ok()
+      .flatten()
+      .filter(|&(at, _)| at < depth);
    let letters = SET.try_with(|set| {
       let mut set = set.try_borrow_mut().ok()?;
       while set.last().is_some_and(|(at, _)| *at >= depth) {
@@ -251,10 +260,16 @@ pub unsafe fn inherit(
       set.last().map(|(_, letters)| Rc::clone(letters))
    });
    let letters = letters.ok().flatten().unwrap_or_default();
-   if letters.is_plain() && beside.iter().all(Option::is_none) {
+   let own = Some(beside).filter(|beside| beside.iter().any(Option::is_some));
+   let lent = own.is_none() && waiting.is_some();
+   let (from, beside) = own
+      .map(|own| (depth, own))
+      .or(waiting)
+      .map_or((depth, None), |(from, beside)| (from, Some(beside)));
+   if letters.is_plain() && beside.is_none() {
       return [false; 2];
    }
-   let beside = Cell::new(Some(beside).filter(|beside| beside.iter().any(Option::is_some)));
+   let beside = Cell::new(beside);
    let with = |text: &str| {
       let set = letters.set(text)?;
       match beside.take() {
@@ -265,12 +280,7 @@ pub unsafe fn inherit(
    let filled = Cell::new(beside_waits(&beside));
    let made = |holder: &mut gpui::RawDiv| {
       if filled.replace(false) {
-         gpui::style_div(holder, |style| {
-            write(style, None, None, &[
-               Prop::FlexGrow(1.0),
-               Prop::Size(Sizes::Min, Axis::Width, Len::Dpx(0.0)),
-            ]);
-         });
+         gpui::style_div(holder, |style| write(style, None, None, &FILL));
       }
       made(holder);
    };
@@ -279,11 +289,17 @@ pub unsafe fn inherit(
       views::swap_text(div, &with, &made) > 0
          || component && views::swap_styled_text(div, &with, &made)
    };
+   // SAFETY: the caller's live `Div`, at its own `Interactivity`.
+   let style = || unsafe { super::layout::base_style(id as *mut u8) };
    if swapped || !component {
+      if let Some(beside) = beside.take() {
+         let _ = WAITING.try_with(|waiting| waiting.set(Some((from, beside))));
+      } else if lent && let Some(style) = style() {
+         write(&style, None, None, &FILL);
+      }
       return [false; 2];
    }
-   // SAFETY: the caller's live `Div`, at its own `Interactivity`.
-   let style = unsafe { super::layout::base_style(id as *mut u8) };
+   let style = style();
    if let Some(style) = &style {
       let weight = letters.weight.map(Prop::FontWeight);
       write(style, None, None, weight.as_ref());
@@ -337,6 +353,12 @@ fn row([before, after]: Beside, mut text: RawAnyElement) -> Option<RawAnyElement
    }
    gpui::div_any(row)
 }
+
+/// What has a text with something beside it takes the room there is.
+const FILL: [Prop; 2] = [
+   Prop::FlexGrow(1.0),
+   Prop::Size(Sizes::Min, Axis::Width, Len::Dpx(0.0)),
+];
 
 /// Notes the `Div` built here to hold a text that is already set.
 fn made(holder: &mut gpui::RawDiv) {

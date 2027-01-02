@@ -51,6 +51,27 @@ scenario!(
 );
 
 scenario!(
+   a_regex_puts_in_new_lines,
+   storage = None,
+   settings = &[("rules", lines(r"/, /g=>\n"))],
+   |app| {
+      assert_eq!(
+         app.send("one, two, three").as_deref(),
+         Some("one\ntwo\nthree")
+      );
+   }
+);
+
+scenario!(
+   other_backslashes_are_sent_as_written,
+   storage = None,
+   settings = &[("rules", lines(r"/shrug/=>¯\\\_(ツ)\_/¯"))],
+   |app| {
+      assert_eq!(app.send("shrug").as_deref(), Some(r"¯\\\_(ツ)\_/¯"));
+   }
+);
+
+scenario!(
    replaces_by_regex,
    storage = None,
    settings = &[("rules", lines("/colou?r/gi=>hue"))],

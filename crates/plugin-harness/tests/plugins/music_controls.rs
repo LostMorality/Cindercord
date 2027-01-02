@@ -150,6 +150,34 @@ scenario!(shows_and_steers_spotify, |app| {
    ]);
 });
 
+scenario!(tells_other_plugins_it_paused_spotify, |app| {
+   phoenix_runtime::save_source(
+      "listener",
+      r#"// @id example.listener
+// @permissions ipc
+const controls = { plugin: "cindercord.music-controls", service: "spotify", version: "^1" };
+phoenix.ipc.subscribe(controls, "paused", () => phoenix.storage.set("heard", true));"#
+         .to_owned(),
+   )
+   .unwrap();
+   let heard = || {
+      let stored = phoenix_runtime::state()
+         .expect("the runtime runs")
+         .storage_path("listener");
+      std::fs::read_to_string(stored).is_ok_and(|stored| stored.contains("heard"))
+   };
+   connects(app, &playing(true));
+   app.setting("showSpotifyControls").switch(true);
+   app.wait_until("the player", |app| app.panel().is_some());
+   assert!(!heard());
+   app.web(&format!("{PLAYER}/pause"), 204, &json!(null));
+   for id in 1..40 {
+      phoenix_runtime::wasm_button_pressed(HELD | id);
+      thread::sleep(Duration::from_millis(5));
+   }
+   app.wait_until("word of the pause", |_| heard());
+});
+
 scenario!(a_refused_wait_is_kept, |app| {
    connects(app, &playing(true));
    app.web(PLAYER, 429, &json!({}));

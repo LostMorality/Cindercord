@@ -245,6 +245,8 @@ pub enum Tweak {
    StayAfterForward,
    /// Discord's own Delete on a message deletes it without asking.
    NoDeleteConfirm,
+   /// A new reply starts with its ping off.
+   RepliesWithoutPing,
    /// Stops F1 from opening Discord's help page.
    NoF1,
    /// Pressing a mention of a user Discord has not loaded fetches their
@@ -292,6 +294,7 @@ pub enum Tweak {
    AlwaysShowUsername,
    /// Names in the member list have no font, effect or gradient of their own.
    PlainMemberNames,
+   HideServerTags,
    /// Build the expanded Shift toolbar on message hover. Windows x64 only.
    ExpandedMessageToolbar,
    /// Only include the foreground account in the Windows taskbar badge.
@@ -572,6 +575,7 @@ impl FromStr for Tweak {
          "always-expand-profiles" => Self::AlwaysExpandProfiles,
          "stay-after-forward" => Self::StayAfterForward,
          "no-delete-confirm" => Self::NoDeleteConfirm,
+         "replies-without-ping" => Self::RepliesWithoutPing,
          "no-f1" => Self::NoF1,
          "open-unloaded-users" => Self::OpenUnloadedUsers,
          "super-reactions" => Self::SuperReactions,
@@ -602,6 +606,7 @@ impl FromStr for Tweak {
          "own-activity-buttons" => Self::OwnActivityButtons,
          "always-show-username" => Self::AlwaysShowUsername,
          "plain-member-names" => Self::PlainMemberNames,
+         "hide-server-tags" => Self::HideServerTags,
          "solid-surfaces" => Self::SolidSurfaces,
          "no-onboarding-delay" => Self::NoOnboardingDelay,
          "no-push-to-talk" => Self::NoPushToTalk,
@@ -1933,10 +1938,14 @@ pub enum MenuTarget {
    Guild,
    /// The toolbar over a hovered message, where a row is a button.
    MessageToolbar,
+   /// The box a message is edited in, where a row is a button.
+   EditBox,
    /// A server folder in the server list.
    Folder,
    /// The menu where you set your status, on yourself.
    Status,
+   /// The menu of the message box's `+` button, on the open channel.
+   Attach,
 }
 
 /// Which side of one of Discord's own menu rows a plugin's row goes.
@@ -2386,6 +2395,29 @@ pub enum Notice<'a> {
    PluginsUpdated(&'a [String]),
 }
 
+/// A plugin's banner.
+#[derive(Clone, Copy, Debug)]
+pub struct Banner<'a> {
+   pub title:   &'a str,
+   pub body:    Option<&'a str>,
+   /// Stays until it is closed, else a few seconds.
+   pub sticky:  bool,
+   /// Drawn on its left where the platform draws one.
+   pub picture: Option<BannerPicture<'a>>,
+   /// What a press on the banner opens.
+   pub link:    Option<BannerLink<'a>>,
+}
+
+/// A link on a plugin's banner.
+#[derive(Clone, Copy, Debug)]
+pub struct BannerLink<'a> {
+   /// A URL the plugin may open.
+   pub url:     &'a str,
+   /// The running copy of the plugin that showed the banner, for
+   /// [`Platform::forget_banner_links`].
+   pub session: u64,
+}
+
 /// A picture on a plugin's banner, like an avatar or a server icon.
 #[derive(Clone, Copy, Debug)]
 pub struct BannerPicture<'a> {
@@ -2470,10 +2502,15 @@ pub trait Platform: Sync {
       Err(DiscordError::NotOnThisPlatform)
    }
 
+   /// Sets the account's text setting `key` the same way. Desktop only.
+   fn set_account_text(&self, _key: &str, _text: &str) -> Result<(), DiscordError> {
+      Err(DiscordError::NotOnThisPlatform)
+   }
+
    /// Sets the account's status through Discord's own user settings update.
    /// Desktop only.
-   fn set_account_status(&self, _status: AccountStatus) -> Result<(), DiscordError> {
-      Err(DiscordError::NotOnThisPlatform)
+   fn set_account_status(&self, status: AccountStatus) -> Result<(), DiscordError> {
+      self.set_account_text("status.status", status.name())
    }
 
    /// Mutes, deafens or leaves voice the way Discord's own buttons do.
@@ -2630,17 +2667,12 @@ pub trait Platform: Sync {
 
    fn notify(&self, notice: Notice<'_>);
 
-   /// Shows plugin `plugin`'s banner, closing it after a few seconds unless
-   /// `sticky`, with `picture` on its left where the platform draws one.
-   fn banner(
-      &self,
-      _plugin: &str,
-      _title: &str,
-      _body: Option<&str>,
-      _sticky: bool,
-      _picture: Option<BannerPicture<'_>>,
-   ) {
-   }
+   /// Shows plugin `plugin`'s banner.
+   fn banner(&self, _plugin: &str, _banner: Banner<'_>) {}
+
+   /// Takes the [`BannerLink`]s of `session`, a running copy of a wasm plugin
+   /// that has stopped, off its banners. The banners stay to be read.
+   fn forget_banner_links(&self, _session: u64) {}
 
    /// The Discord build this runs in, as `web/discord.json` and the site's
    /// `discord_loaders` name it, when the platform reads one.
@@ -2707,6 +2739,11 @@ pub trait Platform: Sync {
    /// [`Self::unmount`] takes `id` down. The latest picture for a folder
    /// shows.
    fn set_folder_icon(&self, _id: u64, _folder: u64, _url: &str) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Shows a button beside selected message text until unmounted.
+   fn add_selection_button(&self, _id: u64, _icon: &IconSpec) -> Result<(), UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
    }
 
@@ -2885,7 +2922,7 @@ pub trait Platform: Sync {
 
    /// Asks the user for one file ending in one of `extensions`, or any when
    /// empty, and waits for the answer. `None` when they picked nothing.
-   fn pick_file(&self, _title: &str, _extensions: &[String]) -> Result<Option<PathBuf>, UiRefusal> {
+   fn open_file(&self, _title: &str, _extensions: &[String]) -> Result<Option<PathBuf>, UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
    }
 
@@ -3072,6 +3109,26 @@ pub trait Platform: Sync {
 
    /// Native Save As dialog. Blocks until the user chooses a path or cancels.
    fn save_path(&self, _suggested: &str) -> Result<Option<PathBuf>, UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// One document the user agrees to give a phone plugin. Blocks.
+   fn pick_file(
+      &self,
+      _plugin: &str,
+      _active: &dyn Fn() -> bool,
+   ) -> Result<Option<crate::arguments::Attachment>, UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Asks before publishing a new file to Downloads. Blocks until the user answers.
+   fn save_download(
+      &self,
+      _plugin: &str,
+      _name: &str,
+      _bytes: &[u8],
+      _active: &dyn Fn() -> bool,
+   ) -> Result<Option<String>, UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
    }
 

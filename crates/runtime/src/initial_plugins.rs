@@ -1,5 +1,7 @@
-//! Android website selections and migration of plugins embedded by older
-//! patchers. Completion belongs to app data so
+//! Plugins an app starts with.
+//!
+//! Android website selections, migration of plugins embedded by older patchers
+//! and what a new desktop install starts with. Completion belongs to app data so
 //! removing an installed file never opts it in again.
 
 use std::{
@@ -32,6 +34,12 @@ use crate::{
 };
 
 const RECORD: &str = "initial-plugins.json";
+
+/// The catalog plugins a new desktop install gets.
+const NEW_INSTALL: &[&str] = &["spotify-tweaks"];
+/// Any of these in a home means Cindercord ran there before. Every start makes
+/// the plugins folder. The installer writes other files before the first one.
+const USED: &[&str] = &["plugins", "plugins.json", "storage", RECORD];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -163,6 +171,19 @@ pub fn prepare(home: &Path, selected: Vec<String>, legacy: Vec<Plugin>) -> Resul
    save(home, &entries)
 }
 
+/// Picks [`NEW_INSTALL`] in a home that never ran. Called before anything of
+/// that start writes into `home`.
+pub fn prepare_new_install(home: &Path) -> Result<(), Error> {
+   for name in USED {
+      let path = home.join(name);
+      if path.try_exists().map_err(io_error(&path))? {
+         return Ok(());
+      }
+   }
+   let selected = NEW_INSTALL.iter().map(|&name| name.to_owned()).collect();
+   prepare(home, selected, Vec::new())
+}
+
 /// A manual removal supersedes an outstanding first-launch download.
 pub(crate) fn finish_pending(home: &Path, name: &str) -> Result<(), Error> {
    let mut entries = record(home)?;
@@ -274,6 +295,47 @@ mod tests {
       .unwrap();
       assert!(prepare(&home, vec!["../bad".into()], Vec::new()).is_err());
       fs::remove_dir_all(home).unwrap();
+   }
+
+   #[test]
+   fn only_a_home_that_never_ran_gets_the_new_install_plugins() {
+      let root = std::env::temp_dir().join(format!("sunbird-new-{}", std::process::id()));
+      let fresh = root.join("fresh");
+      // What the installer and an earlier step of the first start leave.
+      for file in ["launcher.conf", "unclean-starts"] {
+         atomic_file::replace(&fresh.join(file), b"1").unwrap();
+      }
+      prepare_new_install(&fresh).unwrap();
+      let name = NEW_INSTALL[0];
+      assert_eq!(record(&fresh).unwrap().get(name), Some(&Status::Pending));
+
+      // Offline, then started again.
+      fs::create_dir_all(fresh.join("plugins")).unwrap();
+      assert!(finish_download(&fresh, name, || Err(Error::NotStarted)).is_err());
+      prepare_new_install(&fresh).unwrap();
+      assert_eq!(record(&fresh).unwrap().get(name), Some(&Status::Pending));
+      let path = fresh.join(format!("plugins/{name}.wasm"));
+      finish_download(&fresh, name, || {
+         atomic_file::replace(&path, b"fixture").map_err(io_error(&path))
+      })
+      .unwrap();
+
+      fs::remove_file(&path).unwrap();
+      prepare_new_install(&fresh).unwrap();
+      finish_download(&fresh, name, || panic!("restored after uninstall")).unwrap();
+      assert!(!path.exists());
+
+      for used in ["plugins/", "storage/", "plugins.json"] {
+         let home = root.join(format!("used-{}", used.trim_end_matches('/')));
+         if used.ends_with('/') {
+            fs::create_dir_all(home.join(used)).unwrap();
+         } else {
+            atomic_file::replace(&home.join(used), b"{}").unwrap();
+         }
+         prepare_new_install(&home).unwrap();
+         assert!(!home.join(RECORD).exists(), "{used}");
+      }
+      fs::remove_dir_all(root).unwrap();
    }
 
    #[test]

@@ -1162,7 +1162,8 @@ struct ProfileImages;
    grants: [gateway, discord_read, surfaces],
    platform: "desktop",
    description: "Adds View Avatar and View Banner buttons right on profiles (popout, full profile, DM side panel) and Icon and Banner buttons on a server's banner. Opens the full-size or animated image in Discord's viewer; right-click a button for server/main versions, the avatar decoration, copy link and open in browser.",
-   version: "1.4.5",
+   version: "1.5.0",
+   min_sunbird: "2027.01.02.0130",
    author: "Cindercord",
 )]
 impl Plugin for ProfileImages {

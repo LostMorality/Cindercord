@@ -3,10 +3,10 @@
 //! tens of MB, and building it held up startup by about 450 ms on a 358202
 //! phone, since the main thread waits on it in the loader's constructor.
 //!
-//! The results are keyed to the stamp of the file the library is mapped from:
-//! the library and the loader (with these locators) both ship in that APK, so
-//! every install locates again. Addresses are saved with the library's base and
-//! moved to the new one on load, since ASLR picks a fresh base each start.
+//! The results are keyed to the loader's version and the stamp of the file the
+//! library is mapped from, so every install and loader update locates again.
+//! Addresses are saved with the library's base and moved to the new one on
+//! load, since ASLR picks a fresh base each start.
 
 use std::{
    fs,

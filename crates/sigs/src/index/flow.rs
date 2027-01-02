@@ -312,6 +312,22 @@ struct Facts {
 const GONE: u64 = 1 << 32;
 
 impl Facts {
+   /// Drops the spills a write of `bytes` at `base + offset` lands on. A pair
+   /// of W registers writes eight bytes total. A spill immediately past them
+   /// survives, but a write to either half of the spill kills it.
+   fn overwrite(&mut self, sp: u8, (base, offset, bytes): (u8, isize, isize)) {
+      let apart = |slot: isize, offset: isize| slot + 8 <= offset || offset + bytes <= slot;
+      let mut spills = std::mem::take(&mut self.spills);
+      let in_frame = self.frame_slot(sp, base, offset);
+      spills.retain(|&(reg, slot, _)| {
+         (reg != base || apart(slot, offset))
+            && in_frame
+               .zip(self.frame_slot(sp, reg, slot))
+               .is_none_or(|(offset, slot)| apart(slot, offset))
+      });
+      self.spills = spills;
+   }
+
    /// Adds `other`'s facts, and tells whether any was new.
    fn merge(&mut self, other: &Self) -> bool {
       let counts = |facts: &Self| {
@@ -524,6 +540,19 @@ fn written(step: &Step, any: bool) -> Option<(u8, isize, isize)> {
    }
 }
 
+/// Whether the epilogue that began when `popped` was set still runs after `step`.
+const fn pops(sp: u8, step: &Step, popped: bool) -> bool {
+   match step.op {
+      Op::Offset {
+         reg,
+         base,
+         offset: 1..,
+      } if reg == sp && base == reg => true,
+      Op::Ret | Op::Jump(_) => false,
+      _ => popped && !jumps_away(step),
+   }
+}
+
 /// Goes over `steps` once and tells whether `incoming` learned anything. With
 /// no `incoming`, every step follows from the one laid out before it.
 fn follow_once(
@@ -536,6 +565,10 @@ fn follow_once(
    let any = incoming.is_some();
    let mut learned = false;
    let mut branched = false;
+   // Set from an arm64 epilogue's move of `sp` to its return, where a spill's
+   // offset holds one of the caller's registers. With `incoming`, the spills
+   // move with `sp` instead.
+   let mut popped = false;
    let mut now = Facts {
       elsewhere: u64::MAX,
       ..Facts::default()
@@ -552,7 +585,10 @@ fn follow_once(
          now.held.extend(new);
       }
       visit(step, &now.held);
-      let spills = now.reachable_spills(isa.sp());
+      let mut spills = now.reachable_spills(isa.sp());
+      if popped {
+         spills.to_mut().retain(|&(base, ..)| base != isa.sp());
+      }
       if let Some(incoming) = incoming.as_deref_mut() {
          incoming.lost |= now.loses(isa.sp(), step, &spills);
       }
@@ -580,19 +616,8 @@ fn follow_once(
             || !now.frames.iter().any(|held| held.0 == base)
       });
       spilled.extend(in_frame);
-      // A pair of W registers writes eight bytes total. A spill immediately
-      // past them survives, but a write to either half of the spill kills it.
-      if let Some((base, offset, bytes)) = written(step, any) {
-         let apart = |slot: isize, offset: isize| slot + 8 <= offset || offset + bytes <= slot;
-         let mut spills = std::mem::take(&mut now.spills);
-         let in_frame = now.frame_slot(isa.sp(), base, offset);
-         spills.retain(|&(reg, slot, _)| {
-            (reg != base || apart(slot, offset))
-               && in_frame
-                  .zip(now.frame_slot(isa.sp(), reg, slot))
-                  .is_none_or(|(offset, slot)| apart(slot, offset))
-         });
-         now.spills = spills;
+      if let Some(written) = written(step, any) {
+         now.overwrite(isa.sp(), written);
       }
       // A store through an index can land on any slot, or on none: what the
       // slots hold is no longer known, but on some path it is still there.
@@ -624,6 +649,7 @@ fn follow_once(
          now.dedup();
       }
       let Some(incoming) = incoming.as_deref_mut() else {
+         popped = pops(isa.sp(), step, popped);
          continue;
       };
       let away = jumps_away(step);
@@ -1245,4 +1271,31 @@ fn a_spill_whose_base_moves_by_an_unknown_amount_is_lost() {
    assert_eq!(held(&[0x48, 0xFF, 0xC3]), None);
    // mov rbx, rcx: rcx may have been a copy of it.
    assert_eq!(held(&[0x48, 0x89, 0xCB]), None);
+}
+
+#[test]
+fn an_epilogue_reloads_no_spill() {
+   use crate::index::test_image::{
+      BASE,
+      arm64,
+   };
+
+   let code = [
+      0xF900_0BE8, // str x8, [sp, #16]
+      0x9100_83FF, // add sp, sp, #32
+      0xF940_0BF3, // ldr x19, [sp, #16]
+      0xD65F_03C0, // ret
+      0xF940_0BF4, // ldr x20, [sp, #16]
+      0xD65F_03C0, // ret
+   ];
+   arm64(&code, |ix| {
+      let steps = ix.func(BASE).unwrap().steps();
+      let mut held = Vec::new();
+      follow(ix.isa, &steps, 8, |step, holds| {
+         if step.op == Op::Ret {
+            held.push([holds(19), holds(20)]);
+         }
+      });
+      assert_eq!(held, [[false, false], [false, true]]);
+   });
 }

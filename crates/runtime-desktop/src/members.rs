@@ -186,7 +186,8 @@ impl Place {
                redraw::invalidate_or_fallback(&[Target::Members, Target::Dms, Target::Profiles]);
             } else {
                let _ = redraw::invalidate(&[Target::Dms, Target::Profiles]);
-               crate::accessories::invalidate_discord_windows();
+               // Rows built from nodes are kept until Discord changes them.
+               crate::accessories::rebuild_rows();
             }
             #[cfg(not(any(x86_desktop, target_os = "macos")))]
             crate::accessories::invalidate_discord_windows();
@@ -328,18 +329,24 @@ impl Decorations {
          self.ensure_worker();
       }
       let moved = id.is_none() && self.moved();
-      if let Ok(mut map) = self.cache.write() {
+      let asked = self.cache.write().is_ok_and(|mut map| {
          match id {
             Some(id) => {
-               if let Some(shown) = map.get(id).map(|entry| entry.shown().to_vec()) {
-                  map.insert(id, CacheEntry::Stale(shown));
-               }
+               // A row on screen has asked for its decorations, so without an
+               // entry there is none to draw again.
+               let Some(shown) = map.get(id).map(|entry| entry.shown().to_vec()) else {
+                  return false;
+               };
+               map.insert(id, CacheEntry::Stale(shown));
             },
             None if moved => map.clear(),
             None => map.update_all(CacheEntry::expire),
          }
+         true
+      });
+      if asked {
+         self.place.redraw();
       }
-      self.place.redraw();
       if id.is_none() {
          // Rows Discord keeps as cached views only build again on a forced
          // redraw, so a decorator's setting change or restart would leave

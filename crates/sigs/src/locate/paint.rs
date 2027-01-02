@@ -2,6 +2,7 @@
 //! icon and a box into the scene. Each takes what a rule changes behind a
 //! pointer, so a hook can hand it a changed copy.
 
+#[cfg(x86_desktop)] use std::collections::BTreeSet;
 use std::collections::HashMap;
 
 use crate::{
@@ -10,6 +11,7 @@ use crate::{
       Func,
       Funcs,
       Index,
+      Isa,
       Native,
       Op,
       Reg,
@@ -21,12 +23,13 @@ use crate::{
    },
    layout,
    locate::{
+      element_places,
       kept,
       memory_operand,
-      element_places,
       passes_on,
       regs_of,
       stack_arg,
+      stack_arity,
    },
    only,
 };
@@ -100,8 +103,12 @@ impl QuadShape {
 /// Discord's own GPUI.
 const ATLAS: &[u8] = b"the atlas built no tile";
 
-/// How many steps into a painter its copies of the arguments are looked for.
-const HEAD: usize = 24;
+/// The most arguments `paint_svg` takes: the shared scene insertion passes it
+/// one more than the other painters.
+const SVG_ARGS: usize = 9;
+
+/// The argument `paint_svg` takes its path in.
+const PATH: usize = 2;
 
 /// Locates [`Paints`].
 ///
@@ -124,52 +131,12 @@ pub fn paints(ix: &Index<'_>) -> Found<Paints> {
       .and(&window)
       .into_iter()
       .filter_map(|image| {
-         let corners = subject(ix, &image.steps(), "paint_image's corners").ok()?;
+         let corners = image_corners(ix, &image).ok()?;
          Some((image, corners))
       })
       .collect::<Vec<_>>();
    let (image, corners) = crate::one("paint_image", &images)?;
-   let mut calls = image.calls();
-   calls.sort_unstable();
-   calls.dedup();
-   let found = calls
-      .into_iter()
-      .filter_map(|call| copies(ix, &ix.func(call).ok()?).filter(|copies| copies.len() >= 4))
-      .filter_map(|inserts| {
-         let glyph = window
-            .iter()
-            .copied()
-            .filter(|func| {
-               func.start != image.start
-                  && inserted(func, &inserts).len() == 2
-                  && kept(ix, func, ix.isa.int_arg(1, 2), HEAD)
-                  && kept(ix, func, ix.isa.int_arg(2, 2), HEAD)
-            })
-            .collect::<Vec<_>>();
-         Some((inserts, crate::one("paint_glyph", &glyph).ok()?))
-      })
-      .collect::<Vec<_>>();
-   let (painters, glyph, svg) = match found[..] {
-      [(ref inserts, glyph)] => {
-         let painters = inserts.callers();
-         let shared = inserted(&glyph, inserts);
-         let svg = painters
-            .iter()
-            .copied()
-            .filter(|func| func.start != glyph.start)
-            .filter(|func| matches!(inserted(func, inserts)[..], [one] if shared.contains(&one)))
-            .collect::<Vec<_>>();
-         let svg = crate::one("paint_svg", &svg)?;
-         (painters, glyph, svg)
-      },
-      [] => one_insert(ix, &image)?,
-      _ => {
-         return Err(format!(
-            "paint_image and paint_glyph share {} inserts",
-            found.len()
-         ));
-      },
-   };
+   let (glyph, svg, painters) = painters_for(ix, image, &window)?;
    let quads = painters
       .iter()
       .copied()
@@ -183,7 +150,8 @@ pub fn paints(ix: &Index<'_>) -> Found<Paints> {
       })
       .collect::<Vec<_>>();
    let (quad, quad_arg, shape) = crate::one("paint_quad", &quads)?;
-   for func in [&glyph, &image, &svg, &quad] {
+   passes_on(ix, &svg, SVG_ARGS.max(element_places(ix.isa)))?;
+   for func in [&glyph, &image, &quad] {
       passes_on(ix, func, element_places(ix.isa))?;
    }
    let subject = [
@@ -207,6 +175,108 @@ pub fn paints(ix: &Index<'_>) -> Found<Paints> {
    })
 }
 
+/// Windows builds from 2.0.101989 and Linux ones from 2.0.102204 share one
+/// scene insertion function across all primitives. The SVG painter is called
+/// from `elements/svg.rs` and uses two insertions. Glyphs are reached through
+/// `elements/text.rs` and use the same window content mask. Their colors are
+/// the only standalone 16-byte arguments. The quad is checked separately by
+/// its full shape.
+fn scene_painters<'ix>(
+   ix: &'ix Index<'ix>,
+   image: Func<'ix>,
+) -> Found<(Func<'ix>, Func<'ix>, Funcs<'ix>)> {
+   let svgs = ix
+      .source("elements/svg.rs")
+      .iter()
+      .flat_map(Func::calls)
+      .filter_map(|at| ix.func(at).ok())
+      .filter(|svg| stack_arity(ix, svg) == Some(9))
+      .filter(|svg| subject(ix, &svg.steps(), "SVG color") == Ok(7))
+      .map(|svg| svg.start)
+      .collect::<Vec<_>>();
+   let svg = ix.func(only(svgs, "SVG painter")?)?;
+   let mask = only(clips(ix, &svg), "SVG window mask")?;
+   let calls = svg.calls();
+   let image_calls = image.calls();
+   let shared = calls
+      .iter()
+      .copied()
+      .filter(|addr| {
+         image_calls.contains(addr) && calls.iter().filter(|&at| at == addr).count() == 2
+      })
+      .filter_map(|addr| ix.func(addr).ok())
+      .filter(|func| func.calls().len() >= 8)
+      .map(|func| func.start)
+      .collect::<Vec<_>>();
+   let insert = ix.func(only(shared, "shared scene insertion")?)?;
+   let text = ix.source("elements/text.rs");
+   let color = ix.isa.int_arg(3, 3);
+   let painters = insert
+      .callers()
+      .filter(|func| clips(ix, func).contains(&mask));
+   let glyphs = painters
+      .iter()
+      .copied()
+      .filter(|func| stack_arity(ix, func).is_none_or(|arity| arity == color + 1))
+      .filter(|func| subject(ix, &func.steps(), "glyph color") == Ok(color))
+      .filter(|func| {
+         func.callers().iter().any(|caller| {
+            caller
+               .callers()
+               .iter()
+               .any(|parent| text.iter().any(|t| t.start == parent.start))
+         })
+      })
+      .collect::<Vec<_>>();
+   Ok((crate::one("paint_glyph", &glyphs)?, svg, painters))
+}
+
+fn painters_for<'ix>(
+   ix: &'ix Index<'ix>,
+   image: Func<'ix>,
+   window: &Funcs<'ix>,
+) -> Found<(Func<'ix>, Func<'ix>, Funcs<'ix>)> {
+   const HEAD: usize = 24;
+   let mut calls = image.calls();
+   calls.sort_unstable();
+   calls.dedup();
+   let found = calls
+      .into_iter()
+      .filter_map(|call| copies(ix, &ix.func(call).ok()?).filter(|copies| copies.len() >= 4))
+      .filter_map(|inserts| {
+         let glyph = window
+            .iter()
+            .copied()
+            .filter(|func| {
+               func.start != image.start
+                  && inserted(func, &inserts).len() == 2
+                  && kept(ix, func, ix.isa.int_arg(1, 2), HEAD)
+                  && kept(ix, func, ix.isa.int_arg(2, 2), HEAD)
+            })
+            .collect::<Vec<_>>();
+         Some((inserts, crate::one("paint_glyph", &glyph).ok()?))
+      })
+      .collect::<Vec<_>>();
+   if found.is_empty() {
+      return scene_painters(ix, image);
+   }
+   let [(ref inserts, glyph)] = found[..] else {
+      return Err(format!(
+         "paint_image and paint_glyph share {} inserts",
+         found.len()
+      ));
+   };
+   let painters = inserts.callers();
+   let shared = inserted(&glyph, inserts);
+   let svg = painters
+      .iter()
+      .copied()
+      .filter(|func| func.start != glyph.start)
+      .filter(|func| matches!(inserted(func, inserts)[..], [one] if shared.contains(&one)))
+      .collect::<Vec<_>>();
+   Ok((glyph, crate::one("paint_svg", &svg)?, painters))
+}
+
 /// The arguments of `paint_image` needed to paint the picture again.
 #[cfg(x86_desktop)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -219,6 +289,17 @@ pub struct Picture {
    pub image:  usize,
 }
 
+/// How `paint_image` picks a frame of a picture.
+#[cfg(x86_desktop)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Frames {
+   /// Its argument with the number of the frame.
+   pub index: usize,
+   /// Where the picture keeps its frames, from its `Arc`: a `SmallVec` of one
+   /// inline, its capacity, then while that is over 1 a pointer and a length.
+   pub at:    usize,
+}
+
 /// The arguments of `paint_image`, at `image`.
 ///
 /// The flag is the one it reads a byte of, and of the two left beside the
@@ -226,13 +307,13 @@ pub struct Picture {
 /// through the frame number.
 #[cfg(x86_desktop)]
 pub fn picture(ix: &Index<'_>, image: usize) -> Found<Picture> {
-   let steps = ix.func(image)?.steps();
+   let image = ix.func(image)?;
+   let steps = image.steps();
    let bounds = (1..8)
       .filter(|&index| reads(ix, &steps, index) == (u16::MAX, true))
       .collect::<Vec<_>>();
    let bounds: [usize; 2] = bounds
       .try_into()
-      .or_else(|found| crossed(ix.isa, &steps).ok_or(found))
       .map_err(|found| format!("paint_image's bounds are arguments {found:?}"))?;
    let regs = regs_of(ix, &steps);
    let bytes = steps
@@ -256,14 +337,91 @@ pub fn picture(ix: &Index<'_>, image: usize) -> Found<Picture> {
       })
       .collect::<Vec<_>>();
    let gray = only(bytes, "paint_image's gray flag")?;
+   let corners = image_corners(ix, &image)?;
    let pictures = (1..gray)
-      .filter(|index| !bounds.contains(index))
-      .filter(|&index| !matches!(reads(ix, &steps, index), (0 | u16::MAX, false)))
+      .filter(|index| !bounds.contains(index) && *index != corners)
+      .filter(|&index| reads(ix, &steps, index) != (0, false))
       .collect::<Vec<_>>();
    Ok(Picture {
       gray,
       bounds,
       image: crate::one("paint_image's picture", &pictures)?,
+   })
+}
+
+/// The frames of the picture `paint_image`, at `image`, takes as `picture`
+/// says.
+///
+/// Its number is the one argument before the flag that it reads nothing
+/// through. They are kept at the one word it reads through the picture and
+/// tests for being over 1, as a `SmallVec`'s capacity is, with the two after it
+/// read too.
+#[cfg(x86_desktop)]
+pub fn frames(ix: &Index<'_>, image: usize, picture: &Picture) -> Found<Frames> {
+   let image = ix.func(image)?;
+   let steps = &image.steps()[..];
+   let corners = image_corners(ix, &image)?;
+   let numbers = (1..picture.gray)
+      .filter(|index| !picture.bounds.contains(index) && ![corners, picture.image].contains(index))
+      .filter(|&index| reads(ix, steps, index) == (0, false))
+      .collect::<Vec<_>>();
+   let index = picture.image;
+   let (mut read, mut tested) = (BTreeSet::new(), BTreeSet::new());
+   let mut through = |steps: &[Step], arg: Reg| {
+      let mut loaded = HashMap::<Reg, isize>::new();
+      flow::follow(ix.isa, steps, arg, |step, holds| {
+         match step.op {
+            Op::Cmp { reg, value: 1 | 2 } => tested.extend(loaded.get(&reg)),
+            Op::CmpMem {
+               base,
+               offset,
+               size: 8,
+               value: 1 | 2,
+            } if holds(base) => {
+               tested.insert(offset);
+            },
+            _ => {},
+         }
+         loaded.retain(|&reg, _| step.writes & 1 << reg == 0);
+         if let Op::Load {
+            reg,
+            base,
+            offset,
+            size: 8,
+         } = step.op
+            && holds(base)
+         {
+            read.insert(offset);
+            loaded.insert(reg, offset);
+         }
+      });
+   };
+   if let Some(arg) = ix.isa.arg(index) {
+      through(steps, arg);
+   } else {
+      let regs = regs_of(ix, steps);
+      for (at, step) in steps.iter().enumerate() {
+         if let Op::Load {
+            reg,
+            base,
+            offset,
+            size: 8,
+         } = step.op
+            && let Val::Stack(slot) = regs[at][usize::from(base)]
+            && stack_arg(ix, slot + offset) == Some(index)
+         {
+            through(&steps[at + 1..], reg);
+         }
+      }
+   }
+   let found = tested
+      .into_iter()
+      .filter(|at| read.contains(&(at + 8)) && read.contains(&(at + 16)))
+      .filter_map(|at| usize::try_from(at).ok())
+      .collect::<Vec<_>>();
+   Ok(Frames {
+      index: crate::one("paint_image's frame number", &numbers)?,
+      at:    crate::one("the picture's frames", &found)?,
    })
 }
 
@@ -407,26 +565,35 @@ fn reads_last_mask(ix: &Index<'_>, tail: &[Step], ptr: Reg, len: Reg) -> bool {
    }
 }
 
-/// The two `&Bounds` of `paint_image` where a function of its own works out
-/// what they share: the arguments its first call is handed after the place for
-/// the result.
-#[cfg(x86_desktop)]
-fn crossed(isa: crate::index::Isa, steps: &[Step]) -> Option<[usize; 2]> {
-   let call = steps.iter().find(|step| matches!(step.op, Op::Call(_)))?.at;
-   let handed = |to: usize| {
-      let to = isa.arg(to)?;
-      (1..8).find(|&index| {
-         let mut same = false;
-         if let Some(arg) = isa.arg(index) {
-            flow::follow(isa, steps, arg, |step, holds| {
-               same |= step.at == call && holds(to);
-            });
-         }
-         same
-      })
+/// On Windows 2.0.101989 a second path through the corner clamp appears
+/// after an early return. The fast path passes its corners to a helper
+/// which calls the clamp itself. Verify the two bounds, the forwarded
+/// 16-byte argument and the arity before using this shape.
+fn image_corners(ix: &Index<'_>, image: &Func<'_>) -> Found<usize> {
+   let steps = image.steps();
+   let corners = subject(ix, &steps, "paint_image's corners");
+   if corners.is_ok()
+      || !matches!(ix.isa, Isa::X86_64 { win64: true })
+      || stack_arity(ix, image) != Some(7)
+      || reads(ix, &steps, 3) != (0, false)
+      || !(1..=2).all(|index| reads(ix, &steps, index) == (u16::MAX, true))
+   {
+      return corners;
+   }
+   let (Some(arg), Some(next)) = (ix.isa.arg(3), ix.isa.arg(2)) else {
+      return corners;
    };
-   let found = [handed(1)?, handed(2)?];
-   (found[0] != found[1]).then_some(found)
+   let mut forwarded = false;
+   flow::follow(ix.isa, &steps, arg, |step, holds| {
+      if let Op::Call(target) = step.op
+         && holds(next)
+         && let Ok(helper) = ix.func(target)
+         && reads_through(ix, &helper.steps(), next, true) == (u16::MAX, false)
+      {
+         forwarded = true;
+      }
+   });
+   if forwarded { Ok(3) } else { corners }
 }
 
 /// The pointer a rule changes in a paint function: the one argument through
@@ -439,20 +606,13 @@ fn subject(ix: &Index<'_>, steps: &[Step], what: &str) -> Found<usize> {
    crate::one(what, &found)
 }
 
-/// The argument `paint_svg` takes its path in.
-const PATH: usize = 2;
-
-/// How many calls down an argument is followed: `paint_image` hands its corners
-/// to a shape builder, which hands them to the clamp that reads them.
-const HANDED: u8 = 3;
-
 /// What `steps` read through integer argument `index`: which of its first 16
 /// bytes, a bit each, and whether it leads to more than a color or corners:
 /// they read past those, or add its last two floats, the size of bounds, to
 /// others. Arguments past the registers are on the stack.
 fn reads(ix: &Index<'_>, steps: &[Step], index: usize) -> (u16, bool) {
    if let Some(arg) = ix.isa.arg(index) {
-      return reads_through(ix, steps, arg, HANDED);
+      return reads_through(ix, steps, arg, true);
    }
    let regs = regs_of(ix, steps);
    steps
@@ -472,19 +632,19 @@ fn reads(ix: &Index<'_>, steps: &[Step], index: usize) -> (u16, bool) {
             return None;
          };
          (stack_arg(ix, slot + offset) == Some(index))
-            .then(|| reads_through(ix, &steps[at + 1..], reg, HANDED))
+            .then(|| reads_through(ix, &steps[at + 1..], reg, true))
       })
       .fold((0, false), |(within, past), read| {
          (within | read.0, past || read.1)
       })
 }
 
-/// What `steps` read through `arg`, a register holding it, and the functions
-/// they hand it to, `deep` calls down.
-fn reads_through(ix: &Index<'_>, steps: &[Step], arg: Reg, deep: u8) -> (u16, bool) {
+/// What `steps` read through `arg`, a register holding it, and, when
+/// `callees`, a function they hand it to.
+fn reads_through(ix: &Index<'_>, steps: &[Step], arg: Reg, callees: bool) -> (u16, bool) {
    let (mut within, mut past, mut held) = (0u16, false, Held::default());
    flow::follow(ix.isa, steps, arg, |step, holds| {
-      if deep > 0
+      if callees
          && let Op::Call(callee) = step.op
          && let Ok(callee) = ix.func(callee)
       {
@@ -493,7 +653,7 @@ fn reads_through(ix: &Index<'_>, steps: &[Step], arg: Reg, deep: u8) -> (u16, bo
             .filter_map(|index| ix.isa.arg(index))
             .filter(|&arg| holds(arg))
          {
-            let (them, beyond) = reads_through(ix, &steps, arg, deep - 1);
+            let (them, beyond) = reads_through(ix, &steps, arg, false);
             within |= them;
             past |= beyond;
          }
@@ -522,9 +682,10 @@ fn reads_through(ix: &Index<'_>, steps: &[Step], arg: Reg, deep: u8) -> (u16, bo
             read(offset, size);
          }
          if let Float::Add { a, b, .. } = float {
-            past |= [a, b]
-               .iter()
-               .any(|&half| held.field(half, 8, holds) == Some(8));
+            past |= [a, b].iter().any(|&half| {
+               held.field(half, 8, holds) == Some(8)
+                  || matches!(held.field(half, 4, holds), Some(8 | 12))
+            });
          }
          held.apply(&float, holds);
       }
@@ -839,68 +1000,6 @@ impl Held {
    }
 }
 
-/// The painters around `image`, `paint_glyph` and `paint_svg`, for a scene that
-/// takes every primitive as one enum through a single function that is not a
-/// copy of anything.
-///
-/// That is the callee of `image` with a caller that takes a whole quad.
-/// `paint_glyph` keeps its font and glyph and reads nothing but a color.
-/// `paint_svg` is the one that reads a color past its bounds, its tile and its
-/// matrix.
-fn one_insert<'ix>(
-   ix: &'ix Index<'ix>,
-   image: &Func<'ix>,
-) -> Found<(Funcs<'ix>, Func<'ix>, Func<'ix>)> {
-   let mut calls = image.calls();
-   calls.sort_unstable();
-   calls.dedup();
-   let found = calls
-      .into_iter()
-      .filter_map(|call| {
-         let painters = ix.func(call).ok()?.callers();
-         let quad = |func: &Func<'_>| {
-            (1..4).any(|index| {
-               ix.isa
-                  .arg(index)
-                  .is_some_and(|arg| quad_shape(ix, func, arg).is_ok())
-            })
-         };
-         if !(4..64).contains(&painters.len()) || !painters.iter().any(quad) {
-            return None;
-         }
-         let (mut glyph, mut svg) = (Vec::new(), Vec::new());
-         for func in painters.iter().filter(|func| func.start != image.start) {
-            let steps = func.steps();
-            let seen = (1..8)
-               .map(|index| reads(ix, &steps, index))
-               .filter(|&read| read != (0, false))
-               .collect::<Vec<_>>();
-            if seen.iter().filter(|&&read| read == (u16::MAX, false)).count() != 1 {
-               continue;
-            }
-            if seen.len() == 1
-               && kept(ix, func, ix.isa.int_arg(1, 2), HEAD)
-               && kept(ix, func, ix.isa.int_arg(2, 2), HEAD)
-            {
-               glyph.push(*func);
-            } else if seen.iter().filter(|read| read.1).count() >= 3 {
-               svg.push(*func);
-            }
-         }
-         let glyph = crate::one("paint_glyph", &glyph).ok()?;
-         let svg = crate::one("paint_svg", &svg).ok()?;
-         Some((painters, glyph, svg))
-      })
-      .collect::<Vec<_>>();
-   match <[_; 1]>::try_from(found) {
-      Ok([found]) => Ok(found),
-      Err(found) => Err(format!(
-         "paint_image, paint_glyph and paint_svg share {} inserts",
-         found.len()
-      )),
-   }
-}
-
 /// The copies of `inserts` that `func` calls, each once.
 fn inserted(func: &Func<'_>, inserts: &Funcs<'_>) -> Vec<usize> {
    let mut calls = func.calls();
@@ -997,7 +1096,7 @@ pub(super) enum Operand {
 
 impl Float {
    /// `(base, offset, size)` of the memory it reads.
-   const fn read(&self) -> Option<(Reg, isize, usize)> {
+   pub(super) const fn read(&self) -> Option<(Reg, isize, usize)> {
       match *self {
          Self::Load(ref load) => Some((load.base, load.offset, load.regs.len() * load.size)),
          Self::Add { b, .. }
@@ -1050,7 +1149,7 @@ pub(super) fn float(ix: &Index<'_>, step: &Step) -> Option<Float> {
 fn arm64_float(word: u32) -> Option<Float> {
    let reg = |at: u32| ((word >> at) & 31) as Reg;
    let (dst, a, b) = (reg(0), Operand::Reg(reg(5)), Operand::Reg(reg(16)));
-   Some(if word & 0xFFE0_FC00 == 0x0E20_D400 {
+   Some(if matches!(word & 0xFFE0_FC00, 0x0E20_D400 | 0x1E20_2800) {
       Float::Add { dst, a, b }
    } else if word & 0xFFC0_F400 == 0x4F80_9000 {
       Float::Mul {
@@ -1137,7 +1236,7 @@ fn x86_float(ix: &Index<'_>, step: &Step) -> Option<Float> {
       (Mnemonic::Xorps | Mnemonic::Xorpd | Mnemonic::Pxor, Operand::Reg(dst), _) if a == b => {
          Float::Zero(dst)
       },
-      (Mnemonic::Addps, Operand::Reg(dst), Some(b)) => {
+      (Mnemonic::Addps | Mnemonic::Addss, Operand::Reg(dst), Some(b)) => {
          Float::Add {
             dst,
             a: Operand::Reg(dst),
@@ -1214,11 +1313,39 @@ const fn writes_float(word: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
-   use super::subject;
-   use crate::index::test_image::{
-      BASE,
-      arm64,
+   use super::{
+      reads,
+      subject,
    };
+   use crate::index::{
+      Index,
+      Isa,
+      test_image::{
+         BASE,
+         arm64,
+         macho,
+      },
+   };
+
+   #[test]
+   fn scalar_bounds_do_not_count_as_corners() {
+      // Read x and y and add width and height separately, beside a color.
+      let image = macho(
+         vec![
+            0xF3, 0x0F, 0x10, 0x02, // movss xmm0, [rdx]
+            0xF3, 0x0F, 0x10, 0x4A, 0x04, // movss xmm1, [rdx + 4]
+            0xF3, 0x0F, 0x58, 0x42, 0x08, // addss xmm0, [rdx + 8]
+            0xF3, 0x0F, 0x58, 0x4A, 0x0C, // addss xmm1, [rdx + 12]
+            0x41, 0x0F, 0x10, 0x10, // movups xmm2, [r8]
+            0xC3,
+         ],
+         &[1],
+      );
+      let ix = Index::new(&image, Isa::X86_64 { win64: true });
+      let steps = ix.func(BASE).expect("one painter").steps();
+      assert_eq!(reads(&ix, &steps, 1), (u16::MAX, true));
+      assert_eq!(subject(&ix, &steps, "color"), Ok(2));
+   }
 
    #[test]
    fn the_subject_is_the_one_color_or_corners() {

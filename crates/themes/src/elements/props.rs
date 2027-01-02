@@ -41,6 +41,9 @@ pub enum Prop {
    /// `background-position`, the shares of the picture's overflow that are left
    /// out before it.
    PicturePosition([f32; 2]),
+   /// A picture covering a container under its children: the file its `url()`
+   /// names, relative to the theme file.
+   BackgroundImage(String),
    TextColor(Color),
    /// The color of an icon Discord paints in its own blurple.
    BrandColor(Color),
@@ -469,6 +472,7 @@ pub(crate) fn declaration(name: &str, text: &str) -> Result<Vec<Prop>, String> {
       "background" | "background-color" => Prop::Background(color(one()?)?),
       "background-tint" => Prop::BackgroundTint(color(one()?)?),
       "background-over" => Prop::BackgroundOver(color(one()?)?),
+      "background-image" => Prop::BackgroundImage(url(text)?),
       "color" => Prop::TextColor(color(one()?)?),
       "brand-color" => Prop::BrandColor(color(one()?)?),
       "border-color" => Prop::BorderColor(color(one()?)?),
@@ -698,6 +702,16 @@ fn border(
    Some(read())
 }
 
+/// The file of a quoted `url()`.
+fn url(text: &str) -> Result<String, String> {
+   text
+      .strip_prefix("url(")
+      .and_then(|rest| rest.strip_suffix(')'))
+      .and_then(quoted)
+      .map(str::to_owned)
+      .ok_or_else(|| "background-image is one url(\"file\"), quoted".to_owned())
+}
+
 /// `gap` and `overflow` given an axis each, and their one-axis forms: `gap`'s
 /// rows then columns, `overflow`'s x then y.
 fn axes(name: &str, parts: &[&str]) -> Option<Result<Vec<Prop>, String>> {
@@ -838,6 +852,7 @@ pub(crate) const fn accepts(target: Target, block: Block, prop: &Prop) -> bool {
    use Prop::{
       AxisGap,
       Background,
+      BackgroundImage,
       BackgroundOver,
       BackgroundTint,
       BorderColor,
@@ -877,7 +892,8 @@ pub(crate) const fn accepts(target: Target, block: Block, prop: &Prop) -> bool {
       (Target::Div, _) => {
          match prop {
             Gradient(_) => two,
-            LetterSpacing(_) | Uppercase(_) | FontWeight(_) | Prop::Region(_) => {
+            LetterSpacing(_) | Uppercase(_) | FontWeight(_) | BackgroundImage(_)
+            | Prop::Region(_) => {
                matches!(block, Block::Set)
             },
             _ => {
@@ -1097,6 +1113,15 @@ mod tests {
    }
 
    #[test]
+   fn a_background_image_is_a_quoted_file() {
+      for text in ["url(\"pics/my sky.jpg\")", "url('pics/my sky.jpg')"] {
+         assert_eq!(declaration("background-image", text).expect(text), vec![
+            Prop::BackgroundImage("pics/my sky.jpg".to_owned())
+         ]);
+      }
+   }
+
+   #[test]
    fn what_a_declaration_cannot_say_is_refused_with_why() {
       for (name, text, why) in [
          ("font-family", "monospace", "in quotes"),
@@ -1114,6 +1139,8 @@ mod tests {
          ("border-left", "50% solid #333", "length in px"),
          ("width", "calc(100% - 4px)", "one unit"),
          ("opacity", "1px", "0 to 1"),
+         ("background-image", "url(sky.png)", "quoted"),
+         ("background-image", "none", "one url"),
          ("font-weight", "500px", "1 to 1000"),
          ("content", "attr(title)", "quoted line"),
          ("background", "rgb(1, 2)", "not a color"),

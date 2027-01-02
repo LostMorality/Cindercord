@@ -98,6 +98,7 @@ fn alerts(app: &App) -> Vec<Banner> {
          Banner {
             title: notice.args["title"].as_str().unwrap().to_owned(),
             body:  notice.args["body"].as_str().unwrap().to_owned(),
+            link:  None,
          }
       })
       .collect()
@@ -127,6 +128,7 @@ scenario!(announces_a_quest_that_is_new_since_the_last_look, |app| {
    assert_eq!(alerts(app), [Banner {
       title: "New Quest Detected!".to_owned(),
       body:  "The WATCH A TRAILER Quest is now available.".to_owned(),
+      link:  None,
    }]);
 });
 
@@ -143,6 +145,7 @@ scenario!(announces_a_quest_once_it_completes, |app| {
    assert_eq!(alerts(app), [Banner {
       title: "Quest Completed!".to_owned(),
       body:  "The PLAY CHESS Quest has completed.".to_owned(),
+      link:  None,
    }]);
 });
 

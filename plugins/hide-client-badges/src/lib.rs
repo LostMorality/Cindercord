@@ -258,7 +258,8 @@ struct HideClientBadges;
    settings: Options,
    grants: [discord_write, surfaces],
    description: "Hides client mod badges (Vencord and Equicord donor, custom and contributor badges, other mods' badges and plugin badges) so profiles only show Discord's own badges.",
-   version: "0.1.5",
+   version: "0.2.0",
+   min_sunbird: "2027.01.02.0130",
    author: "Cindercord",
 )]
 impl Plugin for HideClientBadges {

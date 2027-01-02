@@ -1603,8 +1603,8 @@ struct EquicordToolbox;
    grants: [surfaces, plugins],
    platform: "desktop",
    description: "Adds a button next to the inbox button in the channel header that houses Equicord quick actions",
-   version: "1.3.1",
-   min_sunbird: "2026.12.24.0100",
+   version: "1.4.0",
+   min_sunbird: "2027.01.02.0130",
    author: "Cindercord",
 )]
 impl Plugin for EquicordToolbox {

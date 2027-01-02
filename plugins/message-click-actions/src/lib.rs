@@ -611,9 +611,9 @@ struct MessageClickActions;
    grants: [discord_write, http, rewrite, surfaces],
    settings: Options,
    description: "Customize click actions on messages.",
-   version: "1.0.1",
+   version: "1.1.0",
    author: "V, Key, ZcraftElite, omaw",
-   min_sunbird: "2026.12.24.1700",
+   min_sunbird: "2027.01.02.0130",
 )]
 impl Plugin for MessageClickActions {
    async fn init() -> Result<(), String> {

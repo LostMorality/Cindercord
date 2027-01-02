@@ -550,8 +550,8 @@ struct IgnoreActivities;
    description: "Ignore activities from showing up on your status ONLY. You can configure which \
                  ones are specifically ignored from the Registered Games and Activities tabs, or \
                  use the general settings below",
-   version: "1.0.0",
-   min_sunbird: "2026.12.19.2012",
+   version: "1.1.0",
+   min_sunbird: "2027.01.02.0130",
    author: "Nuckyz, Cookie",
 )]
 impl Plugin for IgnoreActivities {

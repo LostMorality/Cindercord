@@ -25,11 +25,17 @@ use sunbird::plugin::{
       Place,
    },
    ui::{
+      Action,
       Button,
       ButtonStyle,
+      Choice as Row,
       Component,
+      MenuAction,
+      MenuTarget,
       Mounted,
       Node,
+      add_attach_action,
+      current_place,
       mount,
       toast,
    },
@@ -40,6 +46,8 @@ use sunbird_sdk::{
    Slot,
    Surface,
 };
+
+const LABEL: &str = "Preview Message";
 
 /// The original's eye, 1.096 times larger.
 const EYE: &str = concat!(
@@ -53,11 +61,38 @@ const EYE: &str = concat!(
    r##"6.39 3.08Z"/></svg>"##,
 );
 
+#[derive(Clone, Copy, PartialEq, sunbird_sdk::Choice)]
+enum Shown {
+   #[choice(value = "bar", label = "In the chat bar")]
+   Bar,
+   #[choice(value = "menu", label = "In the + menu")]
+   Menu,
+   #[choice(value = "both", label = "In both")]
+   Both,
+}
+
+#[derive(sunbird_sdk::Settings)]
+struct Options {
+   #[setting(
+      key = "shown",
+      title = "Where Preview shows",
+      description = "The + menu takes it on Windows and Linux. Elsewhere it stays in the chat bar",
+      default = Shown::Bar
+   )]
+   shown: Shown,
+}
+
 #[derive(Default)]
 struct State {
    button:   Option<Node>,
    /// The button in the chat bar, only while there is something to preview.
    mounted:  Option<Mounted>,
+   /// The row in the `+` menu.
+   row:      Option<Action>,
+   /// Whether the chat bar is to have the button.
+   in_bar:   bool,
+   /// Whether the message box holds any text, as last told.
+   text:     bool,
    previews: Vec<LocalMessage>,
    _draft:   Option<Listener>,
 }
@@ -67,9 +102,9 @@ thread_local! {
 }
 
 /// Puts the button in the chat bar, or takes it out.
-fn show(on: bool) -> Result<(), String> {
+fn show() -> Result<(), String> {
    STATE.with_borrow_mut(|state| {
-      if !on {
+      if !(state.in_bar && state.text) {
          state.mounted = None;
       } else if state.mounted.is_none()
          && let Some(button) = &state.button
@@ -80,6 +115,52 @@ fn show(on: bool) -> Result<(), String> {
       }
       Ok(())
    })
+}
+
+/// Puts Preview where the user wants it, and in the chat bar where the client
+/// has no place for it in the `+` menu.
+fn arrange(shown: Shown) -> Result<(), String> {
+   STATE.with_borrow_mut(|state| {
+      // The one there now goes first, so none shows twice.
+      state.row = None;
+      if shown != Shown::Bar {
+         state.row = add_attach_action(0, &MenuAction {
+            row:         Row {
+               label:  LABEL.to_owned(),
+               // Menus draw Discord's own icons only.
+               icon:   Some(Icon::Mana("Eye".to_owned())),
+               danger: false,
+            },
+            priority:    0,
+            conditional: false,
+            children:    Vec::new(),
+         })
+         .ok();
+      }
+      state.in_bar = shown != Shown::Menu || state.row.is_none();
+   });
+   show()
+}
+
+/// Shows what is typed in the message box at `place` as the account's message.
+fn preview(place: Place) {
+   let user = current_user();
+   let Some(text) = place.channel.and_then(composer_text_in) else {
+      toast("No message box to preview");
+      return;
+   };
+   if text.trim().is_empty() {
+      toast("Nothing to preview yet");
+      return;
+   }
+   if current_user() != user {
+      return;
+   }
+   match show_local_as_self(place, &text) {
+      // Kept, as a preview goes once the plugin lets go of it.
+      Some(message) => STATE.with_borrow_mut(|state| state.previews.push(message)),
+      None => toast("Could not preview here"),
+   }
 }
 
 /// Whether the `draft` a composer event or call has holds any text.
@@ -93,9 +174,10 @@ struct PreviewMessage;
 
 #[sunbird_sdk::plugin(
    grants: [messages, surfaces],
+   settings: Options,
    description: "Lets you preview your message before sending it.",
-   version: "1.2.1",
-   min_sunbird: "2026.12.27.1610",
+   version: "1.2.2",
+   min_sunbird: "2027.01.02.0130",
    author: "DarkPhilosophy",
 )]
 impl Plugin for PreviewMessage {
@@ -103,7 +185,7 @@ impl Plugin for PreviewMessage {
       let button = Node::create(
          0,
          &Component::Button(Button {
-            label:    "Preview Message".to_owned(),
+            label:    LABEL.to_owned(),
             icon:     Some(Icon::Svg(EYE.to_owned())),
             style:    ButtonStyle::Icon,
             active:   false,
@@ -113,41 +195,41 @@ impl Plugin for PreviewMessage {
       let composer = Surface::Composer.name();
       let draft = listen(0, composer, ComposerKind::DraftChanged.name(), "null").ok();
       // Where the client tells no drafts, the button always shows.
-      let shown = draft.is_none()
+      let text = draft.is_none()
          || call(composer, ComposerOp::GetDraft.name(), "{}").is_ok_and(|draft| has_text(&draft));
       STATE.with_borrow_mut(|state| {
          state.button = Some(button);
          state._draft = draft;
+         state.text = text;
       });
-      show(shown)
+      arrange(Options::load().shown)
+   }
+
+   async fn setting_changed(_key: OptionsKey, options: Options) {
+      if let Err(why) = arrange(options.shown) {
+         toast(&why);
+      }
    }
 
    async fn surface_event(_tag: u32, _area: String, _kind: String, payload: String) {
-      if let Err(err) = show(has_text(&payload)) {
+      STATE.with_borrow_mut(|state| state.text = has_text(&payload));
+      if let Err(err) = show() {
          write(Level::Warn, &err);
       }
    }
 
+   async fn menu_action(_tag: u32, _child: Option<u32>, _target: MenuTarget, channel: u64) {
+      // Two message boxes on screen are a channel's and its thread's, in one
+      // server.
+      preview(Place {
+         channel: Some(channel),
+         ..current_place()
+      });
+   }
+
    async fn ui_event(_tag: u32, event: Event, place: Place) {
-      if !matches!(event, Event::Press) {
-         return;
-      }
-      let user = current_user();
-      let Some(text) = place.channel.and_then(composer_text_in) else {
-         toast("No message box to preview");
-         return;
-      };
-      if text.trim().is_empty() {
-         toast("Nothing to preview yet");
-         return;
-      }
-      if current_user() != user {
-         return;
-      }
-      match show_local_as_self(place, &text) {
-         // Kept, as a preview goes once the plugin lets go of it.
-         Some(message) => STATE.with_borrow_mut(|state| state.previews.push(message)),
-         None => toast("Could not preview here"),
+      if matches!(event, Event::Press) {
+         preview(place);
       }
    }
 }

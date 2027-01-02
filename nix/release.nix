@@ -99,7 +99,15 @@ let
     release cargo.craneStable
       (
         cargo.common
-        // cargo.windows arch (cargo.crtStatic ++ [ (remap cargo.common.cargoVendorDir) ])
+        // cargo.windows arch (
+          cargo.crtStatic
+          ++ [
+            (remap cargo.common.cargoVendorDir)
+            # rustc always asks for a PDB. Nothing ships it, and its id in the DLL hashes the random
+            # names of rustc's temporary folders, so no two builds matched.
+            "-Clink-arg=/DEBUG:NONE"
+          ]
+        )
         // {
           pname = "sunbird-windows-${arch}";
           cargoExtraArgs = "--locked ${members.flags cargo.windowsApps}";

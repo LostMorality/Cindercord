@@ -119,8 +119,8 @@ struct TextReplace;
 #[sunbird_sdk::plugin(
    grants: [messages, http, files, gateway, surfaces],
    description: "Replace text in your messages. You can find pre-made rules in the #textreplace-rules channel in Vencord's Server",
-   version: "1.0.1",
-   min_sunbird: "2026.12.24.0100",
+   version: "1.0.2",
+   min_sunbird: "2027.01.02.0130",
    author: "amaanq",
 )]
 impl Plugin for TextReplace {

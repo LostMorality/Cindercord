@@ -25,6 +25,7 @@ mod database;
 pub mod dropped;
 pub mod files;
 pub mod imports;
+mod ipc;
 pub mod json;
 pub mod pages;
 pub mod picks;
@@ -35,6 +36,8 @@ pub mod session;
 pub mod sockets;
 pub mod surfaces;
 pub mod tabs;
+
+pub(crate) use bindings::sunbird::plugin::ipc as ipc_types;
 
 use std::{
    borrow::Cow,
@@ -150,6 +153,7 @@ pub enum WasmError {
 #[derive(Clone, Debug, Default, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct Manifest {
+   id:          Option<String>,
    #[serde(default)]
    platform:    PluginPlatform,
    description: Option<String>,
@@ -180,6 +184,7 @@ const GRANTED: &[(&str, Option<Permission>)] = &[
    ("secrets", None),
    ("settings", None),
    ("ui", None),
+   ("notifications", None),
    ("tweaks", None),
    ("appearance", None),
    ("sounds", None),
@@ -192,8 +197,10 @@ const GRANTED: &[(&str, Option<Permission>)] = &[
    ("discord", Some(Permission::DiscordRead)),
    ("discord-write", Some(Permission::DiscordWrite)),
    ("http", Some(Permission::Http)),
+   ("links", Some(Permission::Links)),
    ("database", Some(Permission::Database)),
    ("files", Some(Permission::Files)),
+   ("file-picker", Some(Permission::FilePicker)),
    ("messages", Some(Permission::Messages)),
    ("native", Some(Permission::Native)),
    ("apps", Some(Permission::Http)),
@@ -204,6 +211,7 @@ const GRANTED: &[(&str, Option<Permission>)] = &[
    ("global-shortcuts", Some(Permission::GlobalShortcuts)),
    ("dropped-files", Some(Permission::DroppedFiles)),
    ("local-sockets", Some(Permission::LocalSockets)),
+   ("ipc", Some(Permission::Ipc)),
    ("lifecycle", None),
    ("settings-handler", None),
 ];
@@ -213,6 +221,8 @@ pub struct Guest {
    plugin:        Arc<Shared>,
    /// The session that owns this store, which registrations hold.
    session:       Weak<Session>,
+   /// Each run owns only the links it showed.
+   banner_owner:  Option<u64>,
    /// A fresh allocation per session. Taken before the stopping handler runs.
    secret_owner:  Option<Arc<str>>,
    table:         ResourceTable,
@@ -225,6 +235,7 @@ pub struct Guest {
    keys:          BTreeMap<String, imports::KeyHold>,
    gif_handler:   bool,
    voice_handler: bool,
+   ipc:           Option<crate::ipc::Member>,
    blocking:      bool,
    /// Time the guest has run since its tasks last all waited on the host,
    /// for the async budget. Time queued behind other plugins doesn't count.
@@ -331,6 +342,7 @@ pub struct Exports {
    surfaces:      Option<handlers::surfaces_handler::Guest>,
    dropped_files: Option<handlers::dropped_files_handler::Guest>,
    dm_list:       Option<handlers::dm_list_handler::Guest>,
+   ipc:           Option<handlers::ipc_handler::Guest>,
 }
 
 use bindings::exports::sunbird::plugin as handlers;
@@ -376,6 +388,7 @@ impl Exports {
          surfaces:      optional!(surfaces_handler),
          dropped_files: optional!(dropped_files_handler),
          dm_list:       optional!(dm_list_handler),
+         ipc:           optional!(ipc_handler),
       })
    }
 }
@@ -894,6 +907,7 @@ impl Host {
       let Choices { enabled, chosen } = choices;
       let requested = manifest.starts(enabled);
       let header = Header {
+         id:          manifest.id,
          platform:    manifest.platform,
          description: manifest.description,
          version:     manifest.version,
@@ -954,6 +968,7 @@ impl Host {
       let guest = Guest {
          plugin:   Arc::clone(&plugin.shared),
          session:  Arc::downgrade(&session),
+         banner_owner: None,
          secret_owner: Some(crate::secrets::owner(crate::update::Format::Wasm, &plugin.shared.name)),
          table:    ResourceTable::new(),
          applying: Vec::new(),
@@ -962,6 +977,7 @@ impl Host {
          keys:     BTreeMap::new(),
          gif_handler:   false,
          voice_handler: false,
+         ipc:      None,
          blocking: false,
          burst:    Duration::ZERO,
          cpu_at:   Duration::ZERO,
@@ -988,6 +1004,19 @@ impl Host {
             return;
          },
       };
+      if plugin.shared.permissions.allows(Permission::Ipc) {
+         let to = Arc::downgrade(&session);
+         let id = plugin.header.id.as_deref();
+         match crate::ipc::Member::join(&plugin.shared.name, id, move |_, delivery| {
+            ipc::deliver(&to, delivery);
+         }) {
+            Ok(member) => store.data_mut().ipc = Some(member),
+            Err(err) => {
+               plugin.fail_start(token, err.to_string());
+               return;
+            },
+         }
+      }
       {
          let mut state = lock(&plugin.state);
          let Lifecycle::Starting { token: now, traps } = *state else {
@@ -1840,7 +1869,7 @@ mod platform_tests {
       let http = BTreeSet::from([Permission::Http]);
       let files = BTreeSet::from([Permission::Files]);
       assert_eq!(files_grants(["save", "open", "show-picture", "picked-file"]), http);
-      assert_eq!(files_grants(["save-as", "new-folder", "[method]file.write"]), files);
+      assert_eq!(files_grants(["save-as", "save-to-downloads", "new-folder", "[method]file.write"]), files);
       assert_eq!(files_grants(["save", "save-as"]), &http | &files);
       assert!(files_grants([]).is_empty());
    }

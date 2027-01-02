@@ -636,9 +636,9 @@ struct UserVoiceShow;
    platform: "desktop",
    grants: [gateway, surfaces],
    description: "Shows an indicator when a user is in a Voice Channel",
-   version: "1.0.1",
+   version: "1.1.0",
    author: "Nuckyz, LordElias, omaw",
-   min_sunbird: "2026.12.25.1200",
+   min_sunbird: "2027.01.02.0130",
    tags: Hook,
    settings: Options,
 )]

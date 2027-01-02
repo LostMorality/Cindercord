@@ -297,8 +297,10 @@ case \${SUNBIRD_CHANNEL:-} in
    *) echo "Ignoring SUNBIRD_CHANNEL=\$SUNBIRD_CHANNEL, which is neither stable nor prerelease." >&2 ;;
 esac
 unset SUNBIRD_CHANNEL
-base=\$site
-[ "\$channel" = prerelease ] && base=\$site/prerelease
+host=\$site
+path=
+[ "\$channel" = prerelease ] && path=/prerelease
+base=\$host\$path
 # Prerelease loaders carry -pre. in their version, so a loader from the other
 # channel is replaced even with updates off.
 case \$(cat "\$home/version" 2>/dev/null) in
@@ -308,8 +310,24 @@ esac
 manifest= version= kept=
 if [ "\${1:-}" = --update ] || [ ! -f "\$home/libphoenix.so" ] || [ "\$have" != "\$channel" ] ||
    ! grep -qx 'auto_update=false' "\$conf" 2>/dev/null; then
-   manifest=\$(fetch --max-time 5 "\$base/version.json")
-   version=\$(printf '%s\\n' "\$manifest" | sed -n 's/.*"loader": *"\([^"]*\)".*/\1/p')
+   read_manifest() {
+      manifest=\$(fetch --max-time 5 "\$base/version.json")
+      version=\$(printf '%s\\n' "\$manifest" | sed -n 's/.*"loader": *"\([^"]*\)".*/\1/p')
+   }
+   read_manifest
+   # The same files on GitHub Pages' own host (sunbird-tools/mirror), for a
+   # network whose DNS or web filter blocks the site. The mirror can lag behind,
+   # so it never brings back an older loader.
+   if [ -z "\$version" ] && [ "\$site" = https://assets.sunbird.tools ]; then
+      host=https://sunbird-tools.github.io/mirror
+      base=\$host\$path
+      read_manifest
+      installed=\$(cat "\$home/version" 2>/dev/null)
+      if [ -n "\$version" ] && [ -f "\$home/libphoenix.so" ] && [ "\$have" = "\$channel" ] &&
+         older "\${version%%-*}" "\${installed%%-*}"; then
+         manifest= version= kept=1
+      fi
+   fi
 fi
 # A changed installer on the site rewrites this launcher, and the new one
 # carries on with this start. Any failure keeps this one.
@@ -374,7 +392,7 @@ case \$old in
          *[!A-Za-z0-9.-]*) ;;
          *)
             version=\${rest%% *} want=\${rest#* }
-            from=\$site/loaders/\$release/\$loader
+            from=\$host/loaders/\$release/\$loader
             ;;
       esac
       ;;

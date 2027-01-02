@@ -990,8 +990,8 @@ struct CommandPalette;
    platform: "desktop",
    grants: [gateway, discord_write, files, http, plugins, surfaces],
    description: "Raycast style command palette for running actions anywhere in Discord",
-   version: "1.0.1",
-   min_sunbird: "2026.12.25.1200",
+   version: "1.1.0",
+   min_sunbird: "2027.01.02.0130",
    author: "justjxke",
    settings: Options,
 )]

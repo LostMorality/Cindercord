@@ -162,6 +162,18 @@ struct Joined {
    since:   u64,
 }
 
+/// Discord can send the voice server before or after the joining state.
+/// A much later server change cannot confirm an old mute.
+const JOIN_MS: u64 = 10_000;
+
+struct Call {
+   /// None while in no call.
+   channel: Option<u64>,
+   since:   u64,
+   /// Guild or private channel still waiting for join confirmation.
+   waiting: Option<u64>,
+}
+
 #[derive(Default)]
 struct State {
    hooks:      Vec<Subscription>,
@@ -171,9 +183,12 @@ struct State {
    /// Each signed-in account's READY session. A voice state for another
    /// session is another device's call.
    sessions:   HashMap<u64, String>,
-   /// Active call `(channel, started)` per logged-in account.
-   calls:      HashMap<u64, (u64, u64)>,
-   /// Generation of the running tick loop, incremented when the shown call changes.
+   /// The last known call per logged-in account.
+   calls:      HashMap<u64, Call>,
+   /// Servers that arrived first, keyed by guild or private channel.
+   servers:    HashMap<u64, u64>,
+   /// Generation of the running tick loop, incremented when the shown call
+   /// changes.
    tick:       u64,
 
    joined:    HashMap<u64, Joined>,
@@ -385,7 +400,8 @@ fn sync_display(state: &mut State) -> Option<(u64, u64)> {
    state.tick += 1;
    let started = active_user(state)
       .and_then(|me| state.calls.get(&me))
-      .map(|&(_, started)| started);
+      .filter(|call| call.channel.is_some() && call.waiting.is_none())
+      .map(|call| call.since);
    if let Some(since) = started {
       Some((state.tick, since))
    } else {
@@ -396,15 +412,19 @@ fn sync_display(state: &mut State) -> Option<(u64, u64)> {
    }
 }
 
+fn id(json: &Value, field: &str) -> Option<u64> {
+   json.get(field)?.unsigned()
+}
+
 /// Updates one voice state entry and returns `(tick, since)` if the shown
 /// timer should start or restart.
-fn update_voice(state: &mut State, entry: &Value) -> Option<(u64, u64)> {
-   let user = entry.get("user_id").and_then(|id| id.unsigned())?;
+fn update_voice(state: &mut State, entry: &Value, guild: Option<u64>) -> Option<(u64, u64)> {
+   let user = id(entry, "user_id")?;
    let front = active_user(state);
    if Some(user) != front && !state.sessions.contains_key(&user) {
       return None;
    }
-   let channel = entry.get("channel_id").and_then(|id| id.unsigned());
+   let channel = id(entry, "channel_id");
    let session = entry.get("session_id").and_then(|id| id.text());
    // You have one voice state, so a call another device took ends this one.
    let known = state.sessions.get(&user);
@@ -415,21 +435,44 @@ fn update_voice(state: &mut State, entry: &Value) -> Option<(u64, u64)> {
    } else {
       channel
    };
-   if channel == state.calls.get(&user).map(|&(ch, _)| ch) {
+   let before = state.calls.get(&user);
+   if before.is_some_and(|call| call.channel == channel) {
       return None;
    }
-   match channel {
-      Some(ch) => {
-         state.calls.insert(user, (ch, now()));
-      },
-      None => {
-         state.calls.remove(&user);
-      },
-   }
+   // The first state seen can be a mute in a call that already ran.
+   let since = now();
+   let waiting = guild.or(channel).filter(|place| {
+      before.is_none()
+         && channel.is_some()
+         && state
+            .servers
+            .remove(place)
+            .is_none_or(|at| since.abs_diff(at) >= JOIN_MS)
+   });
+   state.calls.insert(user, Call {
+      channel,
+      since,
+      waiting,
+   });
    if Some(user) != front {
       return None;
    }
    sync_display(state)
+}
+
+fn joined(state: &mut State, place: u64) -> Option<(u64, u64)> {
+   let at = now();
+   if let Some(call) = state
+      .calls
+      .values_mut()
+      .find(|call| call.waiting == Some(place) && at.abs_diff(call.since) < JOIN_MS)
+   {
+      call.waiting = None;
+      return sync_display(state);
+   }
+   state.servers.retain(|_, time| at.abs_diff(*time) < JOIN_MS);
+   state.servers.insert(place, at);
+   None
 }
 
 async fn run_timer(tick: u64, since: u64) {
@@ -452,8 +495,8 @@ struct CallTimer;
    platform: "desktop",
    grants: [gateway, surfaces],
    description: "Add call timers for all users in voice channels and in the connection status.",
-   version: "0.5.0",
-   min_sunbird: "2026.12.25.2000",
+   version: "0.5.1",
+   min_sunbird: "2027.01.02.0130",
    author: "pieter0101",
    settings: Options,
    tags: Hook,
@@ -482,6 +525,7 @@ impl Plugin for CallTimer {
          Event::GuildCreate,
          Event::GuildDelete,
          Event::VoiceStateUpdateBatch,
+         Event::VoiceServerUpdate,
          Event::PassiveUpdateV2,
          Event::CallDelete,
       ] {
@@ -622,13 +666,15 @@ impl Plugin for CallTimer {
       let one = event == Event::VoiceStateUpdate.name();
       let batch = event == Event::VoiceStateUpdateBatch.name();
       let next = STATE.with_borrow_mut(|state| {
+         let guild = id(&json, "guild_id");
+         if event == Event::VoiceServerUpdate.name() {
+            return joined(state, guild.or_else(|| id(&json, "channel_id"))?);
+         }
          if one {
             person(state, &json);
-            return update_voice(state, &json);
+            return update_voice(state, &json, guild);
          }
-         let passive = (event == Event::PassiveUpdateV2.name())
-            .then(|| json.get("guild_id").and_then(|id| id.unsigned()))
-            .flatten();
+         let passive = guild.filter(|_| event == Event::PassiveUpdateV2.name());
          list(state, passive);
          connections(state, &json);
          redraw(state, None, None);
@@ -638,15 +684,17 @@ impl Plugin for CallTimer {
          let states = json.get("voice_states").map_or_else(
             || {
                // Some batches are the list itself.
-               (json.kind() == Kind::Array)
-                  .then(|| json.items())
-                  .unwrap_or_default()
+               if json.kind() == Kind::Array {
+                  json.items()
+               } else {
+                  Vec::new()
+               }
             },
             |states| states.items(),
          );
          let mut next = None;
          for entry in states {
-            if let Some(found) = update_voice(state, &entry) {
+            if let Some(found) = update_voice(state, &entry, id(&entry, "guild_id").or(guild)) {
                next = Some(found);
             }
          }

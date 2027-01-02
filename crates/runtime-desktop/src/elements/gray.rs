@@ -28,13 +28,20 @@ use std::{
 };
 
 use phoenix_runtime::Decoration;
-use phoenix_sigs::locate::paint::Picture;
+use phoenix_sigs::locate::paint::{
+   Frames,
+   Picture,
+};
 
-use super::path::Stack;
+use super::{
+   INTS,
+   path::Stack,
+};
 
 static PICTURE: OnceLock<Picture> = OnceLock::new();
 /// Where a `Window` keeps the opacity of what it paints.
 static OPACITY: OnceLock<usize> = OnceLock::new();
+static FRAMES: OnceLock<Frames> = OnceLock::new();
 
 /// The most times a blurred picture is painted.
 const MOST: u16 = 48;
@@ -163,6 +170,22 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
       },
       Err(err) => log::warn!("blurred pictures: {err}"),
    }
+   match crate::located::PICTURE_FRAMES.get(ix) {
+      Ok(frames) => {
+         let _ = FRAMES.set(frames);
+      },
+      Err(err) => log::warn!("background GIFs: {err}, they stay at their first frame"),
+   }
+}
+
+/// The arguments of `paint_image`.
+pub fn picture() -> Option<&'static Picture> {
+   PICTURE.get()
+}
+
+/// How `paint_image` picks a frame, where that was found.
+pub fn frames() -> Option<&'static Frames> {
+   FRAMES.get()
 }
 
 pub fn supported() -> bool {
@@ -185,7 +208,7 @@ pub fn wanted() -> bool {
 ///
 /// # Safety
 /// `x` are the arguments of Discord's call of `paint_image`.
-pub unsafe fn paint(stack: Stack<'_>, x: &mut [usize; super::PLACES]) {
+pub unsafe fn paint(stack: Stack<'_>, x: &mut [usize; INTS]) {
    let Some(picture) = PICTURE.get() else {
       return;
    };

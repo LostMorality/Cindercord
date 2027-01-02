@@ -20,7 +20,7 @@ use crate::{
 
 const ORIGINS: [&str; 2] = [
    "https://plugins.sunbird.tools",
-   "https://sunbird-tools.github.io/plugins",
+   "https://sunbird-tools.github.io/mirror/registry",
 ];
 
 #[derive(Deserialize)]

@@ -13,16 +13,22 @@ fn timer(app: &App, spot: Decoration, user: u64) -> Option<(String, Option<Strin
    Some((piece.text.clone(), piece.detail.tooltip.clone()))
 }
 
-fn join(app: &App, user: u64, channel: Option<u64>) {
+fn moves(app: &App, user: u64, channel: Option<u64>) {
    app.change(Change::Voice { user, channel });
 }
 
-scenario!(times_a_call_from_when_i_join, |app| {
-   app.change(Change::SignedIn);
+/// Discord answers a join with a voice state and a voice server.
+fn join(app: &App) {
    app.change(Change::Voice {
       user:    app.me(),
       channel: Some(500),
    });
+   app.gateway_json(Event::VoiceServerUpdate, r#"{"channel_id":"500"}"#);
+}
+
+scenario!(times_a_call_from_when_i_join, |app| {
+   app.change(Change::SignedIn);
+   join(app);
 
    assert_eq!(app.panel(), None);
    let timer = app.voice_status().expect("the timer is drawn");
@@ -32,10 +38,7 @@ scenario!(times_a_call_from_when_i_join, |app| {
 
 scenario!(clears_the_timer_when_i_leave, |app| {
    app.change(Change::SignedIn);
-   app.change(Change::Voice {
-      user:    app.me(),
-      channel: Some(500),
-   });
+   join(app);
    app.change(Change::Voice {
       user:    app.me(),
       channel: None,
@@ -62,10 +65,7 @@ scenario!(keeps_timing_after_another_account_sends_ready, |app| {
       Event::Ready,
       r#"{"user":{"id":"42"},"session_id":"other-account"}"#,
    );
-   app.change(Change::Voice {
-      user:    app.me(),
-      channel: Some(500),
-   });
+   join(app);
 
    let timer = app.voice_status().expect("the timer is drawn");
    assert!(timer.starts_with("00:0"), "{timer}");
@@ -83,7 +83,7 @@ scenario!(keeps_timing_after_another_account_sends_ready, |app| {
 scenario!(writes_the_time_out_when_asked, |app| {
    app.change(Change::SignedIn);
    app.setting("format").pick("human");
-   join(app, app.me(), Some(500));
+   join(app);
 
    let text = app.voice_status().expect("the timer is drawn");
    assert!(text.ends_with('s') && !text.contains(':'), "{text}");
@@ -92,8 +92,8 @@ scenario!(writes_the_time_out_when_asked, |app| {
 scenario!(times_everyone_in_voice_when_asked, |app| {
    let other = app.user().id();
    app.change(Change::SignedIn);
-   join(app, app.me(), Some(500));
-   join(app, other, Some(500));
+   join(app);
+   moves(app, other, Some(500));
    assert_eq!(timer(app, Decoration::VoiceUser, other), None);
 
    app.setting("allCallTimers").switch(true);
@@ -116,14 +116,14 @@ scenario!(times_everyone_in_voice_when_asked, |app| {
    let (text, _) = timer(app, Decoration::VoiceUser, other).expect("the timer is drawn");
    assert!(text.starts_with("00:0"), "{text}");
 
-   join(app, other, None);
+   moves(app, other, None);
    assert_eq!(timer(app, Decoration::VoiceUser, other), None);
 });
 
 scenario!(says_in_the_card_how_long_someone_is_connected, |app| {
    let other = app.user().id();
    app.change(Change::SignedIn);
-   join(app, other, Some(500));
+   moves(app, other, Some(500));
 
    let (text, _) = timer(app, Decoration::VoiceCard, other).expect("the time is drawn");
    assert!(text.starts_with("In voice for 00:0"), "{text}");
@@ -136,14 +136,43 @@ scenario!(times_a_call_in_a_card_where_the_status_takes_no_text, |app| {
    app.bare_voice();
    app.restart();
    app.change(Change::SignedIn);
-   join(app, app.user().id(), Some(500));
+   moves(app, app.user().id(), Some(500));
    assert_eq!(app.panel(), None);
 
-   join(app, app.me(), Some(500));
+   join(app);
    let panel = app.panel().expect("the timer is drawn");
    assert_eq!(panel.title, "In call");
    assert!(panel.subtitle.starts_with("00:0"), "{}", panel.subtitle);
 
-   join(app, app.me(), None);
+   moves(app, app.me(), None);
    assert_eq!(app.panel(), None);
+});
+
+scenario!(times_no_call_that_ran_before_it_was_on, |app| {
+   app.change(Change::SignedIn);
+   app.change(Change::VoiceMuted {
+      user:    app.me(),
+      channel: 500,
+   });
+   app.gateway_json(Event::VoiceServerUpdate, r#"{"guild_id":"7"}"#);
+   assert_eq!(app.voice_status(), None);
+
+   app.change(Change::Voice {
+      user:    app.me(),
+      channel: Some(501),
+   });
+   let timer = app.voice_status().expect("the next call has a time");
+   assert!(timer.starts_with("00:0"), "{timer}");
+});
+
+scenario!(times_a_join_whose_voice_server_came_first, |app| {
+   app.change(Change::SignedIn);
+   app.gateway_json(Event::VoiceServerUpdate, r#"{"channel_id":"500"}"#);
+   app.gateway_json(Event::VoiceServerUpdate, r#"{"guild_id":"7"}"#);
+   app.change(Change::Voice {
+      user:    app.me(),
+      channel: Some(500),
+   });
+   let timer = app.voice_status().expect("the timer is drawn");
+   assert!(timer.starts_with("00:0"), "{timer}");
 });

@@ -426,9 +426,9 @@ struct DraftNavigator;
    platform: "desktop",
    grants: [gateway, surfaces],
    description: "Search unsent drafts, preview their text, and jump to the channel.",
-   version: "1.0.2",
+   version: "1.1.0",
    author: "rot",
-   min_sunbird: "2026.12.25.1200",
+   min_sunbird: "2027.01.02.0130",
 )]
 impl Plugin for DraftNavigator {
    async fn init() -> Result<(), String> {

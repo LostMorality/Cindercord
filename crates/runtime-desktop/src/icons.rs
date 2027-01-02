@@ -59,6 +59,23 @@ static HELD: RwLock<Vec<(String, Arc<[u8]>)>> = RwLock::new(Vec::new());
 
 static ICONS: LazyLock<RwLock<Icons>> = LazyLock::new(|| RwLock::new(HashMap::new()));
 
+pub const IMAGES: &str = "sunbird/images/";
+/// A theme's background images by asset path.
+pub type ThemeImages = Vec<(String, Arc<[u8]>)>;
+
+static THEME_IMAGES: RwLock<ThemeImages> = RwLock::new(Vec::new());
+
+/// The asset path `bytes` have as a theme's image, named for its contents, as
+/// GPUI keeps the picture of a path it decoded once.
+pub fn image_path(bytes: &[u8]) -> String {
+   format!("{IMAGES}{:016x}", fnv1a(bytes))
+}
+
+/// Serves `images` at their [`image_path`]s, in place of the theme's before.
+pub fn set_images(images: ThemeImages) {
+   *THEME_IMAGES.write().unwrap_or_else(PoisonError::into_inner) = images;
+}
+
 /// Whether plugin icons can be loaded and drawn.
 pub fn ready() -> bool {
    ORIG_LOAD.get().is_some() && gpui::svg_ready()
@@ -389,17 +406,18 @@ unsafe extern "C" fn load_detour(sret: *mut Loaded, path: *const u8, len: usize)
          unsafe { sret.write(owned) };
          return sret;
       }
-      let copy = if bytes.starts_with(PREFIX.as_bytes()) {
-         Some(copy_icon as fn(&str) -> Option<Loaded>)
-      } else if bytes.starts_with(PICTURES.as_bytes()) {
-         Some(copy_picture as fn(&str) -> Option<Loaded>)
-      } else {
-         None
-      };
-      if let Some(copy) = copy
-         && let Some(path) = text
-         && let Some(owned) = copy(path)
-      {
+      let copy = text.and_then(|path| {
+         if path.starts_with(PREFIX) {
+            copy_icon(path)
+         } else if path.starts_with(PICTURES) {
+            copy_picture(path)
+         } else if path.starts_with(IMAGES) {
+            copy_image(path)
+         } else {
+            None
+         }
+      });
+      if let Some(owned) = copy {
          // SAFETY: `sret` is the loader's result slot.
          unsafe { sret.write(owned) };
          return sret;
@@ -441,6 +459,17 @@ fn copy_picture(path: &str) -> Option<Loaded> {
    to_host(&picture)
 }
 
+/// The theme's image at `path` in a fresh `Vec` from Discord's allocator.
+fn copy_image(path: &str) -> Option<Loaded> {
+   let bytes = THEME_IMAGES
+      .read()
+      .unwrap_or_else(PoisonError::into_inner)
+      .iter()
+      .find_map(|(known, bytes)| (known == path).then(|| Arc::clone(bytes)))?;
+   to_host(&bytes)
+}
+
+/// `bytes` in a fresh `Vec` from Discord's allocator.
 fn to_host(bytes: &[u8]) -> Option<Loaded> {
    let ptr = gpui::host_alloc(bytes.len().max(1), 1)?;
    // SAFETY: `ptr` holds `bytes.len()` fresh bytes.

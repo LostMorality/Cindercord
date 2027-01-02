@@ -869,7 +869,14 @@ fn ask_presences(page: &mut Page) {
       .copied()
       .filter(|user| page.checked.insert(*user))
       .collect::<Vec<_>>();
-   request_members(page.guild, &new, true);
+   for some in new.chunks(PEOPLE_ASKED) {
+      // Refused, as while Discord reconnects, so the next drawing asks again.
+      if request_members(page.guild, some, true).is_empty() {
+         for user in some {
+            page.checked.remove(user);
+         }
+      }
+   }
 }
 
 /// Asks Discord, once a tab, which of the people the open one misses are
@@ -1720,8 +1727,8 @@ struct ServerInfo;
    platform: "desktop",
    grants: [gateway, discord_read, surfaces],
    description: "Allows you to view info about a server",
-   version: "1.0.5",
-   min_sunbird: "2026.12.24.1700",
+   version: "1.1.0",
+   min_sunbird: "2027.01.02.0130",
    author: "V, Nuckyz, Z1xus",
    settings: Options,
 )]

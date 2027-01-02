@@ -16,12 +16,17 @@ use sunbird::plugin::{
       MessageFlags,
    },
    host::current_user,
+   log::{
+      Level,
+      write,
+   },
    types::Icon,
    ui::{
       Action,
       Choice,
       MenuSide,
       MessageAction,
+      UiError,
       add_message_action,
       toast,
    },
@@ -119,8 +124,8 @@ struct UnsuppressEmbeds;
 #[sunbird_sdk::plugin(
    grants: [discord_write, gateway],
    description: "Allows you to unsuppress embeds in messages",
-   version: "1.0.2",
-   min_sunbird: "2026.12.24.0100",
+   version: "1.0.3",
+   min_sunbird: "2027.01.02.0130",
    author: "hakuxyz, amaanq",
 )]
 impl Plugin for UnsuppressEmbeds {
@@ -128,7 +133,15 @@ impl Plugin for UnsuppressEmbeds {
       let mut actions = Vec::new();
       for tag in [SUPPRESS, UNSUPPRESS] {
          let action = add_message_action(tag, &row(tag)).map_err(|err| err.name())?;
-         let _ = action.place(MenuSide::Before, MenuRow::Delete.name());
+         // Phones have one place for it.
+         if let Err(err) = action.place(MenuSide::Before, MenuRow::Delete.name())
+            && err != UiError::NotOnThisPlatform
+         {
+            write(
+               Level::Warn,
+               &format!("unsuppress-embeds: a row stays last: {}", err.name()),
+            );
+         }
          actions.push(action);
       }
       ACTIONS.set(actions);

@@ -420,9 +420,9 @@ struct ShowConnections;
    settings: Options,
    grants: [discord_read, http, surfaces],
    description: "Show connected accounts in user popouts and the DM sidebar",
-   version: "1.0.1",
+   version: "1.1.0",
    author: "TheKodeToad",
-   min_sunbird: "2026.12.24.1700",
+   min_sunbird: "2027.01.02.0130",
 )]
 impl Plugin for ShowConnections {
    async fn init() -> Result<(), String> {

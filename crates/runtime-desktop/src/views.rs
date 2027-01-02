@@ -375,7 +375,8 @@ fn text_shape() -> Option<(usize, usize)> {
 
 /// Swaps each plain text among the children of the `Div` at `div` for what
 /// `with` makes of it, in a `Div` that `made` sees. A text one of Discord's
-/// own components holds counts, up to the next `Div`. How many were swapped.
+/// own components holds counts, up to the next `Div`, with an ID or without.
+/// How many were swapped.
 ///
 /// # Safety
 ///
@@ -426,7 +427,8 @@ impl Swap<'_> {
       if held == self.text {
          return usize::from(self.swap(item, data));
       }
-      if depth >= Self::DEEPEST {
+      // SAFETY: a live element.
+      if depth >= Self::DEEPEST || unsafe { named_div(item) }.is_some() {
          return 0;
       }
       // SAFETY: an element's vtable has the size of its allocation second.
@@ -902,7 +904,6 @@ pub unsafe fn root_div(out: *const RawAnyElement) -> Option<*mut u8> {
 /// # Safety
 ///
 /// `out` holds a live `AnyElement`.
-#[cfg(x86_desktop)]
 pub unsafe fn named_div(out: *const RawAnyElement) -> Option<*mut u8> {
    let (vtable, offset) = div_shape()?;
    // SAFETY: the caller's guarantee.
@@ -968,14 +969,53 @@ pub unsafe fn children<'a>(div: *mut u8) -> Option<&'a [RawAnyElement]> {
    (!div.is_null()).then(|| &*unsafe { items(div.add(layout.div.children)) })
 }
 
+/// Where each of `children` keeps its `Div`, if it is one, a `Stateful<Div>`
+/// included.
+pub fn places(children: &[RawAnyElement]) -> Option<Vec<usize>> {
+   let (_, offset) = div_shape()?;
+   let place = |child| words(child)[1].wrapping_add(offset);
+   Some(children.iter().map(place).collect())
+}
+
+/// Hides the children of the `Div` at `root` but the one at `kept`.
+///
+/// # Safety
+///
+/// `root` is a live `Div` no one else touches during the call.
+pub unsafe fn hide_beside(root: *mut u8, kept: usize) {
+   let Some(layout) = gpui::layout() else {
+      return;
+   };
+   // SAFETY: the caller's guarantee, at the decoded children offset.
+   let children = unsafe { items(root.add(layout.div.children)) };
+   for (index, item) in children.iter_mut().enumerate() {
+      if index != kept {
+         // SAFETY: each element is moved out and its holder written back.
+         unsafe { ptr::write(item, hide(ptr::read(item))) };
+      }
+   }
+}
+
+/// Swaps the children of the `Div`s at `a` and `b`. `None` before the layout is
+/// known, when it swaps nothing.
+///
+/// # Safety
+///
+/// `a` and `b` are two live `Div`s no one else touches during the call.
+pub unsafe fn swap_children(a: *mut u8, b: *mut u8) -> Option<()> {
+   // What `items` reads: two inline elements, then the capacity.
+   const SIZE: usize = 9 * 8;
+   let at = gpui::layout()?.div.children;
+   // SAFETY: the caller's `Div`s, at the decoded children offset.
+   unsafe { ptr::swap_nonoverlapping(a.add(at), b.add(at), SIZE) };
+   Some(())
+}
+
 /// Which of `children` holds the `Div` at `div` in its arena allocation, where
 /// a `Div` element keeps it: a `Stateful<Div>` is that `Div` and keeps it in
 /// the same place. A `Div` a component renders is in an allocation of its own.
 pub fn holding(children: &[RawAnyElement], div: *const u8) -> Option<usize> {
-   let (_, offset) = div_shape()?;
-   children
-      .iter()
-      .position(|child| words(child)[1].wrapping_add(offset) == div.addr())
+   places(children)?.iter().position(|&at| at == div.addr())
 }
 
 /// Puts `element` at `at` among `root`'s children, or last when it has fewer.
@@ -983,7 +1023,6 @@ pub fn holding(children: &[RawAnyElement], div: *const u8) -> Option<usize> {
 /// # Safety
 ///
 /// `root` is a live `Div` no one else touches during the call.
-#[cfg(x86_desktop)]
 pub unsafe fn insert(root: *mut u8, at: usize, mut element: RawAnyElement) {
    let Some(layout) = gpui::layout() else {
       return;

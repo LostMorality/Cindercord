@@ -780,9 +780,9 @@ struct ZipPreview;
    platform: "desktop",
    grants: [gateway, http, files, surfaces],
    description: "Previews ZIP contents inside file attachments.",
-   version: "1.0.0",
+   version: "1.1.0",
    author: "justjxke",
-   min_sunbird: "2026.12.25.1200",
+   min_sunbird: "2027.01.02.0130",
    tags: Hook,
 )]
 impl Plugin for ZipPreview {

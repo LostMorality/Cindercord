@@ -1,8 +1,9 @@
-//! `files` and `apps`.
+//! `file-picker`, `files` and `apps`.
 //!
 //! `files` saves into the user's Downloads folder, picks files, holds pictures
 //! in memory and writes exports, where only this host holds paths and open
-//! files. `apps` opens the app links Equicord's `OpenInApp` makes.
+//! files. `file-picker` reads a document picked on a phone. `apps` opens the
+//! app links Equicord's `OpenInApp` makes.
 
 use std::{
    fs::{
@@ -19,7 +20,13 @@ use std::{
       Path,
       PathBuf,
    },
-   sync::Arc,
+   sync::{
+      Arc,
+      atomic::{
+         AtomicBool,
+         Ordering,
+      },
+   },
    time::SystemTime,
 };
 
@@ -33,6 +40,11 @@ use crate::wasm::{
    Guest,
    bindings::sunbird::plugin::{
       apps,
+      commands,
+      file_picker::{
+         self,
+         PickError,
+      },
       files::{
          self,
          FileError as Error,
@@ -57,6 +69,34 @@ const MAX_COPIES: u32 = 9999;
 const MAX_PICTURE: usize = 16 * 1024 * 1024;
 /// Characters of a picker's title and of each extension it is given.
 const MAX_TITLE: usize = 64;
+
+/// Shared by the phone's picker and save confirmation, and by JS Save As.
+static ASKING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) struct Asking;
+
+impl Asking {
+   pub(crate) fn start() -> Option<Self> {
+      (!ASKING.swap(true, Ordering::AcqRel)).then(|| Self)
+   }
+
+   // A plugin can wait behind its own I/O without blocking other plugins' dialogs.
+   fn job<T, E>(busy: E, run: impl FnOnce() -> Result<T, E>) -> impl FnOnce() -> Result<T, E> {
+      move || {
+         let _asking = Self::start().ok_or(busy)?;
+         run()
+      }
+   }
+}
+
+impl Drop for Asking {
+   fn drop(&mut self) {
+      ASKING.store(false, Ordering::Release);
+   }
+}
+
+/// Phone transfers need copies on both sides of the bridge.
+pub const MOBILE_LIMIT: usize = 16 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct Folder(PathBuf);
@@ -192,6 +232,81 @@ pub fn save_bytes(suggested: &str, bytes: &[u8]) -> Result<Option<String>, &'sta
    })
 }
 
+// Neither line breaks nor directional overrides belong in a confirmation sheet.
+fn mobile_name(suggested: &str) -> Result<String, Error> {
+   if suggested.contains(|c| matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')) {
+      return Err(Error::InvalidName);
+   }
+   filename(suggested)
+}
+
+/// Only the leaf crosses the plugin boundary, even for an unusual document provider.
+pub(crate) fn pick(
+   plugin: &str,
+   active: &dyn Fn() -> bool,
+) -> Result<Option<crate::arguments::Attachment>, PickError> {
+   let platform = crate::platform().ok_or(PickError::NotOnThisPlatform)?;
+   let Some(mut file) = platform.pick_file(plugin, active).map_err(|why| match why {
+      crate::UiRefusal::NotOnThisPlatform => PickError::NotOnThisPlatform,
+      crate::UiRefusal::NotFoundInThisBuild => PickError::Dialog,
+      crate::UiRefusal::Failed => PickError::Unreadable,
+   })? else {
+      return Ok(None);
+   };
+   if file.bytes.len() > MOBILE_LIMIT {
+      return Err(PickError::Unreadable);
+   }
+   let leaf = file.filename.rsplit(['/', '\\']).next().unwrap_or_default();
+   file.filename = mobile_name(leaf).unwrap_or_else(|_| "file".to_owned());
+   Ok(Some(file))
+}
+
+/// Android creates a new Downloads entry only after confirmation.
+pub(crate) fn download(
+   plugin: &str,
+   suggested: &str,
+   data: &[u8],
+   active: &dyn Fn() -> bool,
+) -> Result<Option<String>, Error> {
+   let platform = crate::platform().ok_or(Error::NotOnThisPlatform)?;
+   let name = mobile_name(suggested)?;
+   platform.save_download(plugin, &name, data, active).map_err(|why| match why {
+      crate::UiRefusal::NotOnThisPlatform => Error::NotOnThisPlatform,
+      crate::UiRefusal::NotFoundInThisBuild => Error::Dialog,
+      crate::UiRefusal::Failed => Error::Disk,
+   })
+}
+
+async fn dialog<T, R: Send + 'static, E: Copy + Send + 'static>(
+   accessor: &Accessor<T, HasSelf<Guest>>,
+   busy: E,
+   run: impl FnOnce(&str, &dyn Fn() -> bool) -> Result<R, E> + Send + 'static,
+) -> Result<R, E> {
+   let session = accessor.with(|mut access| {
+      let guest = access.get();
+      (!guest.blocking).then(|| guest.session.clone())
+   }).ok_or(busy)?;
+   let plugin = owner(accessor);
+   let name = plugin.name.clone();
+   let job = Asking::job(busy, move || {
+      run(&name, &|| {
+         session.upgrade().is_some_and(|session| {
+            session.plugin.upgrade().and_then(|plugin| plugin.session())
+               .is_some_and(|current| Arc::ptr_eq(&current, &session))
+         })
+      })
+   });
+   off_thread(&plugin, job).await.ok_or(busy)?
+}
+
+impl file_picker::Host for Guest {}
+
+impl<T: Send> file_picker::HostWithStore<T> for HasSelf<Guest> {
+   async fn pick(accessor: &Accessor<T, Self>) -> Result<Option<commands::File>, PickError> {
+      Ok(dialog(accessor, PickError::Dialog, pick).await?.map(Into::into))
+   }
+}
+
 impl files::Host for Guest {
    fn show_picture(&mut self, bytes: Vec<u8>) -> Result<String, String> {
       if bytes.len() > MAX_PICTURE {
@@ -251,7 +366,7 @@ fn is_avif(bytes: &[u8]) -> bool {
 }
 
 /// The file the user picks, or `None` when they picked nothing.
-fn pick(title: &str, extensions: &[String]) -> Result<Option<files::PickedFile>, String> {
+fn open_file(title: &str, extensions: &[String]) -> Result<Option<files::PickedFile>, String> {
    let safe = |ext: &String| {
       !ext.is_empty() && ext.len() <= MAX_TITLE && ext.chars().all(|ch| ch.is_ascii_alphanumeric())
    };
@@ -265,7 +380,7 @@ fn pick(title: &str, extensions: &[String]) -> Result<Option<files::PickedFile>,
       .collect::<String>();
    let picked = crate::platform()
       .ok_or_else(|| "no client yet".to_owned())?
-      .pick_file(&title, extensions)
+      .open_file(&title, extensions)
       .map_err(|err| refusal(err).to_string())?;
    let Some(path) = picked else {
       return Ok(None);
@@ -359,9 +474,23 @@ impl<T: Send> files::HostWithStore<T> for HasSelf<Guest> {
       extensions: Vec<String>,
    ) -> Result<Option<files::PickedFile>, String> {
       let plugin = owner(accessor);
-      off_thread(&plugin, move || pick(&title, &extensions))
+      off_thread(&plugin, move || open_file(&title, &extensions))
          .await
          .ok_or_else(|| "no thread".to_owned())?
+   }
+
+   async fn save_to_downloads(
+      accessor: &Accessor<T, Self>,
+      suggested: String,
+      data: Vec<u8>,
+   ) -> Result<Option<String>, Error> {
+      // Reject before the I/O queue takes ownership of the buffer.
+      if data.len() > MOBILE_LIMIT {
+         return Err(Error::Disk);
+      }
+      dialog(accessor, Error::Dialog, move |name, active| {
+         download(name, &suggested, &data, active)
+      }).await
    }
 
    async fn save_as(
@@ -720,6 +849,28 @@ mod tests {
       assert!(!is_picture(b"\0\0\0\x14ftypmif1\0\0\0\0mif1avif"));
       assert!(!is_picture(b"\0\0\0\x14ftypisom\0\0\0\0mp42"));
       assert!(!is_picture(b"\0\0\0\x10ftyp"));
+   }
+
+   #[test]
+   fn queued_dialogs_only_hold_the_slot_while_running() {
+      let queued = Asking::job((), || {
+         assert!(Asking::start().is_none());
+         Ok(())
+      });
+      let first = Asking::start().unwrap();
+      let busy = Asking::job((), || Ok(()));
+      assert!(busy().is_err());
+      drop(first);
+      queued().unwrap();
+      assert!(Asking::start().is_some());
+   }
+
+   #[test]
+   fn mobile_filenames_cannot_change_the_prompt() {
+      for name in ["file\u{2028}Save", "file\u{202e}gnp.exe", "\u{2067}file"] {
+         assert!(matches!(mobile_name(name), Err(Error::InvalidName)));
+      }
+      assert_eq!(mobile_name("a\nb/c.📎").unwrap(), "a_b_c.📎");
    }
 
    #[test]

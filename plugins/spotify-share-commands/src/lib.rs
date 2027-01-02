@@ -131,9 +131,9 @@ struct SpotifyShareCommands;
    platform: "desktop",
    grants: [discord_read, gateway_send, http, messages],
    description: "Share your current Spotify track, album or artist via slash command (/track, /album, /artist)",
-   version: "1.0.0",
+   version: "1.1.0",
    author: "katlyn",
-   min_sunbird: "2026.12.24.1700",
+   min_sunbird: "2027.01.02.0130",
    tags: Share,
 )]
 impl Plugin for SpotifyShareCommands {

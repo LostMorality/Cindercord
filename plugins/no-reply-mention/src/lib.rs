@@ -29,6 +29,10 @@ use sunbird::plugin::{
       call,
       listen,
    },
+   tweaks::{
+      Held,
+      take,
+   },
    ui::{
       current_place,
       keys_held,
@@ -39,6 +43,7 @@ use sunbird_sdk::{
    ComposerKind,
    ComposerOp,
    Surface,
+   Tweak,
 };
 
 /// `listen`: the draft's changes and replies as they open.
@@ -118,6 +123,9 @@ struct State {
    open:      Option<u64>,
    /// The newest last.
    replies:   VecDeque<Reply>,
+   /// Discord's own switch, which has replies open with their ping off where
+   /// the client can't ask about each.
+   held:      Option<Held>,
    _hook:     Option<Interceptor>,
    _listener: Option<Listener>,
    _opening:  Option<Listener>,
@@ -287,8 +295,8 @@ struct NoReplyMention;
    grants: [discord_write, gateway, surfaces],
    settings: Options,
    description: "Disables reply pings by default",
-   version: "0.4.0",
-   min_sunbird: "2026.12.23.1730",
+   version: "0.4.1",
+   min_sunbird: "2027.01.02.0130",
    author: "amaanq",
 )]
 impl Plugin for NoReplyMention {
@@ -310,7 +318,6 @@ impl Plugin for NoReplyMention {
          );
       })
       .ok();
-      // Clients that can't ask have the ping set as the reply is sent.
       let opening = listen(
          REPLY,
          Surface::Composer.name(),
@@ -318,8 +325,14 @@ impl Plugin for NoReplyMention {
          "null",
       )
       .ok();
+      // Without the switch either, the ping comes off as the reply is sent.
+      let held = opening
+         .is_none()
+         .then(|| take(Tweak::RepliesWithoutPing.name()).ok())
+         .flatten();
       STATE.with_borrow_mut(|state| {
          state._opening = opening;
+         state.held = held;
          state._hook = Some(hook);
          state._listener = listener;
       });
@@ -344,28 +357,31 @@ impl Plugin for NoReplyMention {
          let Some(answered) = message.reply_to() else {
             continue;
          };
-         let (shift, wanted) = STATE.with_borrow(|state| {
+         let (held, shift, wanted) = STATE.with_borrow(|state| {
+            let held = state.held.is_some();
             let reply = state.replies.iter().find(|reply| reply.message == answered);
             reply.map_or_else(
                || {
                   let author = drawn_message(answered)
                      .and_then(|message| message.author())
                      .and_then(|author| author.id());
-                  (false, should_mention(&options, author, &[], false))
+                  (held, false, should_mention(&options, author, &[], false))
                },
                |reply| {
                   if reply.opened.is_some() {
-                     return (false, message.reply_ping());
+                     return (held, false, message.reply_ping());
                   }
                   let wanted =
                      should_mention(&options, Some(reply.author), &reply.roles, reply.shift);
-                  (reply.shift, wanted)
+                  (held, reply.shift, wanted)
                },
             )
          });
          // One that would ping but doesn't had its ping switched off by hand,
-         // unless Shift did that as the reply opened.
-         if message.reply_ping() != wanted && (!wanted || shift) {
+         // unless Shift did that as the reply opened. With Discord's own switch
+         // held all open without it, so a ping was switched on by hand.
+         let by_plugin = if held { wanted } else { !wanted || shift };
+         if message.reply_ping() != wanted && by_plugin {
             let _ = message.set_reply_ping(wanted);
          }
       }

@@ -16,6 +16,8 @@ use crate::{
       Native,
       Op,
       Reg,
+      Step,
+      Value,
       flow::{
          self,
          Val,
@@ -24,8 +26,10 @@ use crate::{
    locate::{
       fields,
       hosted::{
+         Call,
          Stored,
          anchored_calls,
+         calls_from,
          empty_vec,
          extent,
          inlined,
@@ -36,14 +40,8 @@ use crate::{
 };
 
 /// Slider ids Discord passes `Slider::new` as literals. 101056 dropped
-/// menu-saturation, and 2.0.101966 wrapped the crop zoom's slider.
-const ANCHORS: [&[u8]; 5] = [
-   b"menu-saturation",
-   b"image-crop-zoom",
-   b"checkpoint-volume",
-   b"soundboard-volume-slider",
-   b"app-voice-sensitivity",
-];
+/// menu-saturation.
+const ANCHORS: [&[u8]; 3] = [b"menu-saturation", b"image-crop-zoom", b"checkpoint-volume"];
 /// The tail of the state's type name (`leyline::slider::value::SliderState`
 /// on 100825), which the functions holding one name.
 const STATE: &[u8] = b"::SliderState";
@@ -81,9 +79,8 @@ pub struct Slider {
    /// text size slider sets as its marks carry the labels.
    pub no_bubble: usize,
    pub size:      usize,
-   /// `cx.new(sret, &mut App, &f32, &f32)`, a new `Entity<SliderState>`. The
-   /// range, step and value it picks are written over in place. Builds whose
-   /// closure captures one float don't read the second.
+   /// `cx.new(sret, &mut App, &f32)`, a new `Entity<SliderState>` at that
+   /// value. The range and step it picks are written over in place.
    pub state_new: usize,
    pub state:     StateLayout,
 }
@@ -116,20 +113,26 @@ pub fn slider(ix: &Index<'_>) -> Found<Option<Slider>> {
          Err(err) => misses.push(format!("{}: {err}", String::from_utf8_lossy(anchor))),
       }
    }
-   let new = match made {
-      Some(new) => new,
+   let candidates = match made {
+      Some(new) => vec![new],
       None if inlines => return Ok(None),
-      None => return Err(misses.join("; ")),
+      None => shared_candidates(ix),
    };
-   let (into_any, size) = fields::into_any(ix, "slider::Slider")?;
-   let built = extent(ix, new, 8)?;
-   if built > size {
-      return Err(format!(
-         "Slider::new fills {built:#x} of a {size:#x}-byte Slider"
-      ));
+   if candidates.is_empty() {
+      return Err(misses.join("; "));
    }
-   let marks = empty_vec(ix, new, MARK_ALIGN).or_else(|_| dangling(ix, new))?;
-   let (percent, no_bubble) = flags(ix, new)?;
+   let (into_any, size) = fields::into_any(ix, "slider::Slider")?;
+   let (new, marks, percent, no_bubble) = verified(candidates, |new| {
+      let built = extent(ix, new, 8)?;
+      if built > size {
+         return Err(format!(
+            "Slider::new fills {built:#x} of a {size:#x}-byte Slider"
+         ));
+      }
+      let marks = empty_vec(ix, new, MARK_ALIGN).or_else(|_| dangling(ix, new))?;
+      let (percent, no_bubble) = flags(ix, new)?;
+      Ok((new, marks, percent, no_bubble))
+   })?;
    let (state_new, state) = state_new(ix)?;
    Ok(Some(Slider {
       new,
@@ -150,12 +153,53 @@ fn new_at(ix: &Index<'_>, anchor: &[u8]) -> Found<Option<usize>> {
    if inlined(ix, &page, hit) {
       return Ok(None);
    }
-   let len = u64::try_from(anchor.len()).map_err(|err| err.to_string())?;
-   calls
-      .iter()
-      .find(|call| is_addr(call.args[0], hit) && call.args[1] == Val::Imm(len))
-      .map(|call| Some(call.callee))
+   constructors(calls, hit, anchor)
+      .next()
+      .map(Some)
       .ok_or_else(|| format!("{page:?} doesn't make a Slider"))
+}
+
+fn constructors(calls: Vec<Call>, hit: usize, anchor: &[u8]) -> impl Iterator<Item = usize> {
+   let len = Val::Imm(anchor.len() as u64);
+   calls
+      .into_iter()
+      .filter(move |call| is_addr(call.args[0], hit) && call.args[1] == len)
+      .map(|call| call.callee)
+}
+
+/// From 101989 the zoom and volume ids are on multiple pages. A call taking
+/// one of those ids may build another kind of control.
+fn shared_candidates(ix: &Index<'_>) -> Vec<usize> {
+   let mut candidates = Vec::new();
+   for anchor in ANCHORS {
+      for hit in ix.text(anchor) {
+         for page in ix.loaders(hit..hit + 1) {
+            if !inlined(ix, &page, hit)
+               && let Ok(calls) = calls_from(ix, &page, hit)
+            {
+               candidates.extend(constructors(calls, hit, anchor));
+            }
+         }
+      }
+   }
+   candidates
+}
+
+fn verified<T: Copy>(mut candidates: Vec<usize>, check: impl Fn(usize) -> Found<T>) -> Found<T> {
+   candidates.sort_unstable();
+   candidates.dedup();
+   let mut layouts = Vec::new();
+   let mut misses = Vec::new();
+   for new in candidates {
+      match check(new) {
+         Ok(layout) => layouts.push(layout),
+         Err(err) => misses.push(err),
+      }
+   }
+   if layouts.is_empty() && !misses.is_empty() {
+      return Err(misses.join("; "));
+   }
+   crate::one("Slider::new layout", &layouts)
 }
 
 /// `new`'s run of 8 `bool`s, zeroed but for the last, `percent`: the first
@@ -226,7 +270,8 @@ fn dangling(ix: &Index<'_>, new: usize) -> Found<usize> {
 /// The `cx.new` that makes a `SliderState` from nothing but a value, and the
 /// state's layout read off the `SliderState::new` it calls.
 fn state_new(ix: &Index<'_>) -> Found<(usize, StateLayout)> {
-   let (Some(app), Some(value)) = (ix.isa.slot_arg(0), ix.isa.slot_arg(1)) else {
+   let args = [0, 1, 2].map(|arg| ix.isa.slot_arg(arg));
+   let [Some(app), Some(value), Some(more)] = args else {
       return Err("no cx.new argument registers".to_owned());
    };
    // The name sits inside a longer literal, loaded from its start.
@@ -256,6 +301,7 @@ fn state_new(ix: &Index<'_>) -> Found<(usize, StateLayout)> {
          let steps = func.flat_steps();
          if !fields::bumps(ix, &steps[..steps.len().min(24)], app)
             || !reads_only_value(ix, &steps, value)
+            || takes(&steps, more)
          {
             return None;
          }
@@ -279,7 +325,7 @@ fn state_new(ix: &Index<'_>) -> Found<(usize, StateLayout)> {
 
 /// Whether `steps` read the pointer argument in `value` only at offset 0,
 /// the `&f32` a closure capturing nothing else gets.
-fn reads_only_value(ix: &Index<'_>, steps: &[crate::index::Step], value: Reg) -> bool {
+fn reads_only_value(ix: &Index<'_>, steps: &[Step], value: Reg) -> bool {
    let mut held = 1u32 << value;
    let mut reads = 0;
    for step in steps {
@@ -313,10 +359,23 @@ fn reads_only_value(ix: &Index<'_>, steps: &[crate::index::Step], value: Reg) ->
    reads == 1
 }
 
+/// Whether `steps` keep the argument in `reg` past their first call, as a
+/// closure capturing the range's end too keeps its second pointer.
+fn takes(steps: &[Step], reg: Reg) -> bool {
+   steps
+      .iter()
+      .take_while(|step| !flow::calls(step) && step.writes & 1 << reg == 0)
+      .any(|step| match step.op {
+         Op::Move { src, .. } => src == reg,
+         Op::Store { value, .. } => value == Value::Reg(reg),
+         _ => false,
+      })
+}
+
 /// `(base, offset)` of each 4-byte float field a step reads or writes,
 /// which `Op` leaves out: x86 `movss` and arm64 `ldr`, `str`, `ldur`, `stur`,
 /// `ldp` and `stp` of `s` registers.
-pub(crate) fn floats(ix: &Index<'_>, step: &crate::index::Step) -> Vec<(Reg, isize)> {
+pub(crate) fn floats(ix: &Index<'_>, step: &Step) -> Vec<(Reg, isize)> {
    use iced_x86::{
       Decoder,
       DecoderOptions,
@@ -421,4 +480,42 @@ fn layout(ix: &Index<'_>, func: usize) -> Option<StateLayout> {
       max,
       step,
    })
+}
+
+#[cfg(test)]
+mod tests {
+   use super::{
+      takes,
+      verified,
+   };
+   use crate::index::test_image::{
+      BASE,
+      arm64,
+   };
+
+   #[test]
+   fn an_argument_is_taken_only_as_the_caller_left_it() {
+      const BL: u32 = 0x9400_1000;
+      const RET: u32 = 0xD65F_03C0;
+      let third =
+         |words: &[u32]| arm64(words, |ix| takes(&ix.func(BASE).unwrap().flat_steps(), 2));
+      // `mov x21, x2`
+      assert!(third(&[0xAA02_03F5, BL, RET]));
+      assert!(!third(&[BL, 0xAA02_03F5, RET]));
+      // `mov x2, #-2` and `str x2, [sp]`, a frame's state on Windows.
+      assert!(!third(&[0x9280_0022, 0xF900_03E2, BL, RET]));
+   }
+
+   #[test]
+   fn only_one_distinct_constructor_may_pass_the_layout_checks() {
+      let check = |new| {
+         (new != 1)
+            .then_some(new)
+            .ok_or_else(|| "bad flags".to_owned())
+      };
+      assert_eq!(verified(vec![1, 2, 2], check), Ok(2));
+      assert!(verified(vec![2, 3], check).is_err());
+      assert!(verified(vec![1], check).is_err());
+      assert!(verified(Vec::new(), check).is_err());
+   }
 }

@@ -1,3 +1,4 @@
+use phoenix_runtime::MenuSide;
 use plugin_harness::{
    Change,
    Channel,
@@ -7,6 +8,7 @@ use plugin_harness::{
    DmSectionOrder,
    Event,
    Host,
+   Placement,
    User,
    scenario,
 };
@@ -113,6 +115,20 @@ scenario!(pins_and_unpins_dms_and_group_dms, |app| {
 
    assert!(user_pin(app, stranger).is_none());
    assert_eq!(user_rows(app, alice), ["Add Category"]);
+   let before = |row: &str| {
+      Some(Placement {
+         side: MenuSide::Before,
+         row:  row.to_owned(),
+      })
+   };
+   assert_eq!(
+      user_pin(app, alice).expect("a Pin DMs row").place(),
+      before("close-dm")
+   );
+   assert_eq!(
+      channel_pin(app, gdm).expect("a Pin DMs row").place(),
+      before("leave-group")
+   );
 
    create_cat(app, alice, "Best Friends", Some(0x00E7_4C3C));
    let layout = app.dm_list().unwrap();
@@ -283,12 +299,19 @@ scenario!(
       ] {
          app.pick(1);
          app.dm_section(DmSectionEvent::ContextMenu(id.clone()));
-         let secs = app.dm_list().unwrap().sections;
-         assert_eq!([&secs[0].id, &secs[1].id], expected);
+         app.wait_until("moving the category", |app| {
+            app.dm_list()
+               .unwrap()
+               .sections
+               .iter()
+               .map(|s| &s.id)
+               .eq(expected)
+         });
       }
 
       app.pick(0);
       app.dm_section(DmSectionEvent::ContextMenu(first_id));
+      app.wait_until("opening the category editor", plugin_harness::App::has_page);
       let edit = app.page();
       assert_eq!(edit.title(), "Edit Category");
       edit.type_text(0, "VIP");
@@ -300,8 +323,10 @@ scenario!(
 
       app.pick(2);
       app.dm_section(DmSectionEvent::ContextMenu(second_id));
+      app.wait_until("deleting the category", |app| {
+         app.toasts().iter().any(|t| t == "Category deleted")
+      });
       assert_eq!(section_names(app), ["VIP"]);
-      assert!(app.toasts().iter().any(|t| t == "Category deleted"));
    }
 );
 

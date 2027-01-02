@@ -53,6 +53,7 @@
 #[cfg(desktop_locators)] pub mod image;
 #[cfg(desktop_locators)] pub mod jump_flash;
 #[cfg(desktop_locators)] pub mod jump_gate;
+#[cfg(desktop_locators)] pub mod loop_video;
 #[cfg(desktop_locators)] pub mod macos;
 #[cfg(desktop_locators)] pub mod media_viewer;
 #[cfg(desktop_locators)] pub mod member_list;
@@ -119,6 +120,8 @@ pub mod gpui_layout;
 pub mod mana_theme;
 #[cfg(desktop_locators)]
 mod metallib;
+#[cfg(desktop_locators)]
+mod spirv;
 #[cfg(desktop_locators)]
 pub mod select;
 #[cfg(desktop_locators)]
@@ -233,6 +236,8 @@ pub mod connection_links;
 pub mod spell_words;
 #[cfg(desktop_locators)]
 pub mod audio;
+#[cfg(desktop_locators)]
+pub mod server_tag;
 #[cfg(desktop_locators)]
 pub mod settings_pages;
 
@@ -809,6 +814,14 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "edit box emoji",
+      families: DESKTOP,
+      run:      |ix| {
+         on_profiles_target(ix, || composer::edit_emoji(ix).map(|at| format!("{at:#x}")))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "composer insertion",
       families: DESKTOP,
       run:      |ix| gpui::composer_input::locate(ix).map(|found| format!("{found:x?}")),
@@ -1082,6 +1095,15 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "gif tab row",
+      families: DESKTOP,
+      run:      |ix| {
+         gif_picker::gif_tab_row(ix)
+            .map(|site| site.map_or_else(|| "no GIF tab".to_owned(), |site| format!("{site:#x}")))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "gif front page",
       families: DESKTOP,
       run:      |ix| gif_picker::gif_front_page(ix).and_then(|func| hookable(ix, func)),
@@ -1092,7 +1114,7 @@ pub const LOCATORS: &[Locator] = &[
       families: DESKTOP,
       run:      |ix| {
          let render = hookable(ix, gif_picker::gif_picker(ix)?.render)?;
-         let found = gif_picker::gif_search(ix)?;
+         let found = gif_picker::gif_search(ix, gif_picker::gif_front_page(ix)?)?;
          let changed = hookable(ix, found.query_changed)?;
          let spawn = hookable(ix, found.spawn)?;
          Ok(format!(
@@ -1483,6 +1505,16 @@ pub const LOCATORS: &[Locator] = &[
       name:     "status menu",
       families: DESKTOP,
       run:      |ix| on_profiles_target(ix, || menu::status_menu(ix).map(|found| format!("{found:#x}"))),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "attach menu",
+      families: DESKTOP,
+      run:      |ix| {
+         on_profiles_target(ix, || {
+            menu::attach_menu(ix).map(|found| format!("{found:#x}"))
+         })
+      },
    },
    #[cfg(desktop_locators)]
    Locator {
@@ -2088,6 +2120,18 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "workspace selection",
+      families: DESKTOP,
+      run:      |ix| {
+         if matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
+            selectable::workspace_selection(ix).map(|pair| format!("{pair:x?}"))
+         } else {
+            Ok("Windows x86-64 only".to_owned())
+         }
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "GPUI shortcuts",
       families: DESKTOP,
       run:      |ix| {
@@ -2440,15 +2484,27 @@ pub const LOCATORS: &[Locator] = &[
       families: DESKTOP,
       run:      |ix| {
          mana_theme::mana_theme(ix).and_then(|found| {
+            let raise_version = match found.raise_version {
+               Some(raise) => format!("{raise:#x}"),
+               // Unused on arm64 Linux and Windows.
+               None
+                  if matches!(ix.isa, crate::index::Isa::Aarch64)
+                     && ix.image.format != phoenix_hook::image::Format::MachO =>
+               {
+                  "none".to_owned()
+               },
+               None => return Err("no function raises the theme's version".to_owned()),
+            };
             Ok(format!(
-               "set_global {}, pool {:#x}, pool_set {}, sync {:#x}, drop {:#x}, size {:#x}, \
-                get_mut {:#x}, colors {:#x}, {:x?}, gradient {:x?}",
+               "set_global {}, pool {:#x}, pool_set {}, raise_version {}, sync {:#x}, drop {:#x}, \
+                size {:#x}, get_mut {:#x}, colors {:#x}, {:x?}, gradient {:x?}",
                hookable(ix, found.set_global)?,
                found.sync_pool,
                match found.pool_set {
                   Some(pool_set) => hookable(ix, pool_set)?,
                   None => "none".to_owned(),
                },
+               raise_version,
                found.sync_theme,
                found.drop_in_place,
                found.size,
@@ -2854,15 +2910,9 @@ pub const LOCATORS: &[Locator] = &[
          if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
             return Ok("Windows x64 only".to_owned());
          }
-         badge::collect_accounts(ix, badge::unread_badge(ix)?.site)
+         badge::collect_accounts(ix)
             .map(|(site, apply)| format!("call at {site:#x}, apply at {apply:#x}"))
       },
-   },
-   #[cfg(desktop_locators)]
-   Locator {
-      name:     "unread badge",
-      families: DESKTOP,
-      run:      |ix| badge::unread_badge(ix).map(|patch| format!("{patch:x?}")),
    },
    #[cfg(desktop_locators)]
    Locator {
@@ -2976,6 +3026,34 @@ pub const LOCATORS: &[Locator] = &[
       run:      |ix| {
          on_profiles_target(ix, || {
             paint::opacity(ix, paint::paints(ix)?.image).map(|found| format!("+{found:#x}"))
+         })
+      },
+   },
+   #[cfg(x86_desktop)]
+   Locator {
+      name:     "picture frames",
+      families: DESKTOP,
+      run:      |ix| {
+         on_profiles_target(ix, || {
+            let image = paint::paints(ix)?.image;
+            paint::frames(ix, image, &paint::picture(ix, image)?).map(|found| format!("{found:x?}"))
+         })
+      },
+   },
+   #[cfg(x86_desktop)]
+   Locator {
+      name:     "loop video",
+      families: DESKTOP,
+      run:      |ix| {
+         on_profiles_target(ix, || {
+            if ix.text(b"loop-video").is_empty() {
+               return Ok("this build loops no video".to_owned());
+            }
+            let found = loop_video::loop_video(ix)?;
+            Ok(format!(
+               "{:#x}, options {:x?}, flags +{:#x}",
+               found.render, found.absent, found.flags
+            ))
          })
       },
    },
@@ -3342,7 +3420,35 @@ pub const LOCATORS: &[Locator] = &[
             .map(|site| format!("{site:#x}"))
             .collect::<Vec<_>>()
             .join(", ");
-         Ok(format!("{}, edges {edges}", hookable(ix, found.func)?))
+         let padded = found
+            .padded
+            .map_or_else(|| Ok("none".to_owned()), |at| hookable(ix, at))?;
+         let inlined = found
+            .inlined
+            .iter()
+            .map(|site| format!("{site:#x}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+         Ok(format!(
+            "{}, padded {padded}, read {}, inlined [{inlined}], edges {edges}",
+            hookable(ix, found.func)?,
+            hookable(ix, found.read)?
+         ))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "server name menu",
+      families: DESKTOP,
+      run:      |ix| {
+         let sidebar = channel::channel_sidebar(ix)?;
+         let column = channel::published_column(ix, &sidebar)?;
+         let found = channel::server_menu(ix, &sidebar, &column)?;
+         Ok(format!(
+            "{}, rail call {:#x}",
+            hookable(ix, found.func)?,
+            found.rail
+         ))
       },
    },
    #[cfg(desktop_locators)]
@@ -3393,6 +3499,25 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "text channel row",
+      families: DESKTOP,
+      run:      |ix| {
+         if ix.isa == crate::index::Isa::Aarch64 {
+            return Ok("unsupported desktop target".to_owned());
+         }
+         let Some(row) = channel::text_row(ix)? else {
+            return Ok("none on this build".to_owned());
+         };
+         Ok(format!(
+            "line {}, name +{:#x} added at {:#x}",
+            hookable(ix, row.line)?,
+            row.name,
+            row.site
+         ))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "channel row start slot",
       families: DESKTOP,
       run:      |ix| {
@@ -3435,6 +3560,27 @@ pub const LOCATORS: &[Locator] = &[
             found.toolbar_size,
             found.on_click
          ))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "DM toolbar appends",
+      families: DESKTOP,
+      run:      |ix| {
+         let toolbar = channel::channel_toolbar(ix)?;
+         Ok(match channel::dm_appends(ix, &toolbar)? {
+            Some([profile, group]) => format!("{profile:#x}, {group:#x}"),
+            None => "no separate DM buttons".to_owned(),
+         })
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "ready text",
+      families: DESKTOP,
+      run:      |ix| {
+         let parse = ready_parse(ix)?;
+         hookable(ix, ready::ready_text(ix, &parse)?)
       },
    },
    #[cfg(desktop_locators)]
@@ -3737,6 +3883,12 @@ pub const LOCATORS: &[Locator] = &[
       name:     "adopt tag prompt",
       families: DESKTOP,
       run:      no_adopt_tag_prompt::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "server tag",
+      families: DESKTOP,
+      run:      server_tag::probe,
    },
    #[cfg(desktop_locators)]
    Locator {

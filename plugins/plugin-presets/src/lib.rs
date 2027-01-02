@@ -2919,8 +2919,8 @@ struct PluginPresets;
    grants: [surfaces, plugins, files],
    platform: "desktop",
    description: "Save which plugins are on, with their settings, as named presets. Switch between them, share them with private settings left out, and back up all your settings",
-   version: "1.0.3",
-   min_sunbird: "2026.12.24.0100",
+   version: "1.1.0",
+   min_sunbird: "2027.01.02.0130",
    author: "Cindercord",
 )]
 impl Plugin for PluginPresets {

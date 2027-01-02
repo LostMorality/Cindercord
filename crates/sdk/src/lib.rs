@@ -87,6 +87,7 @@ names! {
       TypingStart = "TYPING_START",
       VoiceStateUpdate = "VOICE_STATE_UPDATE",
       VoiceStateUpdateBatch = "VOICE_STATE_UPDATE_BATCH",
+      VoiceServerUpdate = "VOICE_SERVER_UPDATE",
       StreamCreate = "STREAM_CREATE",
       StreamDelete = "STREAM_DELETE",
       PassiveUpdateV2 = "PASSIVE_UPDATE_V2",
@@ -169,6 +170,10 @@ names! {
       /// Discord's own Delete on a message deletes it without asking, as it does on Desktop
       /// with Shift held. Requires the `discord_write` grant.
       NoDeleteConfirm = "no-delete-confirm",
+      /// A new reply starts with its ping off, and the switch over the message box turns it on
+      /// for that reply. On Desktop, Shift on Discord's own Reply starts it with the ping on.
+      /// Requires the `discord_write` grant.
+      RepliesWithoutPing = "replies-without-ping",
       /// Stops F1 from opening Discord's help page.
       NoF1 = "no-f1",
       /// A clicked mention of someone Discord has not loaded fetches their
@@ -242,6 +247,8 @@ names! {
       /// Names in the member list have no font, effect or gradient of their own. A role's plain
       /// color stays. x86-64 Desktop.
       PlainMemberNames = "plain-member-names",
+      /// No one's server tag shows next to their name, anywhere. Desktop.
+      HideServerTags = "hide-server-tags",
       /// The theme's see-through surfaces show opaque over Discord's own background. Desktop.
       SolidSurfaces = "solid-surfaces",
       /// A server's onboarding leaves its welcome cover at once instead of after 3 seconds.
@@ -1458,7 +1465,7 @@ names! {
 names! {
    /// `menus` event kinds for `surfaces::listen`.
    MenusKind {
-      /// Filter: payload `{target, context}  (options: {target, emoji?})`, answer `[{id, label, danger?, checked?, radio?, icon?, after?, before?, group?, alone?, order?, color?, slider?: {min, max, value, decimals?, unit?}, children?: [{id, label, danger?, checked?, radio?, icon?, color?, children?} or {separator: true}]}]`; `slider` draws one under the label for a listener with `sliders: true` in its options, and `pressed` gets its new `value`; `checked` draws a checkbox, or a radio button with `radio: true` for a listener with `radios: true` in its options; `icon` is a Mana icon name like `ReactionPlus`, SVG source or an `https` picture; `color` is 0xRRGGBB for the label and icon; `after` places the row below Discord's row of that id (its own, or web's `mute-channel`, `unmute-channel`, `edit-category` and `roles`, which the client gives none), `before` right above one, `group` (ids) last in the group holding one of them, both also by the names `action.place` takes, or named `above-last` last in the group above the menu's last, `alone` in a new group there, shared by the plugin's such rows, when none is there; `hide` (ids) takes Discord's own rows out of a `message` menu, on x86-64 so far; a listener with `modifiers: true` in its options is asked again as Shift, Ctrl or Alt changes over the open menu; rows with a lower `order` (0) go first. Targets past the four of `menu-target`, of which `targets` answers the ones this build has: `folder` (context `{folder_id, guild_ids}`), `role` (`{role_id, guild_id?}`), `channel-mention` (`{channel_id}`), `stream` (`{user_id, channel_id, guild_id?}`), `textarea` and `channel-attach` (`{channel_id?}`), and more.
+      /// Filter: payload `{target, context}  (options: {target, emoji?})`, answer `[{id, label, danger?, checked?, radio?, icon?, after?, before?, group?, alone?, order?, color?, slider?: {min, max, value, decimals?, unit?}, children?: [{id, label, danger?, checked?, radio?, icon?, color?, children?} or {separator: true}]}]`; `slider` draws one under the label for a listener with `sliders: true` in its options, and `pressed` gets its new `value`; `checked` draws a checkbox, or a radio button with `radio: true` for a listener with `radios: true` in its options; `icon` is a Mana icon name like `ReactionPlus`, SVG source or an `https` picture; `color` is 0xRRGGBB for the label and icon; `after` places the row below Discord's row of that id (its own, or web's `mute-channel`, `unmute-channel`, `edit-category` and `roles`, which the client gives none), `before` right above one, `group` (ids) last in the group holding one of them, both also by the names `action.place` takes, `lead` (ids, by those names too) first in such a group, or named `above-last` last in the group above the menu's last, `alone` in a new group there, shared by the plugin's such rows, when none is there; `hide` (ids) takes Discord's own rows out of a `message` menu, on x86-64 so far; a listener with `modifiers: true` in its options is asked again as Shift, Ctrl or Alt changes over the open menu; rows with a lower `order` (0) go first. Targets past the four of `menu-target`, of which `targets` answers the ones this build has: `folder` (context `{folder_id, guild_ids}`), `role` (`{role_id, guild_id?}`), `channel-mention` (`{channel_id}`), `stream` (`{user_id, channel_id, guild_id?}`), `textarea` and `channel-attach` (`{channel_id?}`), and more.
       /// Every row and child also takes `disabled: true`, which greys it out and has a press do
       /// nothing while its own submenu still opens, and `icon: {emoji}` for the picture of an
       /// emoji. On `status` (`{user_id}`), the menu where you set your status, `replace: "idle"`,
@@ -1818,6 +1825,13 @@ names! {
       /// Event: payload `{channel, guild}`, ids as text or `null`, when another channel or a page
       /// without one opens in the main window, as `ui.current-place` then tells it. Desktop.
       ChannelChanged = "channel-changed",
+      /// Takes channels out of the list of direct messages, its categories and what Alt with Up
+      /// and Down goes through (options: `{hidden?: [id], show?: bool, button?: {label, icon}}`).
+      /// The open one always stays, and `show` keeps all of them there. `button` puts a Mana icon
+      /// with a tooltip left of the + in the list's heading while one of `hidden` is in the
+      /// list, and a press on it is the event, with payload `{}`. Of a plugin's listeners the
+      /// newest counts, so a change is a new one and then dropping the old. Desktop.
+      DmList = "dm-list",
    }
 }
 
@@ -2000,6 +2014,10 @@ names! {
       Roles = "roles",
       CloseDm = "close-dm",
       LeaveGroup = "leave-group",
+      /// A message's Reply.
+      Reply = "reply",
+      /// A message's Forward.
+      Forward = "forward",
       /// A message's Copy Text.
       CopyText = "copy-text",
       /// A message's Copy Message Link.

@@ -1,7 +1,7 @@
 //! Discord's own user settings update,
 //! [`phoenix_sigs::locate::settings::user_settings_set`], used to turn the
-//! account's switches on and off and its status locally instead of sending a
-//! raw settings-proto request.
+//! account's switches on and off, and set its status and other texts, locally
+//! instead of sending a raw settings-proto request.
 
 use std::{
    ffi::c_void,
@@ -17,9 +17,9 @@ use phoenix_sigs::locate::settings::SETTING_TEXT;
 /// `status.show_current_game`'s dotted key in Discord's settings handler.
 pub const GAME_ACTIVITY: &str = "status.show_current_game";
 
-/// The account status's dotted key, one of `online`, `idle`, `dnd` and
-/// `invisible`.
+/// The account's status, and what it can be.
 const STATUS: &str = "status.status";
+const STATUSES: [&str; 4] = ["online", "idle", "dnd", "invisible"];
 
 /// The account theme's dotted key.
 const THEME: &str = "appearance.theme";
@@ -42,12 +42,12 @@ struct BoolValue {
    value: u64,
 }
 
-/// A text setting value, whose `String` the handler takes and drops. A
-/// capacity of 0 owns nothing, so the drop frees nothing and the text may be
-/// static.
+/// A text setting value, a `String` after the tag. The handler takes it by
+/// reference and parses it.
 #[repr(C)]
 struct TextValue {
    tag:      u64,
+   /// 0, so that nothing could ever free text of ours.
    capacity: usize,
    text:     *const u8,
    len:      usize,
@@ -120,38 +120,12 @@ pub fn set_theme(name: &str) -> Result<(), DiscordError> {
             setting: THEME.to_owned(),
          }
       })?;
-   TAKES_THEME.get().ok_or(DiscordError::NotInBuild {
-      what: "Discord's account theme setter",
-   })?;
-   // SAFETY: the locator saw the handler read this key's value as a
-   // `TextValue`.
-   unsafe { set_text(THEME, text) }
+   set_text(THEME, text)
 }
 
 /// Sets the status of the account in front, as picking it in Discord does.
 pub fn set_status(status: AccountStatus) -> Result<(), DiscordError> {
-   TAKES_STATUS.get().ok_or(DiscordError::NotInBuild {
-      what: "Discord's account status setter",
-   })?;
-   // SAFETY: the locator saw the handler read this key's value as a
-   // `TextValue`.
-   unsafe { set_text(STATUS, status.name()) }
-}
-
-/// Hands setting `key` the text `text`.
-///
-/// # Safety
-///
-/// The handler reads the value of `key` as a [`TextValue`].
-unsafe fn set_text(key: &str, text: &'static str) -> Result<(), DiscordError> {
-   let value = TextValue {
-      tag:      SETTING_TEXT,
-      capacity: 0,
-      text:     text.as_ptr(),
-      len:      text.len(),
-   };
-   // SAFETY: the caller vouches that the handler reads a text for `key`.
-   unsafe { set(key, (&raw const value).cast()) }
+   set_text(STATUS, status.name())
 }
 
 /// Turns switch `key` on or off for the account in front through Discord's
@@ -162,16 +136,39 @@ pub fn set_switch(key: &str, on: bool) -> Result<(), DiscordError> {
       tag:   BOOL_TAG,
       value: u64::from(on),
    };
-   // SAFETY: the handler reads the tag first and refuses a key that takes no
-   // bool.
+   // SAFETY: a value as the handler reads a bool setting's.
    unsafe { set(key, (&raw const value).cast()) }
 }
 
-/// Hands setting `key` its `value` in the client of the account in front.
-///
+/// Sets text setting `key`, as [`set_switch`] does a switch. Discord takes any
+/// text for the status, so one it has no name for is refused here. A key the
+/// locators check is refused where the setter takes another layout for it.
+pub fn set_text(key: &str, text: &str) -> Result<(), DiscordError> {
+   if key == STATUS && !STATUSES.contains(&text) {
+      return Err(DiscordError::SettingRefused {
+         setting: key.to_owned(),
+      });
+   }
+   let (takes, what) = match key {
+      STATUS => (TAKES_STATUS.get(), "Discord's account status setter"),
+      THEME => (TAKES_THEME.get(), "Discord's account theme setter"),
+      _ => (Some(&()), ""),
+   };
+   takes.ok_or(DiscordError::NotInBuild { what })?;
+   let value = TextValue {
+      tag:      SETTING_TEXT,
+      capacity: 0,
+      text:     text.as_ptr(),
+      len:      text.len(),
+   };
+   // SAFETY: a value as the handler reads a text setting's.
+   unsafe { set(key, (&raw const value).cast()) }
+}
+
 /// # Safety
 ///
-/// `value` is a tagged setting value the handler can read for `key`.
+/// `value` is a tagged value as Discord's settings handler reads one, that
+/// outlives the call.
 unsafe fn set(key: &str, value: *const c_void) -> Result<(), DiscordError> {
    let setter = *SETTER.get().ok_or(DiscordError::NotInBuild {
       what: "Discord's user settings setter",
@@ -182,7 +179,7 @@ unsafe fn set(key: &str, value: *const c_void) -> Result<(), DiscordError> {
    // SAFETY: `setter` is the located `ops/settings.rs` handler, wrapped as
    // x86-style sret on arm64; `handle` is one of the client `Arc`s kept alive
    // by `clients`, passed as the one-word `&Client` handle Discord's callers
-   // use; `value` is the caller's; and both it and `key` outlive the call.
+   // use; `key` outlives the call and the caller vouches for `value`.
    let _ = unsafe {
       std::mem::transmute::<usize, SetFn>(setter)(
          out.as_mut_ptr(),

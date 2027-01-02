@@ -1222,8 +1222,8 @@ struct MessageLinkEmbeds;
    tags: Hook,
    grants: [gateway, discord_read, surfaces],
    description: "Adds a preview to messages that link another message",
-   version: "1.1.1",
-   min_sunbird: "2026.12.24.0100",
+   version: "1.2.0",
+   min_sunbird: "2027.01.02.0130",
    author: "sunnie, V, RyanCaoDev",
 )]
 impl Plugin for MessageLinkEmbeds {

@@ -76,6 +76,7 @@ use sunbird::plugin::{
       Node,
       Piece,
       Rendered,
+      UiError,
       add_message_action,
       add_message_button,
       add_message_click,
@@ -636,9 +637,9 @@ struct Translate;
    settings: Options,
    grants: [http, surfaces, messages, discord_write],
    description: "Translate messages with Google Translate, DeepL or Kagi.",
-   version: "0.6.0",
+   version: "0.6.1",
    author: "amaanq",
-   min_sunbird: "2026.12.25.1200",
+   min_sunbird: "2027.01.02.0130",
 )]
 impl Plugin for Translate {
    async fn init() -> Result<(), String> {
@@ -654,7 +655,11 @@ impl Plugin for Translate {
       )
       .or_else(|_| decorate(Hook::Notes.into(), Decoration::MessageContent.name(), 0))?;
       let row = add_message_action(Hook::Row.into(), &translate_action())?;
-      let _ = row.place(MenuSide::After, MenuRow::CopyText.name());
+      // Phones have only the top of the menu to offer. Loaders without the name
+      // refuse it, and the row stays at the end.
+      if row.place(MenuSide::After, MenuRow::CopyText.name()) == Err(UiError::NotOnThisPlatform) {
+         let _ = row.place(MenuSide::Before, MenuRow::First.name());
+      }
       let mut actions = vec![row];
       // Phones have no hover bar.
       actions.extend(add_message_button(Hook::Hover.into(), &translate_action()).ok());

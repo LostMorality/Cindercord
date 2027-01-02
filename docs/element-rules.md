@@ -12,7 +12,7 @@ On desktop, `url("fonts/Display.ttf")` in `Dawn/theme.css` loads
 
 On desktop and mobile, import a ZIP from a file or link. Put the theme files
 together at the archive root or inside one folder. Sunbird copies them and
-their CSS files, TTF, OTF and TTC fonts and PNG and JPEG images into a new folder.
+their CSS files, TTF, OTF and TTC fonts and PNG, JPEG, WebP and GIF images and MP4 and WebM videos into a new folder.
 Importing again keeps both copies. ZIP imports receive no automatic updates.
 The limits
 are 256 entries, 32 MiB compressed, 64 MiB extracted and 16 MiB per theme file.
@@ -36,6 +36,14 @@ Phoenix has no DOM. While Discord lays out an element, its window holds the stac
 Property and at-rule names are read in any case, IDs, type names and font families as written. A theme has up to 4096 rules in each mode, one for each selector and one more for each `color` a container or `svg` rule passes to its text or icons, their blocks up to 65536 properties together, and a selector up to 1024 bytes; it reports its first 100 problems in each mode.
 
 A mistake costs what it costs in CSS: the declaration, rule or at-rule is left out and the rest loads. What is over a limit is left out the same way. Each is logged as `element rules: <file>: line <n>: <why>`. A test in `crates/themes/src/elements/mod.rs` holds the tables below to the reader.
+
+### The people in a call
+
+A call fills each person's tile with the colors of their avatar. The tiles are `#tile` in `#video-grid-tiles`, in the call and in its popped-out window, so one rule gives them all the same background:
+
+```css
+#video-grid-tiles #tile { background: #000000; }
+```
 
 ## Finding IDs
 
@@ -132,6 +140,8 @@ Such a rule brings its background color, borders and corners. The rest of it is 
 | `background: linear-gradient(90deg, #111, #222)` | yes | two colors, on `::box` up to three, in order |
 | `background-over: #ffffff10` | yes | on `::box`, a color laid over the background Discord set; on `::before` and `::after`, one laid over their picture |
 | `background-tint: #ffffff20` | yes | the color of a solid background Discord set itself, its alpha times the tint's, whatever rules set before: the hover and selection fills Discord's components draw keep their states and fades. On a container or `::box` |
+| `background-image: url("sky.jpg")` | yes | on a container: a PNG, JPEG, WebP or GIF of up to 32 MiB in the theme's folder, drawn under what is inside the container and over its own background, covering it like `background-size: cover`. `#workspace` is the whole window; make the surfaces over it translucent. A GIF plays at its own speed and is left out when its frames take over 256 MiB decoded (4 bytes a pixel: 130 frames of 960x540). An MP4, or on Windows a WebM, of any size plays in a loop without sound, decoded as Discord decodes the videos in messages; `border-radius` doesn't round it, and Discord builds before 2.0.101989 leave it out. On Windows and Linux on x86-64 |
+| `background-image: url(sky.jpg)` | no | one quoted `url()` |
 | `color: #fff` | yes | on a container, also the text painted inside it, unless its `:hover` sets a color; on `svg`, the icon |
 | `brand-color: #d6334a` | yes | on `::icon`, for an icon Discord paints in its brand color only |
 | `border: 2px solid #333`, `border-left: 3px solid rgb(83, 96, 121)` | yes | solid only, and one color for all four sides |
@@ -144,7 +154,7 @@ Such a rule brings its background color, borders and corners. The rest of it is 
 | `padding-inline-start: 4px`, `inset-block-end: 0`, `border-inline-end-width: 1px` | yes | one side, as for left-to-right text |
 | `width: 49px`, `height: 50%`, `min-width: 0`, `max-height: 10px`, `gap: 12px` | yes | |
 | `position: absolute` | yes | `absolute` or `relative` |
-| `display: none` | yes | |
+| `display: none` | yes | a `node` is taken out of its parent and put far outside the window instead |
 | `display: flex` | yes | lays a box's children out in a row |
 | `flex-direction: column`, `align-items: center`, `align-self: flex-end`, `justify-content: space-between` | yes | on a container, with CSS's keywords |
 | `align-items: middle` | no | |
@@ -174,7 +184,7 @@ Such a rule brings its background color, borders and corners. The rest of it is 
 | `app-region: none` | no | |
 | `colour: #fff` | no | unknown property |
 
-A `url()` of a picture works in two places. `content: url("star.png")`, or `background` or `background-image` with one, on a `::before` or `::after` draws the picture in it, as large as its `width` and `height`; and `display: none` on `::image` hides a picture Discord paints, which leaves room for one of the theme's own. On `::box`, `width` and `height` change the painted box alone and move nothing around it.
+A `url()` of a picture works in two more places. `content: url("star.png")`, or `background` or `background-image` with one, on a `::before` or `::after` draws the picture in it, as large as its `width` and `height`; and `display: none` on `::image` hides a picture Discord paints, which leaves room for one of the theme's own. On `::box`, `width` and `height` change the painted box alone and move nothing around it.
 
 Lengths are pixels at 100% zoom: `px` are written as rems, a 16th of one, which Discord's zoom scales as it scales its own sizes; `dpx` are not.
 

@@ -1,4 +1,7 @@
-use phoenix_runtime::Surface;
+use phoenix_runtime::{
+   Surface,
+   Tweak,
+};
 use plugin_harness::{
    App,
    Draft,
@@ -26,7 +29,17 @@ fn opens(app: &App, author: u64, shift: bool) -> Value {
    .expect("the plugin answers for a reply")
 }
 
-scenario!(stops_a_reply_from_pinging, |app| {
+scenario!(leaves_a_ping_the_user_turned_on, |app| {
+   assert_eq!(app.tweaks(), [Tweak::RepliesWithoutPing]);
+   let sent = app
+      .post(Draft::new("on it").replying_to(900))
+      .expect("the reply is sent");
+   assert!(sent.pings_reply());
+});
+
+scenario!(stops_a_reply_from_pinging_without_the_switch, |app| {
+   app.lack(Tweak::RepliesWithoutPing);
+   app.restart();
    let sent = app
       .post(Draft::new("on it").replying_to(900))
       .expect("the reply is sent");
@@ -42,6 +55,7 @@ scenario!(opens_replies_with_their_ping_off, |app| {
    app.offers(Surface::Composer);
    app.turn(false);
    app.turn(true);
+   assert!(app.tweaks().is_empty(), "each reply is asked about instead");
 
    assert_eq!(opens(app, 7, false)["mention"], false);
    app.setting("inverseShiftReply").switch(true);

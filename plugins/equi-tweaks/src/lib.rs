@@ -418,8 +418,8 @@ struct EquiTweaks;
    settings: Options,
    grants: [discord_write, gateway, messages, rewrite, surfaces],
    description: "A collection of small tweaks and fixes for Discord.",
-   version: "1.0.4",
-   min_sunbird: "2026.12.20.1823",
+   version: "1.1.0",
+   min_sunbird: "2027.01.02.0130",
    author: "thororen, verticalsync., hs50, Key, SerStars, mja00, omaw, Samwich, AutumnVN, August (auggeeo), secp192k1, tie, ItzMeShadow999, luqenov, lethied",
    tags: Hook,
 )]

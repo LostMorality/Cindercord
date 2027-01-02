@@ -52,6 +52,7 @@ use crate::{
       Call,
       FOUND,
       Hook,
+      INTS,
       guard,
       layout::{
          at_zoom,
@@ -324,6 +325,14 @@ unsafe fn repaint(kind: usize, call: &mut Call) {
       // SAFETY: the caller's arguments of `paint_image`.
       unsafe { super::gray::paint(stack, x) };
    }
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   if kind == IMAGE
+      // SAFETY: the window being painted.
+      && let Some(stack) = FOUND.get().and_then(|found| unsafe { found.stack(window) })
+   {
+      // SAFETY: the caller's arguments of `paint_image`.
+      unsafe { super::image::cover::paint(stack, x) };
+   }
    let wanted = |sheet: &Sheet| sheet.index.any_ending_in(ENDINGS[kind]);
    let (Some(sheet), Some(found)) = (sheet(wanted), FOUND.get()) else {
       return;
@@ -580,7 +589,7 @@ fn blurple(color: Floats) -> bool {
 ///
 /// # Safety
 /// `x` are the arguments of `paint_quad`.
-unsafe fn turn_marker(x: &mut [usize; super::PLACES]) -> Option<(*mut Floats, Floats)> {
+unsafe fn turn_marker(x: &mut [usize; INTS]) -> Option<(*mut Floats, Floats)> {
    let found = FOUND.get().filter(|_| crate::rail_row::active())?;
    let subject = found.paints.subject[QUAD];
    if x[subject] == 0 {
@@ -624,7 +633,7 @@ unsafe fn turn_marker(x: &mut [usize; super::PLACES]) -> Option<(*mut Floats, Fl
 /// # Safety
 /// `x` are the arguments of `paint_quad`.
 #[cfg(x86_desktop)]
-unsafe fn square(x: &mut [usize; super::PLACES]) {
+unsafe fn square(x: &mut [usize; INTS]) {
    let Some(found) = FOUND.get().filter(|_| crate::blocked_users::held()) else {
       return;
    };
@@ -729,7 +738,7 @@ fn set(sides: &mut Floats, side: u8, value: Option<f32>) {
 ///
 /// # Safety
 /// `x` are the arguments of `paint_quad`.
-unsafe fn measure_quad(x: &[usize; super::PLACES]) {
+unsafe fn measure_quad(x: &[usize; INTS]) {
    let icons = crate::double_click::finds_headers() || crate::context_menu::toolbar_secondary();
    let composer = crate::composer::room::active();
    if !icons && !composer {
@@ -780,7 +789,7 @@ unsafe fn note_message(kind: usize, call: &Call) {
 ///
 /// # Safety
 /// `x` are the arguments of `paint_quad`.
-unsafe fn record_box(x: &[usize; super::PLACES]) {
+unsafe fn record_box(x: &[usize; INTS]) {
    if !super::RECORDING.load(std::sync::atomic::Ordering::Acquire) {
       return;
    }

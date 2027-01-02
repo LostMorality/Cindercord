@@ -16,6 +16,7 @@ pub mod selector;
 mod web;
 
 use std::{
+   collections::BTreeSet,
    fmt::{
       self,
       Write as _,
@@ -176,6 +177,24 @@ pub struct Elements {
    pub faces:    Vec<Face>,
    /// What reading left out in either mode, once each.
    pub problems: Vec<Problem>,
+}
+
+impl Elements {
+   /// The files `background-image` names, once each.
+   #[must_use]
+   pub fn images(&self) -> BTreeSet<&str> {
+      [&self.dark, &self.light]
+         .into_iter()
+         .flat_map(|sheet| &sheet.rules)
+         .flat_map(|rule| rule.props.iter())
+         .filter_map(|prop| {
+            match prop {
+               Prop::BackgroundImage(file) => Some(file.as_str()),
+               _ => None,
+            }
+         })
+         .collect()
+   }
 }
 
 /// An `@font-face`: the family a name stands for.

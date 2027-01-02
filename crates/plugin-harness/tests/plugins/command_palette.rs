@@ -186,6 +186,29 @@ scenario!(
    }
 );
 
+scenario!(
+   the_actions_of_one_result_fit_under_the_search_box,
+   storage = Some(
+      r#"{
+         "customCommands": [
+            { "id": "1", "name": "Zebra Quiz", "kind": "url", "value": "https://example.com/docs" }
+         ]
+      }"#
+   ),
+   |app| {
+      let keys = open(app);
+      app.page().type_text(0, "zebra quiz");
+      // Six actions of 36 each, and the frame around them.
+      let roomy = || {
+         app.page()
+            .draws(|kind| matches!(kind, phoenix_runtime::PageKind::Box(style) if style.height == Some(276)))
+      };
+      assert!(!roomy());
+      keys.press(Key::Actions);
+      assert!(roomy());
+   }
+);
+
 scenario!(records_a_hotkey, |app| {
    let keys = open(app);
    app.page().type_text(0, "mute");

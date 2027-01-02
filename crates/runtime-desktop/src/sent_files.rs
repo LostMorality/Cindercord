@@ -202,6 +202,41 @@ impl Files {
          .collect()
    }
 
+   /// Whether more files here went up to `channel` as `name` than `names` has
+   /// of it, as when another message with one is still on its way. Which of
+   /// them it is can't be told then.
+   fn unsure(&self, channel: u64, names: &[String], name: &str) -> bool {
+      let wanted = names.iter().filter(|other| other.as_str() == name).count();
+      let plain = name.strip_prefix(SPOILER).unwrap_or(name);
+      let staged = self
+         .staged
+         .iter()
+         .filter(|file| {
+            let own = file.path.file_name().and_then(OsStr::to_str);
+            file.channel == channel && own.is_some_and(|own| stem(own) == stem(plain))
+         })
+         .collect::<Vec<_>>();
+      let mut uploads = 0;
+      let mut paths = Vec::new();
+      for held in &self.uploaded {
+         if held.channel != channel || held.name != name {
+            continue;
+         }
+         let same = staged.iter().any(|file| file.size == held.size);
+         let before = paths.len();
+         paths.extend(
+            staged
+               .iter()
+               .filter(|file| if same { file.size == held.size } else { file.size > held.size })
+               .map(|file| file.path.as_path()),
+         );
+         uploads += usize::from(paths.len() > before);
+      }
+      paths.sort_unstable();
+      paths.dedup();
+      uploads > wanted && paths.len() > wanted
+   }
+
    /// The files behind the attachments `names` of a message to `channel`.
    fn behind(&self, channel: u64, names: &[String]) -> Vec<Option<Staged>> {
       let mut taken = Vec::new();
@@ -210,6 +245,9 @@ impl Files {
          .zip(self.sizes(channel, names))
          .map(|(name, size)| {
             let size = size?;
+            if self.unsure(channel, names, name) {
+               return None;
+            }
             let plain = name.strip_prefix(SPOILER).unwrap_or(name);
             let name_of = |file: &Staged| {
                let name = file.path.file_name().and_then(OsStr::to_str);
@@ -254,6 +292,16 @@ impl Files {
    /// Forgets the uploads `names` of a message to `channel` and the files
    /// behind them.
    fn forget(&mut self, channel: u64, names: &[String]) {
+      let unsure = names
+         .iter()
+         .filter(|name| self.unsure(channel, names, name))
+         .collect::<Vec<_>>();
+      // Taking one of them off could leave the other message the wrong one.
+      if !unsure.is_empty() {
+         self
+            .uploaded
+            .retain(|held| held.channel != channel || !unsure.contains(&&held.name));
+      }
       for file in self.behind(channel, names).into_iter().flatten() {
          self.staged.retain(|held| *held != file);
       }
@@ -434,5 +482,23 @@ mod tests {
          Some("d/a.txt".to_owned()),
          Some("e/a.txt".to_owned()),
       ]);
+   }
+
+   #[test]
+   fn one_name_in_two_messages_is_not_guessed() {
+      let staged = [("d/a.txt", 3), ("e/a.txt", 4)];
+      let mut files = files_of(&staged, &[("a.txt", 3), ("a.txt", 4)]);
+      assert_eq!(found(&files, 5, &["a.txt"]), [None]);
+      files.forget(5, &["a.txt".to_owned()]);
+      assert_eq!(files.staged, files_of(&staged, &[]).staged);
+      assert_eq!(found(&files, 5, &["a.txt"]), [None], "the other message");
+      files.uploaded = files_of(&[], &[("a.txt", 3)]).uploaded;
+      assert_eq!(found(&files, 5, &["a.txt"]), [Some("d/a.txt".to_owned())]);
+   }
+
+   #[test]
+   fn a_file_added_again_after_an_edit_is_known() {
+      let files = files_of(&[("d/a.txt", 4)], &[("a.txt", 3), ("a.txt", 4)]);
+      assert_eq!(found(&files, 5, &["a.txt"]), [Some("d/a.txt".to_owned())]);
    }
 }

@@ -35,9 +35,38 @@ impl MenuTarget {
    pub const fn on_mobile(self) -> Result<(), UiRefusal> {
       match self {
          Self::Message | Self::Channel | Self::Guild | Self::Status => Ok(()),
-         Self::User | Self::MessageToolbar | Self::Folder => Err(UiRefusal::NotOnThisPlatform),
+         Self::User | Self::MessageToolbar | Self::EditBox | Self::Folder | Self::Attach => {
+            Err(UiRefusal::NotOnThisPlatform)
+         },
       }
    }
+}
+
+/// The names of Discord's own rows a plugin's row can go beside on desktop.
+pub const DESKTOP_MENU_ROWS: [&str; 15] = [
+   "mark-read",
+   "mute",
+   "privacy",
+   "roles",
+   "close-dm",
+   "leave-group",
+   "reply",
+   "forward",
+   "copy-text",
+   "copy-link",
+   "delete",
+   "copy-id",
+   "channel-copy-link",
+   "message-user",
+   "last-group",
+];
+
+/// Whether desktop can place a row beside Discord's one named `row`.
+pub fn on_desktop_beside(row: &str) -> Result<(), UiRefusal> {
+   DESKTOP_MENU_ROWS
+      .contains(&row)
+      .then_some(())
+      .ok_or(UiRefusal::NotFoundInThisBuild)
 }
 
 impl MenuSide {
@@ -94,6 +123,7 @@ pub enum MobileTweak {
    YoutubeEmbedAds,
    OpenUnloadedUsers,
    NoDeleteConfirm,
+   RepliesWithoutPing,
    FavoriteMedia,
 }
 
@@ -109,6 +139,7 @@ impl TryFrom<Tweak> for MobileTweak {
          Tweak::YoutubeEmbedAds => Ok(Self::YoutubeEmbedAds),
          Tweak::OpenUnloadedUsers => Ok(Self::OpenUnloadedUsers),
          Tweak::NoDeleteConfirm => Ok(Self::NoDeleteConfirm),
+         Tweak::RepliesWithoutPing => Ok(Self::RepliesWithoutPing),
          Tweak::FavoriteMedia => Ok(Self::FavoriteMedia),
          Tweak::HideFriendRequestCount
          | Tweak::HideMessageRequestCount
@@ -146,6 +177,7 @@ impl TryFrom<Tweak> for MobileTweak {
          | Tweak::OwnActivityButtons
          | Tweak::AlwaysShowUsername
          | Tweak::PlainMemberNames
+         | Tweak::HideServerTags
          | Tweak::ExpandedMessageToolbar
          | Tweak::ActiveAccountBadge
          | Tweak::FolderColumn

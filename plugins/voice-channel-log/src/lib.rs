@@ -542,9 +542,9 @@ struct VoiceChannelLog;
    settings: Options,
    grants: [gateway, discord_read, http, files, surfaces],
    description: "Logs voice channel activity including joins, leaves, soundboard, mute, camera, screenshare, and more.",
-   version: "1.0.1",
+   version: "1.1.0",
    author: "Sqaaakoi, thororen, verticalsync, Moxxie, fres, Amy",
-   min_sunbird: "2026.12.24.1700",
+   min_sunbird: "2027.01.02.0130",
 )]
 impl Plugin for VoiceChannelLog {
    async fn init() -> Result<(), String> {

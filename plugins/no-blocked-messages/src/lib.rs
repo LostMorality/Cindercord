@@ -582,7 +582,8 @@ struct NoBlockedMessages;
 #[sunbird_sdk::plugin(
    grants: [rewrite, discord_write, surfaces],
    description: "Hide all blocked/ignored messages from chat completely.",
-   version: "1.3.0",
+   version: "1.3.1",
+   min_sunbird: "2027.01.02.0130",
    author: "Nachtasyl",
    restart: true,
    tags: Hook,

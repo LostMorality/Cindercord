@@ -64,7 +64,7 @@ pub const TAGS: [&str; 21] = [
 ];
 
 /// The tags of plugins Equicord does not have, or left without any.
-const OWN_TAGS: [(&str, &[&str]); 65] = [
+const OWN_TAGS: [(&str, &[&str]); 67] = [
    ("active-account-badge", &["Appearance", "Notifications"]),
    ("all-discord-ringtones", &["Customisation", "Fun", "Voice"]),
    ("always-super", &["Reactions"]),
@@ -101,6 +101,7 @@ const OWN_TAGS: [(&str, &[&str]); 65] = [
    ("greet-sticker-picker-plus", &["Chat", "Emotes", "Fun"]),
    ("hide-client-badges", &["Appearance", "Privacy"]),
    ("hide-composer-buttons", &["Appearance", "Chat"]),
+   ("hide-group-dms", &["Organisation", "Utility"]),
    ("horizontal-server-list", &["Appearance", "Servers"]),
    ("magnet-links", &["Chat", "Utility"]),
    ("message-tags", &["Chat", "Commands", "Shortcuts"]),
@@ -114,10 +115,6 @@ const OWN_TAGS: [(&str, &[&str]); 65] = [
    ("no-haptics", &["Accessibility"]),
    ("no-quests-on-startup", &["Utility"]),
    ("no-telemetry", &["Privacy"]),
-   ("official-custom-typing-indicator", &[
-      "Chat",
-      "Customisation",
-   ]),
    ("platform-spoofer", &["Activity", "Fun", "Privacy"]),
    ("plugin-presets", &["Organisation", "Utility"]),
    ("profile-images", &["Media", "Utility"]),
@@ -128,12 +125,14 @@ const OWN_TAGS: [(&str, &[&str]); 65] = [
    ("scroll-speed-fix", &["Accessibility", "Utility"]),
    ("self-forward", &["Chat"]),
    ("send-and-forget", &["Chat", "Utility"]),
+   ("server-time-limit", &["Servers", "Utility"]),
    ("session-notifier", &["Notifications", "Privacy"]),
    ("shortcut-screenshare", &["Shortcuts", "Voice"]),
    ("solid-toggle", &["Appearance"]),
    ("soundboard-cloner", &["Servers", "Utility", "Voice"]),
    ("spoiler-mode", &["Chat", "Privacy"]),
    ("spotify-tweaks", &["Activity", "Media"]),
+   ("show-image-links", &["Chat", "Media"]),
    ("stream-codec-selector", &["Utility", "Voice"]),
    ("taptap", &["Chat", "Shortcuts"]),
    ("translate-it-all", &["Chat", "Utility"]),

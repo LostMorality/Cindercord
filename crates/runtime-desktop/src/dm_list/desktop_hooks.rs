@@ -37,10 +37,13 @@ use super::{
    CATEGORY_HEADER_HEIGHT,
    DIRTY,
    HOOKED,
+   HeaderButton,
+   NO_LAYOUT,
    VirtualRow,
    build_virtual_rows,
    invalidate_dms,
    keybind_ids,
+   open_channel,
    state_lock,
 };
 use crate::{
@@ -159,6 +162,7 @@ static DRAG_TRACKING: AtomicBool = AtomicBool::new(false);
 static HEADER_PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(header_press as *const c_void);
 static CHANNEL_PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(channel_press as *const c_void);
 static ROW_MOVE_VTBL: RcFnVtbl = RcFnVtbl::zst(row_move as *const c_void);
+static BUTTON_PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(button_press as *const c_void);
 
 #[derive(Default)]
 struct Snapshot {
@@ -236,7 +240,7 @@ unsafe fn ids_detour(channels: *mut c_void, app: *mut c_void, returns_to: usize)
    // SAFETY: `orig` is the trampoline of `private_channel_ids`, called with the
    // arguments Discord passed it.
    let raw = unsafe { orig(channels, app) };
-   let keybind = KEYBIND_RETURN.get() == Some(&returns_to) && input::tracks_channel();
+   let keybind = KEYBIND_RETURN.get() == Some(&returns_to);
    if !keybind && (REWRITE_DEPTH.get() == 0 || returns_to == info.prefetch_return) {
       return raw;
    }
@@ -244,10 +248,16 @@ unsafe fn ids_detour(channels: *mut c_void, app: *mut c_void, returns_to: usize)
    let raw_ids = unsafe { &*raw };
    if keybind {
       let state = state_lock();
-      let Some(layout) = &state.layout else {
+      let layout = state.layout.as_ref().filter(|_| input::tracks_channel());
+      if layout.is_none() && !state.rewrites() {
          return raw;
-      };
-      let ids = keybind_ids(raw_ids, layout, input::drawn_channel());
+      }
+      let visible = state.visible(raw_ids, open_channel());
+      let ids = keybind_ids(
+         &visible,
+         layout.unwrap_or(&NO_LAYOUT),
+         input::drawn_channel(),
+      );
       drop(state);
       // Discord copies the ids into its own list as soon as this returns.
       return KEYBIND_IDS.with_borrow_mut(|held| {
@@ -257,12 +267,13 @@ unsafe fn ids_detour(channels: *mut c_void, app: *mut c_void, returns_to: usize)
    }
    let pass_start = PASS_START.replace(false);
    let state = state_lock();
-   let Some(layout) = &state.layout else {
+   if !state.rewrites() {
       return raw;
-   };
+   }
    let out = SNAPSHOT.with_borrow_mut(|snap| {
       if snap.raw_ids != raw_ids || (pass_start && snap.revision != state.revision) {
-         let built = build_virtual_rows(raw_ids, layout);
+         let visible = state.visible(raw_ids, open_channel());
+         let built = build_virtual_rows(&visible, state.layout.as_ref().unwrap_or(&NO_LAYOUT));
          snap.raw_ids.clear();
          snap.raw_ids.extend_from_slice(raw_ids);
          snap.revision = state.revision;
@@ -482,6 +493,7 @@ unsafe extern "C" fn render_item_detour(
       Some(VirtualRow::DmHeader { collapsible, .. }) => {
          // SAFETY: render native `"dm-header"` row via `index = top_count - 1`.
          let rendered = unsafe { orig(out, channels, view, top_count - 1, top_items, window, cx) };
+         add_header_buttons(rendered);
          wrap_dm_header(rendered, collapsible, true);
          rendered
       },
@@ -501,8 +513,11 @@ unsafe extern "C" fn render_item_detour(
       Some(VirtualRow::Channel { .. }) | None => {
          // SAFETY: renders native top item or DM row with rewritten IDs active.
          let rendered = unsafe { orig(out, channels, view, index, top_items, window, cx) };
-         if index + 1 == top_count && dm_collapsible {
-            wrap_dm_header(rendered, true, false);
+         if index + 1 == top_count {
+            add_header_buttons(rendered);
+            if dm_collapsible {
+               wrap_dm_header(rendered, true, false);
+            }
          }
          rendered
       },
@@ -707,11 +722,15 @@ fn attach_row_move(div: &mut gpui::RawDiv, token: usize) {
    }
 }
 
+/// Whether there are sections and the DM list collapses, `None` while the list
+/// is all Discord's.
 fn layout_flags() -> Option<(bool, bool)> {
-   state_lock()
-      .layout
-      .as_ref()
-      .map(|l| (!l.sections.is_empty(), l.dm_section_collapsible))
+   let state = state_lock();
+   state.rewrites().then(|| {
+      state.layout.as_ref().map_or((false, false), |l| {
+         (!l.sections.is_empty(), l.dm_section_collapsible)
+      })
+   })
 }
 
 fn read_top_count(top_items: *const u8) -> Option<usize> {
@@ -754,6 +773,120 @@ fn wrap_native(out: *mut RawAnyElement, wrapper: &mut gpui::RawDiv) -> bool {
       return false;
    }
    true
+}
+
+/// Draws the plugins' buttons in the heading at `out`, left of Discord's own.
+fn add_header_buttons(out: *mut RawAnyElement) {
+   let buttons = SNAPSHOT.with_borrow(|snap| state_lock().buttons(&snap.raw_ids));
+   if buttons.is_empty() {
+      return;
+   }
+   // SAFETY: `out` holds the live heading `render_item` just built.
+   let row = unsafe { heading_row(out) };
+   for button in &buttons {
+      let Some(drawn) = header_button(button, row.is_none()) else {
+         static TOLD: AtomicBool = AtomicBool::new(false);
+         if !TOLD.swap(true, Ordering::Relaxed) {
+            log::warn!("desktop dm_list: a button in the heading can't be drawn");
+         }
+         continue;
+      };
+      if let Some((row, end)) = row {
+         // SAFETY: the heading's own row, which nothing else touches yet.
+         unsafe { crate::views::insert(row, end, drawn) };
+      } else {
+         lay_over(out, drawn);
+      }
+   }
+}
+
+/// The row in the heading at `out` that ends in Discord's button, and where in
+/// it that button is.
+///
+/// # Safety
+///
+/// `out` holds a live `AnyElement` no one else touches while the row is used.
+unsafe fn heading_row(out: *const RawAnyElement) -> Option<(*mut u8, usize)> {
+   const DEPTH: usize = 5;
+   let mut at = out;
+   for _ in 0..DEPTH {
+      // SAFETY: the caller's element, or a child one of its `Div`s holds.
+      unsafe {
+         let div = crate::views::named_div(at)?;
+         let children = crate::views::children(div)?;
+         let last = children.last()?;
+         if children.len() > 1 && gpui::is_row_at(div) {
+            return Some((div, children.len() - 1));
+         }
+         at = ptr::from_ref(last);
+      }
+   }
+   None
+}
+
+/// An icon as the web's `Clickable` of 16 pixels with one of 14 in it. `over`
+/// puts it where it sits in a heading whose row wasn't found.
+fn header_button(button: &HeaderButton, over: bool) -> Option<RawAnyElement> {
+   const JUSTIFY_CENTER: u8 = 4;
+   const CELL: f32 = 16.0;
+   const ICON: f32 = 14.0;
+   /// 0.2rem.
+   const MARGIN: f32 = 3.2;
+   /// Past the heading's padding and Discord's button.
+   const BESIDE_OWN: f32 = 36.0;
+   let muted = crate::mana_theme::color_to_hsla(crate::mana_theme::sunbird_palette().text_muted, None);
+   let color = crate::popout::token("channels-default", muted);
+   let mut icon = gpui::svg_any(crate::icons::path(&button.icon)?, gpui::at_zoom(ICON), color)?;
+   let mut cell = gpui::h_row(0.0, false)?;
+   gpui::style_div(&mut cell, |s| {
+      s.lengths(&s.at.size, gpui::at_zoom(CELL));
+      s.set(s.at.align_items, ALIGN_CENTER);
+      s.set(s.at.justify_content, JUSTIFY_CENTER);
+      s.float(s.at.flex_shrink, 0.0);
+   });
+   if !gpui::push_any(&mut cell, &mut icon) {
+      return None;
+   }
+   gpui::pointing(&mut cell);
+   let token = usize::try_from(button.listener).ok()?;
+   crate::modal::listen_mouse_down(&mut cell, token as *mut u8, &BUTTON_PRESS_VTBL);
+   let mut tipped = if crate::hover_bar::has_tooltips() {
+      let id = format!("dm-heading-{token}");
+      crate::hover_bar::with_tooltip(cell, &id, &button.label)?
+   } else {
+      gpui::div_any(cell)?
+   };
+   let mut holder = gpui::raw_div()?;
+   gpui::style_div(&mut holder, |s| {
+      s.float(s.at.flex_shrink, 0.0);
+      if over {
+         s.set(s.at.position, POSITION_ABSOLUTE);
+         s.length(s.at.inset[1], gpui::at_zoom(BESIDE_OWN));
+         s.length(s.at.inset[2], gpui::at_zoom((CELL - ICON) * 2.0));
+      } else {
+         s.length(s.at.margin[3], gpui::LENGTH_AUTO);
+         s.length(s.at.margin[1], gpui::at_zoom(MARGIN));
+      }
+   });
+   gpui::push_any(&mut holder, &mut tipped)
+      .then(|| gpui::div_any(holder))
+      .flatten()
+}
+
+/// Puts `drawn` over the heading at `out`.
+fn lay_over(out: *mut RawAnyElement, mut drawn: RawAnyElement) {
+   static TOLD: AtomicBool = AtomicBool::new(false);
+   if !TOLD.swap(true, Ordering::Relaxed) {
+      log::warn!("desktop dm_list: the heading's row wasn't found, its button goes over it");
+   }
+   let Some(mut wrapper) = gpui::v_stack(0.0) else {
+      return;
+   };
+   gpui::style_div(&mut wrapper, |s| s.length(s.at.size[0], gpui::W_FULL));
+   if wrap_native(out, &mut wrapper) {
+      gpui::push_any(&mut wrapper, &mut drawn);
+      gpui::write_any(wrapper, out);
+   }
 }
 
 fn wrap_dm_header(out: *mut RawAnyElement, collapsible: bool, drag_target: bool) {
@@ -1116,6 +1249,35 @@ unsafe fn header_press(
          } else {
             phoenix_runtime::wasm_dm_section(Some(owner), DmSectionEvent::Toggle(section_id));
          }
+      }
+   });
+}
+
+unsafe fn button_press(
+   data: *const u8,
+   event: *mut u8,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   app: *mut u8,
+) {
+   let _ = std::panic::catch_unwind(|| {
+      if phase != crate::modal::PHASE_BUBBLE
+         || !crate::modal::hovered(hitbox, window)
+         || !pressed(event, LEFT)
+      {
+         return;
+      }
+      // SAFETY: `app` is the live `&mut App` passed by GPUI.
+      unsafe { crate::modal::stop_propagation(app) };
+      let id = data as u64;
+      let listener = state_lock()
+         .filters
+         .iter()
+         .find(|filter| filter.listener.id == id)
+         .map(|filter| filter.listener.clone());
+      if let Some(listener) = listener {
+         crate::surfaces::tell_one(listener, "{}".to_owned());
       }
    });
 }

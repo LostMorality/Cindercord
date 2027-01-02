@@ -25,6 +25,7 @@ world base {
    import secrets;
    import settings;
    import ui;
+   import notifications;
    import tweaks;
    import appearance;
    import sounds;
@@ -60,8 +61,16 @@ world with-http {
    import http;
 }
 
+world with-links {
+   import links;
+}
+
 world with-database {
    import database;
+}
+
+world with-file-picker {
+   import file-picker;
 }
 
 world with-files {
@@ -105,6 +114,10 @@ world with-local-sockets {
    import local-sockets;
 }
 
+world with-ipc {
+   import ipc;
+}
+
 /// Everything a plugin can import or export. A plugin's own world exports only the handlers it
 /// implements; the host takes each one but `lifecycle` as optional.
 world plugin {
@@ -112,8 +125,10 @@ world plugin {
    include with-rewrite;
    include with-discord-write;
    include with-http;
+   include with-links;
    include with-database;
    include with-files;
+   include with-file-picker;
    include with-messages;
    include with-native;
    include with-apps;
@@ -123,6 +138,7 @@ world plugin {
    include with-global-shortcuts;
    include with-dropped-files;
    include with-local-sockets;
+   include with-ipc;
    export stop-handler;
    export settings-handler;
    export ui-handler;
@@ -148,4 +164,5 @@ world plugin {
    export surfaces-handler;
    export dropped-files-handler;
    export dm-list-handler;
+   export ipc-handler;
 }

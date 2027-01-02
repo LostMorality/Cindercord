@@ -226,6 +226,68 @@ pub fn copy_selection(ix: &Index<'_>) -> Found<usize> {
       .map(|copy| copy.start)
 }
 
+/// Workspace's selected clipboard item and its destructor.
+///
+/// Copy builds an item from one region. The workspace tries that builder on
+/// each region, and its can-copy predicate drops the result without writing it.
+pub fn workspace_selection(ix: &Index<'_>) -> Found<(usize, usize)> {
+   let copy = ix.func(copy_selection(ix)?)?;
+   let region = ix.func(*copy.calls().first().ok_or("no selection builder")?)?;
+   let workspace = region
+      .callers()
+      .filter(|f| f.start != copy.start)
+      .one("workspace selection")?;
+   let mut drops = Vec::new();
+   for caller in workspace.callers().iter() {
+      for ops in caller.steps().array_windows::<6>() {
+         if let [
+            Op::Call(read),
+            Op::CmpMem {
+               offset: 0,
+               size: 8,
+               value: u64::MAX,
+               ..
+            },
+            Op::Branch(_),
+            Op::Offset { .. },
+            Op::Call(drop),
+            Op::Imm { value: 1, .. },
+         ] = ops.map(|step| step.op)
+            && read == workspace.start
+         {
+            drops.push(drop);
+         }
+      }
+   }
+   let drop = crate::one("selection drop", &drops)?;
+   // The single text entry starts with tag 0, a String and absent metadata.
+   // The constructor moves the String's length to byte 24.
+   for callee in region.calls() {
+      let Ok(make) = ix.func(callee) else { continue };
+      let steps = make.steps();
+      if steps.array_windows::<5>().any(|w| {
+         matches!(
+            w.map(|step| step.op),
+            [Op::Store { value: Value::Imm(0), offset: 0, base, size: 8 },
+             Op::Store { value: Value::Imm(u64::MAX), offset: 32, base: meta, size: 8 },
+             Op::Store { value: Value::Imm(1), offset: 0, base: vec, size: 8 },
+             Op::Store { value: Value::Reg(data), offset: 8, base: ptr, size: 8 },
+             Op::Store { value: Value::Imm(1), offset: 16, base: len, size: 8 }]
+            if base == meta && base == data && vec == ptr && vec == len
+         )
+      }) && steps.iter().any(|s| {
+         matches!(s.op, Op::Store {
+            offset: 24,
+            size: 8,
+            ..
+         })
+      }) {
+         return Ok((workspace.start, drop));
+      }
+   }
+   Err("selection text entry layout not found".to_owned())
+}
+
 /// `fn(out: *mut Option<ClipboardItem>, workspace: &Workspace, cx: &mut App)`,
 /// what is selected in the messages of the workspace's open chat, whose first
 /// word is `-1` for nothing.
@@ -344,7 +406,10 @@ pub(super) fn accesses(ix: &Index<'_>, step: &Step) -> Vec<Access> {
             size:   used.memory_size().size(),
             write:  matches!(
                used.access(),
-               OpAccess::Write | OpAccess::ReadWrite | OpAccess::CondWrite
+               OpAccess::Write
+                  | OpAccess::ReadWrite
+                  | OpAccess::CondWrite
+                  | OpAccess::ReadCondWrite
             ),
          }
       })
@@ -570,16 +635,16 @@ fn zeroes(ix: &Index<'_>, step: &Step) -> impl Iterator<Item = (Reg, isize)> {
 
 /// The handle's constructor: three allocations of alignment 8 from one
 /// allocator, two `Rc`s and a box, in or calling into
-/// `components/selectable.rs`, and a second box from 2.0.101966. Linux builds move its borrow check, the only
+/// `components/selectable.rs`. Linux builds move its borrow check, the only
 /// panic, into a function of its own, and 100825 builds the first `Rc` in a
 /// helper taking no arguments. Helpers count only when no function makes all
 /// three itself, since on Windows 2498 twelve reach three through one.
 fn handle_new<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
-   const ALLOCATIONS: std::ops::RangeInclusive<usize> = 3..=4;
+   const ALLOCATIONS: usize = 3;
    const LONGEST: usize = 0x400;
    let source = ix.source(SOURCE);
    let mut near = source.callers().into_iter().collect::<Vec<Func<'ix>>>();
-   near.extend(source);
+   near.extend(source.iter().copied());
    near.sort_unstable_by_key(|func| func.start);
    near.dedup_by_key(|func| func.start);
    near.retain(|func| func.size() <= LONGEST);
@@ -601,16 +666,61 @@ fn handle_new<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    };
    let (own, rest): (Vec<Func<'ix>>, Vec<Func<'ix>>) = near
       .into_iter()
-      .partition(|func| ALLOCATIONS.contains(&allocations(ix, func)));
-   let found = if own.is_empty() {
+      .partition(|func| allocations(ix, func) == ALLOCATIONS);
+   let mut found = if own.is_empty() {
       rest
          .into_iter()
-         .filter(|func| ALLOCATIONS.contains(&with_helpers(func)))
+         .filter(|func| with_helpers(func) == ALLOCATIONS)
          .collect::<Vec<Func<'ix>>>()
    } else {
       own
    };
+   if found.is_empty() {
+      // When construction allocates more, require a constructor in
+      // selectable.rs itself that fills the three words the scope clones.
+      found.extend(source.into_iter().filter(|func| {
+         func.size() <= LONGEST && allocations(ix, func) > ALLOCATIONS && builds_triple(ix, func)
+      }));
+   }
    crate::one("selection handle constructor", &found)
+}
+
+/// A triple takes only a return slot and initializes every word once.
+fn builds_triple(ix: &Index<'_>, func: &Func<'_>) -> bool {
+   let out = ix.isa.sret();
+   let steps = func.steps();
+   if write_extent(ix, func, out) != Handle::Triple.words() * 8
+      || super::stack_arity(ix, func).is_some()
+      || (1..4)
+         .filter_map(|n| ix.isa.arg(n))
+         .any(|reg| super::image::reads_before_writing(ix.isa, Some(ix.image), &steps, reg))
+   {
+      return false;
+   }
+   let mut writes = Vec::new();
+   for (step, mask) in steps.iter().zip(holders(ix.isa, &steps, out)) {
+      for access in accesses(ix, step) {
+         if mask & (1 << access.base) != 0 {
+            if !access.write {
+               return false;
+            }
+            writes.push((access.offset, access.size));
+         }
+      }
+   }
+   fills_triple(&mut writes)
+}
+
+fn fills_triple(writes: &mut [(isize, usize)]) -> bool {
+   writes.sort_unstable();
+   let mut end = 0;
+   for &(at, size) in writes.iter() {
+      if usize::try_from(at) != Ok(end) || !matches!(size, 8 | 16) {
+         return false;
+      }
+      end += size;
+   }
+   end == Handle::Triple.words() * 8
 }
 
 /// How many times `func` calls one allocator with an immediate size and
@@ -1192,4 +1302,20 @@ fn copies(ix: &Index<'_>, func: &Func<'_>, entry: Reg) -> usize {
       }
    });
    count.unwrap_or_else(|| read_extent(ix, func, entry))
+}
+
+#[cfg(test)]
+mod tests {
+   use super::fills_triple;
+
+   #[test]
+   fn the_return_slot_holds_three_complete_words() {
+      assert!(fills_triple(&mut [(16, 8), (0, 8), (8, 8)]));
+      assert!(fills_triple(&mut [(0, 16), (16, 8)]));
+      assert!(fills_triple(&mut [(0, 8), (8, 16)]));
+      assert!(!fills_triple(&mut [(0, 8), (16, 8)]));
+      assert!(!fills_triple(&mut [(0, 16), (8, 16)]));
+      assert!(!fills_triple(&mut [(0, 16), (16, 16)]));
+      assert!(!fills_triple(&mut [(0, 16), (16, 4), (20, 4)]));
+   }
 }

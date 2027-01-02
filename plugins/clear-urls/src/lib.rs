@@ -169,7 +169,10 @@ const SITES: &[Site] = &[
    },
    Site {
       domains: &["instagram.com", "threads.net", "threads.com"],
-      params:  &["xmt", "slof"],
+      params:  &[
+         "xmt", "slof", "cnvx", "igsi", "evlk", "stkn", "rpxt", "srtk", "dlrf", "xtok", "vrfl",
+         "obrf", "exln", "psln", "cplk", "mdxt",
+      ],
    },
    Site {
       domains: &["facebook.com", "fb.watch"],
@@ -583,7 +586,8 @@ struct ClearUrls;
 #[sunbird_sdk::plugin(
    grants: [messages, discord_write, http],
    description: "Automatically removes tracking elements from URLs you send",
-   version: "0.5.1",
+   version: "0.5.2",
+   min_sunbird: "2027.01.02.0130",
    author: "amaanq",
 )]
 impl Plugin for ClearUrls {

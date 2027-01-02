@@ -2929,8 +2929,8 @@ struct MessageLogger;
 #[sunbird_sdk::plugin(
    grants: [rewrite, discord_write, http, files, database, surfaces],
    description: "Temporarily logs deleted and edited messages.",
-   version: "0.6.5-cc.2",
-   min_sunbird: "2026.12.24.0100",
+   version: "0.6.5-cc.3",
+   min_sunbird: "2027.01.02.0130",
    author: "amaanq",
    tags: Hook,
    settings: Options,

@@ -18,6 +18,7 @@ use crate::{
    index::{
       Func,
       Index,
+      Isa,
       Native,
       Op,
       Reg,
@@ -43,6 +44,8 @@ const STRING: usize = 3 * size_of::<u64>();
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Autocomplete {
    pub build:      usize,
+   /// The number of words including the return slot.
+   pub args:       usize,
    pub state_size: usize,
    pub none:       u32,
    pub trigger:    usize,
@@ -223,18 +226,16 @@ fn copies_returned(ix: &Index<'_>, steps: &[Step], at: usize) -> bool {
          .any(|step| step.op == Op::Move { dst: ret, src: slot })
 }
 
-/// The x64 builders take twelve to fourteen integer-class words, including
-/// the return slot. The original slot is saved in the prologue and receives the final
-/// state copy.
+/// The x64 builder takes twelve words, or up to fourteen from 2.0.101966 on,
+/// which ends them in a `&dyn` context. The original return slot must still
+/// receive the final state copy.
 pub fn autocomplete(ix: &Index<'_>) -> Found<Autocomplete> {
    let func = builder(ix)?;
    let build = func.start;
-   let args = crate::locate::stack_arity(ix, &func);
-   if !matches!(args, Some(12..=14)) {
-      return Err(format!(
-         "the autocomplete builder {build:#x} takes {args:?} arguments"
-      ));
-   }
+   let args = match (ix.isa, crate::locate::stack_arity(ix, &func)) {
+      (Isa::X86_64 { .. }, Some(args @ 12..=14)) => args,
+      (_, count) => return Err(format!("unsupported autocomplete builder arity {count:?}")),
+   };
    let first = ix.isa.arg(0).ok_or("no return slot")?;
    let steps = seeded_steps(ix, func.flat_steps(), &[(first, 0)]);
    let regs = regs_of(ix, &steps);
@@ -309,6 +310,7 @@ pub fn autocomplete(ix: &Index<'_>) -> Found<Autocomplete> {
    let (label, insert, absent) = labelled_drop(ix, &steps, build, item_size)?;
    Ok(Autocomplete {
       build,
+      args,
       state_size,
       none: u32::try_from(none).map_err(|e| e.to_string())?,
       trigger,

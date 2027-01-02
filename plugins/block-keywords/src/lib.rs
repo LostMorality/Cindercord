@@ -560,9 +560,9 @@ struct BlockKeywords;
    settings: Options,
    grants: [rewrite, discord_write, surfaces],
    description: "Blocks messages containing specific user-defined keywords, as if the user sending them was blocked.",
-   version: "1.1.1",
+   version: "1.1.2",
    author: "Toxin.Zero",
-   min_sunbird: "2026.12.24.1700",
+   min_sunbird: "2027.01.02.0130",
    restart: true,
 )]
 impl Plugin for BlockKeywords {

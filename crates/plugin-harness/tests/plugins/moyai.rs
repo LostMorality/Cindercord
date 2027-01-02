@@ -37,10 +37,16 @@ fn taken() -> Vec<String> {
 }
 
 /// The sounds played until none came for longer than the gap between two.
-fn played() -> Vec<String> {
+/// Also whether each was seen on its own: two count as one where this thread
+/// stood still for the gap between them.
+fn watched() -> (Vec<String>, bool) {
    let mut played = Vec::new();
    let mut last = Instant::now();
+   let mut looked = last;
+   let mut each = true;
    while last.elapsed() < Duration::from_millis(900) {
+      each &= looked.elapsed() < Duration::from_millis(200);
+      looked = Instant::now();
       let new = taken();
       if !new.is_empty() {
          last = Instant::now();
@@ -48,21 +54,36 @@ fn played() -> Vec<String> {
       }
       thread::sleep(Duration::from_millis(5));
    }
-   played
+   (played, each)
+}
+
+fn played() -> Vec<String> {
+   watched().0
+}
+
+/// How many sounds `happen` plays, which is done again where a busy machine
+/// kept them from being counted.
+fn count(happen: impl Fn()) -> usize {
+   for _ in 0..5 {
+      taken();
+      happen();
+      if let (played, true) = watched() {
+         return played.len();
+      }
+   }
+   panic!("the machine is too busy to count sounds");
 }
 
 fn booms(app: &App, message: &Message) -> usize {
-   taken();
-   app.gateway(Event::MessageCreate, message);
-   played().len()
+   count(|| app.gateway(Event::MessageCreate, message))
 }
 
 fn event(app: &App, name: &str, json: &str) -> usize {
-   taken();
    let id = phoenix_runtime::gateway::event(name).expect("the build has the event");
-   phoenix_runtime::gateway::observe(id, json);
-   app.elapse(Duration::from_millis(50));
-   played().len()
+   count(|| {
+      phoenix_runtime::gateway::observe(id, json);
+      app.elapse(Duration::from_millis(50));
+   })
 }
 
 fn start(app: &App) -> Channel {

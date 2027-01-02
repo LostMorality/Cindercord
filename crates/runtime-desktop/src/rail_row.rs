@@ -15,6 +15,11 @@
 //! for the icons beside it, so it is cut to its own share of the row as it is
 //! laid out ([`fit_button`]).
 //!
+//! Discord drops a dragged server through the `Div` around the list, and takes
+//! the spot from zones on the entries, each listening for the pointer. So that
+//! `Div` holds the row, only its children go out of sight, and the zones turn
+//! with the entries ([`turn_zone`]).
+//!
 //! An entry paints its marker itself, at the left of its button. The hook on
 //! GPUI's `paint_quad` moves it ([`turned`]).
 //!
@@ -77,8 +82,17 @@ pub const ID: &str = "sunbird-server-row";
 pub const SIDE: f32 = 12.0 / 72.0;
 /// The gap between two entries: 8 of 72 pixels.
 const GAP: f32 = 8.0 / 72.0;
+/// The space above and below an icon in the row: 16 of 72 pixels.
+const ICON: f32 = SIDE + GAP / 2.0;
+/// How the IDs of the zones a dragged server can go to start, `{:?}` of where
+/// that is: beside an entry, onto it, or last in a folder.
+const ZONES: [&[u8]; 3] = [b"Edge {", b"Center(", FOLDER_END];
+const FOLDER_END: &[u8] = b"FolderEnd(";
 /// The widest a marker's own box may be. It is 8 of 72 pixels wide.
 const MARKER: f32 = 12.0 / 72.0;
+/// The ID of the `Div` around the list, which takes the drops. It is inside the
+/// one the render returns.
+pub const RAIL: &[u8] = b"rail";
 /// The ID of the box in an entry's button that opens its tooltip.
 const TOOLTIP: &[u8] = b"mana-tooltip-hover";
 /// `AlignItems::Center`.
@@ -87,6 +101,7 @@ const OVERFLOW_HIDDEN: u8 = 2;
 const OVERFLOW_SCROLL: u8 = 3;
 const DISPLAY_FLEX: u8 = 1;
 const FLEX_ROW: u8 = 0;
+const FLEX_COLUMN: u8 = 1;
 const FLEX_ROW_REVERSE: u8 = 2;
 /// `Length`'s tag for pixels, in the low word of an `Option<Length>`.
 const PIXELS: u64 = 0;
@@ -147,6 +162,14 @@ thread_local! {
    /// States the list moved on from. The next render has the drawer take their
    /// references.
    static SPENT: RefCell<Vec<State>> = const { RefCell::new(Vec::new()) };
+   /// The box for the list and the row, from the render until the layout that
+   /// follows it comes to the `Div` they go in ([`hold_row`]), with where the
+   /// children of the render's `Div` are, that one among them.
+   static PENDING: RefCell<Option<(RawDiv, RawDiv, Vec<usize>)>> =
+      const { RefCell::new(None) };
+   /// Which of those children took the row last. What is beside it, like the
+   /// list's scrollbar, goes out of sight in the next render.
+   static KEPT: Cell<Option<usize>> = const { Cell::new(None) };
    /// The window the row was last drawn in.
    static WINDOW: Cell<usize> = const { Cell::new(0) };
 }
@@ -314,6 +337,67 @@ pub fn fit_button(name: &[u8], s: &Style) {
    }
 }
 
+/// Turns the drop zone `div`, named `name` and laid out by `s` in the row.
+/// Discord measures it down from the icon's top and makes it as wide as the
+/// rail, with the line that shows where the server goes inside. Whether `div`
+/// is such a zone.
+///
+/// # Safety
+///
+/// `div` is a live `Div` no one else touches during the call.
+pub unsafe fn turn_zone(name: &[u8], div: *mut u8, s: &Style) -> bool {
+   let row = height();
+   if row <= 0.0 || !ZONES.iter().any(|zone| name.starts_with(zone)) {
+      return false;
+   }
+   let px = |field| s.read::<u64>(field).and_then(pixels);
+   let (Some(top), Some(width), Some(height)) =
+      (px(s.at.inset[0]), px(s.at.size[0]), px(s.at.size[1]))
+   else {
+      return true;
+   };
+   // A turned one is no longer as wide as the rail.
+   if cut(row, width).is_none() {
+      return true;
+   }
+   let [start, end] = ends();
+   let (from, long, above) = if name.starts_with(FOLDER_END) {
+      // It lies in a slot of its own, as wide as an entry in the row and as
+      // high as the zone.
+      let long = 2.0_f32.mul_add(-SIDE, 1.0) * row;
+      (SIDE * row, long, (height - row) / 2.0)
+   } else {
+      // From the edge of the button, which ends half a gap past its icon.
+      ((GAP / 2.0).mul_add(row, top), height, -row * ICON)
+   };
+   s.length(s.at.inset[start], gpui_px(from));
+   s.length(s.at.inset[end], LENGTH_AUTO);
+   s.length(s.at.inset[0], gpui_px(above));
+   s.length(s.at.size[0], gpui_px(long));
+   s.length(s.at.size[1], gpui_px(row));
+   // SAFETY: the caller's `Div`, whose children are live and not laid out yet.
+   unsafe {
+      let line = views::children(div)
+         .and_then(<[_]>::first)
+         .and_then(|child| views::root_div(child));
+      if let Some(line) = line {
+         restyle(line, |s| {
+            let insets = s.at.inset;
+            let turned = [(start, 0), (end, 2), (0, 3), (2, 1)]
+               .map(|(to, from)| (insets[to], s.read::<u64>(insets[from])));
+            let [wide, high] = s.at.size;
+            let sizes = [(wide, s.read::<u64>(high)), (high, s.read::<u64>(wide))];
+            for (field, length) in turned.into_iter().chain(sizes) {
+               if let Some(length) = length {
+                  s.length(field, length);
+               }
+            }
+         });
+      }
+   }
+   true
+}
+
 /// The pixels of the margin `length`, which a theme may have set, on a button
 /// that fills an entry `entry` pixels wide.
 fn margin(length: u64, entry: f32) -> f32 {
@@ -461,9 +545,12 @@ pub fn place_panel(style: *mut u8) {
    if !active() || style.is_null() {
       return;
    }
-   let (Some(layout), Some(rail)) = (gpui::layout(), crate::sidebar::rail_width()) else {
+   let (Some(layout), Some(rail)) = (gpui::layout(), crate::sidebar::rail().filter(|w| *w > 0.0))
+   else {
       return;
    };
+   // The row is as high as the rail is wide on screen, with Discord's zoom.
+   let rail = (rail + crate::sidebar::RAIL_BORDER) * height() / rail;
    let at = &layout.style;
    // SAFETY: the workspace hands the box its live `StyleRefinement`.
    let style = unsafe { Style::at(style, at) };
@@ -524,14 +611,11 @@ fn build(
       return None;
    }
    let mut row = gpui::h_row(0.0, false)?;
-   let mut frame = gpui::raw_div()?;
-   let mut list = RawDiv::zeroed();
-   // SAFETY: `out` holds the render's finished `Div`, `size` bytes.
-   unsafe { std::ptr::copy_nonoverlapping(out, list.as_mut_ptr(), size) };
-   let mut background = None;
+   let mut list = gpui::raw_div()?;
    style_div(&mut list, |s| {
-      background = s.read::<[u8; 0x48]>(s.at.background);
-      // The frame clips it there, but its entries still draw for `saw`.
+      // The rail clips it there, but its entries still draw for `saw`.
+      s.set(s.at.display, DISPLAY_FLEX);
+      s.set(s.at.flex_direction, FLEX_COLUMN);
       s.set(s.at.position, POSITION_ABSOLUTE);
       s.length(s.at.inset[0], gpui_px(height));
       s.length(s.at.inset[3], gpui_px(0.0));
@@ -598,22 +682,51 @@ fn build(
    if after {
       row = push_div(row, spring()?);
    }
-   style_div(&mut frame, |s| {
-      s.lengths(&s.at.size, W_FULL);
-      s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
-      s.set(s.at.overflow_y, OVERFLOW_HIDDEN);
-      if let Some(background) = background {
-         s.raw(s.at.background, background);
-      }
-   });
-   let mut frame = push_div(push_div(frame, list), row);
    if let Some(bin) = empty_spent(draw) {
-      frame = push_div(frame, bin);
+      row = push_div(row, bin);
    }
-   // SAFETY: the frame is a `Div` of the same `size` bytes, which takes the
-   // rail's place in the render's return slot.
-   unsafe { std::ptr::copy_nonoverlapping(frame.as_ptr(), out, size) };
+   // SAFETY: the render's finished `Div`, around the one that takes the row.
+   unsafe {
+      PENDING.set(Some((list, row, views::places(views::children(out)?)?)));
+      if let Some(kept) = KEPT.take() {
+         views::hide_beside(out, kept);
+      }
+      restyle(out, fill);
+   }
    Some(())
+}
+
+/// Puts what [`build`] made into the `Div` at `div`, named [`RAIL`], and its
+/// own children out of sight below the row.
+///
+/// # Safety
+///
+/// `div` is a live `Div` no one else touches, its children not laid out yet.
+pub unsafe fn hold_row(div: *mut u8) {
+   let Some((mut list, row, places)) = PENDING.take() else {
+      return;
+   };
+   KEPT.set(places.iter().position(|&at| at == div.addr()));
+   let Some(size) = gpui::layout().map(|at| at.div.size) else {
+      return;
+   };
+   let mut rail = RawDiv::zeroed();
+   // SAFETY: the caller's `Div` of `size` bytes, which `build` checked, moved
+   // out and back. `list` is another, with no children yet.
+   unsafe {
+      std::ptr::copy_nonoverlapping(div, rail.as_mut_ptr(), size);
+      views::swap_children(rail.as_mut_ptr(), list.as_mut_ptr());
+      let rail = push_div(push_div(rail, list), row);
+      std::ptr::copy_nonoverlapping(rail.as_ptr(), div, size);
+      restyle(div, fill);
+   }
+}
+
+/// Has the `Div` styled by `s` fill the row and clip to it.
+fn fill(s: &Style) {
+   s.lengths(&s.at.size, W_FULL);
+   s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
+   s.set(s.at.overflow_y, OVERFLOW_HIDDEN);
 }
 
 /// Moves `states` along with their entries when the list goes from the kinds

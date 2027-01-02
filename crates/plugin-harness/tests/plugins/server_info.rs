@@ -93,3 +93,31 @@ scenario!(
       assert!(open().is_empty());
    }
 );
+
+scenario!(
+   asks_again_how_people_are_after_a_refusal,
+   offers = Surface::Menus,
+   |app| {
+      let (server, user) = (app.server(), app.user());
+      user.befriend();
+      let _member = server.member(user);
+      app.press_menu_row(
+         "guild",
+         &json!({ "guild_id": server.id().to_string() }),
+         &["server-info"],
+      );
+      app.page().press_box(0);
+      assert!(app.member_requests().is_empty());
+      app.offers(Surface::Presence);
+      // To the first tab and back.
+      app.page().press_box(0);
+      app.page().press_box(0);
+      let asked = app.member_requests();
+      assert_eq!(asked.len(), 1);
+      assert_eq!(asked[0].1, json!({
+         "guild": server.id().to_string(),
+         "user_ids": [user.id().to_string()],
+         "presences": true,
+      }));
+   }
+);

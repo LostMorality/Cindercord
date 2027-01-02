@@ -84,17 +84,20 @@ pub struct Notice {
    /// Whether it has an Open button, which runs the plugin's `onPress`.
    pub pressable: bool,
    pub picture:   Option<Picture>,
-   /// Sunbird's own buttons, each closing the banner as it runs.
+   /// Sunbird's own buttons and a wasm plugin's link, each closing the banner
+   /// as it runs.
    pub actions:   Vec<NoticeAction>,
 }
 
-/// A button on one of Sunbird's own banners.
+/// A button on one of Sunbird's own banners, or a wasm plugin's link.
 #[derive(Clone)]
 pub struct NoticeAction {
    pub label:   String,
    pub primary: bool,
    /// Runs off the render thread.
    pub run:     Arc<dyn Fn() + Send + Sync>,
+   /// The wasm session whose link it opens, for [`remove_links`].
+   pub session: Option<u64>,
 }
 
 impl NoticeAction {
@@ -103,6 +106,7 @@ impl NoticeAction {
          label: label.to_owned(),
          primary,
          run: Arc::new(run),
+         session: None,
       }
    }
 }
@@ -326,6 +330,26 @@ pub fn remove_plugin(plugin: &str) {
    }
 }
 
+/// Takes the link of the wasm session `session` off its banners, which stay to
+/// be read.
+pub fn remove_links(session: u64) {
+   let mut shown = shown();
+   let mut changed = false;
+   for shown in shown.iter_mut() {
+      let linked = |action: &NoticeAction| action.session == Some(session);
+      if shown.notice.actions.iter().any(linked) {
+         Arc::make_mut(&mut shown.notice)
+            .actions
+            .retain(|action| !linked(action));
+         changed = true;
+      }
+   }
+   if changed {
+      drop(shown);
+      crate::modal::refresh_overlays();
+   }
+}
+
 static BUTTON_VTBL: RcFnVtbl = RcFnVtbl {
    drop_in_place: std::ptr::null(),
    size:          size_of::<u64>(),
@@ -384,10 +408,12 @@ unsafe extern "C" fn action_callback(
          .find(|shown| shown.id == id)
          .and_then(|shown| shown.notice.actions.get(usize::try_from(index).ok()?))
          .map(|action| Arc::clone(&action.run));
+      // One gone since the frame leaves its banner to be read.
+      let Some(run) = run else {
+         return;
+      };
       dismiss(id);
-      if let Some(run) = run {
-         std::thread::spawn(move || run());
-      }
+      std::thread::spawn(move || run());
    });
 }
 
@@ -834,8 +860,38 @@ pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
 mod tests {
    use super::*;
 
+   /// Held by each test that turns [`READY`] on.
+   static BANNERS: Mutex<()> = Mutex::new(());
+
+   #[test]
+   fn a_closed_session_takes_only_its_links_off_its_banners() {
+      let _banners = BANNERS.lock().unwrap_or_else(PoisonError::into_inner);
+      READY.store(true, Ordering::Release);
+      let plain = show(Notice::plain("plugin", "New login", None)).unwrap();
+      let [old, new] = [1, 2].map(|session| {
+         show(Notice {
+            actions: vec![NoticeAction {
+               session: Some(session),
+               ..NoticeAction::new("Open", true, || {})
+            }],
+            ..Notice::plain("plugin", "New quest", None)
+         })
+         .unwrap()
+      });
+      remove_links(1);
+      let links = shown()
+         .iter()
+         .map(|shown| (shown.id, shown.notice.actions.len()))
+         .collect::<Vec<_>>();
+      assert_eq!(links, [(plain, 0), (old, 0), (new, 1)]);
+      remove_plugin("plugin");
+      assert!(![plain, old, new].into_iter().any(is_shown));
+      READY.store(false, Ordering::Release);
+   }
+
    #[test]
    fn one_update_notice_shows_until_it_is_taken() {
+      let _banners = BANNERS.lock().unwrap_or_else(PoisonError::into_inner);
       READY.store(true, Ordering::Release);
       let notice = || {
          Notice {

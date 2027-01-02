@@ -781,8 +781,8 @@ fn path(prefix: &str, suffix: &str) -> Route {
    platform: "desktop",
    grants: [discord_write, gateway, surfaces],
    description: "Enhance specific Quest features, disable annoyances, or completely remove Quests.",
-   version: "1.1.0",
-   min_sunbird: "2026.12.20.1823",
+   version: "1.1.1",
+   min_sunbird: "2027.01.02.0130",
    author: "Glitxh, based on Equicord's Questify by Etorix",
 )]
 impl Plugin for Questify {

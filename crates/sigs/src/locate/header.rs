@@ -1392,7 +1392,7 @@ fn node_refinement(ix: &Index<'_>, line_height: usize) -> Option<(usize, usize)>
 }
 
 /// `reg += style; arg1 = reg; call typography` at `at`: the style and the
-/// call's index.
+/// call's index. macOS x86-64 2.0.102170 adds in `arg1` itself.
 fn added_style(ix: &Index<'_>, steps: &[Step], at: usize) -> Option<(u32, usize)> {
    const PICK: usize = 12;
    let arg1 = ix.isa.arg(1)?;
@@ -1407,16 +1407,11 @@ fn added_style(ix: &Index<'_>, steps: &[Step], at: usize) -> Option<(u32, usize)
    let call = window
       .iter()
       .position(|step| matches!(step.op, Op::Call(_)))?;
-   window[..call]
-      .iter()
-      .any(|step| {
-         step.op
-            == Op::Move {
-               dst: arg1,
-               src: reg,
-            }
-      })
-      .then_some((style, at + 1 + call))
+   let mut passed = false;
+   flow::follow(ix.isa, &window[..=call], reg, |_, holds| {
+      passed = holds(arg1);
+   });
+   passed.then_some((style, at + 1 + call))
 }
 
 /// macOS x86-64 2.0.101557 outlines the add into `style(bold) = bold +
@@ -1615,6 +1610,23 @@ mod tests {
       BASE,
       macho,
    };
+
+   #[test]
+   fn style_must_reach_the_typography_call() {
+      let locate = |last: u8| {
+         let code = vec![
+            0x48, 0x83, 0xC2, 0x13, // add rdx, 0x13
+            0x48, 0x89, 0xD6, // mov rsi, rdx
+            0x48, 0x89, last, // mov rsi, rsi or rcx
+            0xE8, 0, 0, 0, 0, 0xC3,
+         ];
+         let image = macho(code, &[1, 15, 1]);
+         let ix = Index::new(&image, Isa::X86_64 { win64: false });
+         super::added_style(&ix, &ix.func(BASE).unwrap().steps(), 0)
+      };
+      assert_eq!(locate(0xF6), Some((0x13, 3)));
+      assert_eq!(locate(0xCE), None);
+   }
 
    #[test]
    fn rejects_distinct_style_getters_in_one_setter() {

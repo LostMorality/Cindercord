@@ -543,8 +543,8 @@ struct GlobalBadges;
 #[sunbird_sdk::plugin(
    grants: [discord_write, http, surfaces],
    description: "Adds global badges from other client mods",
-   version: "0.6.0",
-   min_sunbird: "2026.12.19.2012",
+   version: "0.6.1",
+   min_sunbird: "2027.01.02.0130",
    author: "iFlex0x, wolfieeeeeeee",
    warning: "Fetches badges from Equibadges (badges.equicord.org)",
 )]

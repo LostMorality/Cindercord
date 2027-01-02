@@ -316,9 +316,9 @@ struct ContentWarning;
    platform: "desktop",
    grants: [gateway, surfaces],
    description: "Allows you to specify certain trigger words that will be blurred by default. Hovering/Clicking on the blurred content will reveal it.",
-   version: "1.0.0",
+   version: "1.1.0",
    author: "camila314",
-   min_sunbird: "2026.12.26.0600",
+   min_sunbird: "2027.01.02.0130",
 )]
 impl Plugin for ContentWarning {
    async fn init() -> Result<(), String> {

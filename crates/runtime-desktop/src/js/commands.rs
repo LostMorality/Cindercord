@@ -267,16 +267,21 @@ fn reply_body<'js>(ctx: &Ctx<'js>, sent: &serde_json::Value) -> Value<'js> {
       .unwrap_or_else(|| Value::new_undefined(ctx.clone()))
 }
 
-/// Runs the JS or else the wasm command `name` with `input`.
-pub fn run_any(
-   ctx: Option<&Ctx<'_>>,
+/// Runs the JS or else the wasm command `name` with `input`. A wasm command
+/// may wait on a JS plugin, so it runs once the JS engine is free.
+pub fn run_any(name: &str, input: Input<'_>, channel: &str) -> Outcome {
+   run_sent(name, input, channel, None)
+}
+
+/// [`run_any`] for a command typed in the message `sent`, when there is one.
+pub fn run_sent(
    name: &str,
    input: Input<'_>,
    channel: &str,
    sent: Option<&serde_json::Value>,
 ) -> Outcome {
-   let js = ctx.map_or(Outcome::Unknown, |ctx| {
-      run(ctx, name, input.clone(), channel, sent)
+   let js = phoenix_runtime::engine().map_or(Outcome::Unknown, |engine| {
+      engine.with(|ctx| run(&ctx, name, input.clone(), channel, sent))
    });
    let Outcome::Unknown = js else {
       return js;
@@ -285,15 +290,6 @@ pub fn run_any(
       Some(CommandOutcome::Send(text)) => Outcome::Send(text),
       Some(CommandOutcome::Nothing) => Outcome::Nothing,
       None => Outcome::Unknown,
-   }
-}
-
-/// Runs the JS or else the wasm command `name` with `input`, on the JS engine
-/// when there is one.
-pub fn run_now(name: &str, input: Input<'_>, channel: &str) -> Outcome {
-   match phoenix_runtime::engine() {
-      Some(engine) => engine.with(|ctx| run_any(Some(&ctx), name, input, channel, None)),
-      None => run_any(None, name, input, channel, None),
    }
 }
 

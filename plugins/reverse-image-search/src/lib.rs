@@ -17,6 +17,7 @@ use sunbird::plugin::{
       Choice,
       MenuSide,
       MessageAction,
+      UiError,
       add_message_action,
       choose,
    },
@@ -231,8 +232,8 @@ struct ReverseImageSearch;
 #[sunbird_sdk::plugin(
    grants: [http, surfaces],
    description: "Adds ImageSearch to image context menus",
-   version: "1.0.3",
-   min_sunbird: "2026.12.25.1200",
+   version: "1.0.4",
+   min_sunbird: "2027.01.02.0130",
    author: "Lil Poop",
 )]
 impl Plugin for ReverseImageSearch {
@@ -253,7 +254,15 @@ impl Plugin for ReverseImageSearch {
       };
       match add_message_action(0, &action) {
          Ok(handle) => {
-            let _ = handle.place(MenuSide::With, MenuRow::CopyLink.name());
+            // Phones have one place for it.
+            if let Err(err) = handle.place(MenuSide::With, MenuRow::CopyLink.name())
+               && err != UiError::NotOnThisPlatform
+            {
+               write(
+                  Level::Warn,
+                  &format!("reverse-image-search: the row stays last: {}", err.name()),
+               );
+            }
             ACTION.set(Some(handle));
          },
          Err(err) => write(Level::Info, &format!("reverse-image-search: no message action: {}", err.name())),

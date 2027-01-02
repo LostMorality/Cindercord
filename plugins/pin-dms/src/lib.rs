@@ -1006,7 +1006,12 @@ fn register_menu(
 ) {
    match ui::add_menu_action(tag.into(), target, menu) {
       Ok(action) => {
-         let _ = action.place(MenuSide::Before, below.name());
+         if let Err(err) = action.place(MenuSide::Before, below.name()) {
+            write(
+               Level::Warn,
+               &format!("pin-dms: {:?} stays last: {}", menu.row.label, err.name()),
+            );
+         }
          actions.push(action);
       },
       Err(err) => {
@@ -1035,8 +1040,8 @@ struct PinDms;
    grants: [gateway],
    platform: "desktop",
    description: "Allows you to pin private channels to the top of your DM list. To pin/unpin or re-order pins, right click DMs",
-   version: "0.1.3",
-   min_sunbird: "2026.12.24.0100",
+   version: "0.1.4",
+   min_sunbird: "2027.01.02.0130",
    author: "Based on Vencord's PinDMs by Ven and Aria",
 )]
 impl Plugin for PinDms {

@@ -45,77 +45,94 @@ use sunbird_sdk::{
    WindowOp,
 };
 
+/// How often the open channel is checked, where the host sends no event when
+/// it changes or the channel isn't looked up yet.
 const PLACE_POLL_MS: u32 = 500;
-/// Discord writes a new post to its cache within a few seconds.
-const CACHE_TRIES: u8 = 10;
-
-/// Between looks at a post the cache lacks, and, where the host tells when the
-/// channel changes, between the looks that only make up for a missed one.
+/// How often it is checked otherwise, to make up for a missed event.
 const TOLD_POLL_MS: u32 = 5000;
+/// The most polls between two looks for a channel Discord's cache lacks. The
+/// wait doubles up to it, since a new post is cached within a few seconds.
+const MAX_WAIT: u32 = 60;
+
+/// The open channel and its button.
+#[derive(Default)]
+struct Look {
+   label:   String,
+   /// The channel and its server.
+   open:    Option<(u64, Option<u64>)>,
+   /// Whether `open` was looked up.
+   checked: bool,
+   /// Polls left until the next look, and how many the one after waits.
+   retry:   u32,
+   wait:    u32,
+   button:  Option<Mounted>,
+}
 
 thread_local! {
-   static BUTTON: RefCell<Option<Mounted>> = const { RefCell::new(None) };
    static CHANGES: RefCell<Option<Listener>> = const { RefCell::new(None) };
    static LOOK: RefCell<Look> = RefCell::new(Look::default());
 }
 
-/// The button's label, the channel it was last settled for, and the looks left
-/// at one the cache lacks.
-#[derive(Default)]
-struct Look {
-   label: String,
-   shown: Option<u64>,
-   tries: u8,
-}
-
-/// Shows or hides the button for the open channel. Whether it is settled.
-async fn look() -> bool {
-   let channel = current_place().channel;
-   let (label, asks) = LOOK.with_borrow_mut(|look| {
-      if channel != look.shown {
-         look.shown = channel;
-         look.tries = CACHE_TRIES;
-      }
-      (look.label.clone(), look.tries > 0)
-   });
-   let Some(id) = channel else {
-      show(&label, false);
-      return true;
-   };
-   if !asks {
-      return true;
-   }
-   let post = forum_post(id).await;
-   LOOK.with_borrow_mut(|look| {
-      // Another channel opened meanwhile.
-      if look.shown != channel {
-         return false;
-      }
-      look.tries = if post.is_some() { 0 } else { look.tries.saturating_sub(1) };
-      show(&label, post != Some(true));
-      look.tries == 0
-   })
-}
-
-/// Whether `channel` is a post in a forum or a media channel, none while the
-/// cache lacks it.
-async fn forum_post(channel: u64) -> Option<bool> {
-   let query = "SELECT coalesce(json_extract(CAST(p.v AS TEXT), '$.type'), 0) IN (15, 16) FROM \
-                (SELECT json_extract(CAST(v AS TEXT), '$.parent_id') || '' AS parent FROM \
-                channels WHERE k LIKE ? LIMIT 1) AS c LEFT JOIN channels AS p ON p.k LIKE '%' || \
-                substr('00000000000000000000' || c.parent, -20)";
-   match sql(query.to_owned(), vec![format!("%{channel:020}")]).await {
+// A missing row or uncached parent leaves the button hidden until the next
+// lookup.
+async fn eligible(channel: u64, guild: Option<u64>) -> Option<bool> {
+   let query = "SELECT CASE WHEN json_extract(CAST(c.v AS TEXT), '$.type') = 11 THEN \
+                json_extract(CAST(p.v AS TEXT), '$.type') NOT IN (15, 16) ELSE 1 END FROM \
+                channels c LEFT JOIN channels p ON p.k = substr(c.k, 1, 21) || \
+                substr('00000000000000000000' || json_extract(CAST(c.v AS TEXT), '$.parent_id'), \
+                -20) WHERE c.k = ?";
+   let key = format!("{:020}:{channel:020}", guild.unwrap_or(0));
+   match sql(query.to_owned(), vec![key]).await {
       Ok(found) => {
          match found.rows.first()?.first()? {
-            Cell::Integer(post) => Some(*post != 0),
+            Cell::Integer(value) => Some(*value != 0),
             _ => None,
          }
       },
       Err(err) => {
          write(Level::Warn, &format!("reading the channel: {err}"));
-         Some(false)
+         None
       },
    }
+}
+
+/// Shows or hides the button for the open channel. Whether it is settled.
+async fn look() -> bool {
+   let place = current_place();
+   let open = place.channel.map(|id| (id, place.guild));
+   let due = LOOK.with_borrow_mut(|look| {
+      if look.open != open {
+         look.open = open;
+         look.checked = false;
+         look.retry = 0;
+         look.wait = 1;
+         look.button = None;
+      }
+      !look.checked && look.retry == 0
+   });
+   let Some((channel, guild)) = open else {
+      return true;
+   };
+   if due {
+      let allowed = eligible(channel, guild).await;
+      let now = current_place();
+      LOOK.with_borrow_mut(|look| {
+         // Another channel opened meanwhile, or another look was quicker.
+         if (now.channel, now.guild) != (Some(channel), guild) || look.open != open || look.checked {
+            return;
+         }
+         if let Some(allowed) = allowed {
+            look.checked = true;
+            if allowed {
+               look.button = button(&look.label);
+            }
+         } else {
+            look.retry = look.wait;
+            look.wait = MAX_WAIT.min(look.wait * 2);
+         }
+      });
+   }
+   LOOK.with_borrow(|look| look.open == open && look.checked)
 }
 
 fn jump_to_top(place: Place) {
@@ -125,11 +142,10 @@ fn jump_to_top(place: Place) {
    let guild = place
       .guild
       .map_or_else(|| "@me".to_owned(), |guild| guild.to_string());
-   // No message is older than the channel, so its own id finds the first one.
-   let url = format!("discord://-/channels/{guild}/{channel}/{channel}");
    // Without it the message only flashes.
    let _ = call(Surface::Window.name(), WindowOp::NoFlash.name(), "{}");
-   if let Err(err) = open_url(&url) {
+   // No message is older than the channel, so its own id finds the first one.
+   if let Err(err) = open_url(&format!("discord://-/channels/{guild}/{channel}/{channel}")) {
       write(
          Level::Warn,
          &format!("opening the first message: {}", err.name()),
@@ -137,14 +153,7 @@ fn jump_to_top(place: Place) {
    }
 }
 
-fn show(label: &str, on: bool) {
-   if BUTTON.with_borrow(Option::is_some) == on {
-      return;
-   }
-   if !on {
-      BUTTON.set(None);
-      return;
-   }
+fn button(label: &str) -> Option<Mounted> {
    let look = Component::Button(Button {
       label:    label.to_owned(),
       icon:     Some(Icon::Mana("ArrowLargeUp".to_owned())),
@@ -153,8 +162,11 @@ fn show(label: &str, on: bool) {
       disabled: false,
    });
    match Node::create(0, &look).and_then(|node| mount(Slot::HeaderActions.name(), &node)) {
-      Ok(mounted) => BUTTON.set(Some(mounted)),
-      Err(err) => write(Level::Warn, &format!("no header button: {}", err.name())),
+      Ok(mounted) => Some(mounted),
+      Err(err) => {
+         write(Level::Warn, &format!("no header button: {}", err.name()));
+         None
+      },
    }
 }
 
@@ -164,9 +176,10 @@ struct JumpToTop;
    platform: "desktop",
    grants: [gateway, surfaces],
    description: "Adds a button to jump to the first message in a channel",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Kaerion",
-   min_sunbird: "2026.12.24.1700",
+   enabled: false,
+   min_sunbird: "2027.01.02.0130",
 )]
 impl Plugin for JumpToTop {
    async fn init() -> Result<(), String> {
@@ -175,8 +188,9 @@ impl Plugin for JumpToTop {
    }
 
    async fn deferred(_tag: u32, _id: u64) {
-      let asked = [("JUMP_TO_TOP".to_owned(), "Jump To Top".to_owned())];
-      let label = discord_texts(&asked).pop().unwrap_or_default();
+      let label = "Jump To Top".to_owned();
+      let asked = [("JUMP_TO_TOP".to_owned(), label.clone())];
+      let label = discord_texts(&asked).pop().unwrap_or(label);
       LOOK.with_borrow_mut(|look| look.label = label);
       CHANGES.set(
          listen(
@@ -191,6 +205,7 @@ impl Plugin for JumpToTop {
       loop {
          let settled = look().await;
          sleep(if told && settled { TOLD_POLL_MS } else { PLACE_POLL_MS }).await;
+         LOOK.with_borrow_mut(|look| look.retry = look.retry.saturating_sub(1));
       }
    }
 
@@ -198,9 +213,9 @@ impl Plugin for JumpToTop {
       look().await;
    }
 
-   async fn ui_event(_tag: u32, event: Event, _place: Place) {
+   async fn ui_event(_tag: u32, event: Event, place: Place) {
       if matches!(event, Event::Press) {
-         jump_to_top(current_place());
+         jump_to_top(place);
       }
    }
 }

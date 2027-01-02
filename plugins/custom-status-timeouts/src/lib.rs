@@ -421,9 +421,9 @@ struct CustomStatusTimeouts;
    settings: Options,
    grants: [gateway, discord_write, surfaces],
    description: "Adds configurable timeout presets to the status (presence) menu.",
-   version: "1.0.1",
+   version: "1.1.0",
    author: "Kiri, thororen",
-   min_sunbird: "2026.12.24.1700",
+   min_sunbird: "2027.01.02.0130",
    tags: Status,
 )]
 impl Plugin for CustomStatusTimeouts {

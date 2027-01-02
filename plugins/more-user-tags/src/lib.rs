@@ -1032,8 +1032,8 @@ struct MoreUserTags;
    tags: Hook,
    grants: [gateway, surfaces],
    description: "Adds tags for webhooks and moderative roles (owner, admin, etc.)",
-   version: "1.0.4",
-   min_sunbird: "2026.12.24.1700",
+   version: "1.1.0",
+   min_sunbird: "2027.01.02.0130",
    author: "Cynosphere, sunnie, RyanCaoDev, LordElias, AutumnVN, Hen, meowabyte",
 )]
 impl Plugin for MoreUserTags {

@@ -81,6 +81,8 @@ enum Hook {
    UserMenu,
    /// The menu under a server's name.
    HeaderMenu,
+   /// Listened on only for the host to tell a channel's type.
+   Typed,
 }
 
 /// Which roles come first in the lists.
@@ -1328,6 +1330,14 @@ fn menu_rows(tag: Hook) -> Option<String> {
    ))
 }
 
+/// Whether the `menus` payload of a channel menu is on a server's channel: a
+/// group DM has no permissions, and the original leaves threads alone.
+fn in_server(payload: &str) -> bool {
+   let kind = Value::parse(payload)
+      .and_then(|payload| payload.get("context")?.get("type")?.unsigned());
+   !matches!(kind, Some(1 | 3 | 10..=12))
+}
+
 /// Listens for a menu's rows and presses, `None` where the host has no such
 /// menu.
 fn listen_menu(tag: Hook) -> Option<[Listener; 2]> {
@@ -1406,7 +1416,7 @@ struct PermissionsViewer;
    tags: Hook,
    settings: Options,
    description: "View the permissions a user or channel has, and the roles of a server",
-   version: "1.3.3",
+   version: "1.3.4",
    author: "yuax",
 )]
 impl Plugin for PermissionsViewer {
@@ -1424,6 +1434,16 @@ impl Plugin for PermissionsViewer {
             None => plain.extend(target.and_then(|target| plain_row(tag, target))),
          }
       }
+      hooks.extend(
+         listen(
+            u32::from(Hook::Typed),
+            Surface::Menus.name(),
+            MenusKind::Rows.name(),
+            r#"{"target":"thread"}"#,
+         )
+         .inspect_err(|err| write(Level::Warn, &format!("channel types: {}", err.name())))
+         .ok(),
+      );
       MENU_HOOKS.set(hooks);
       MENUS.set(plain);
       // A shield after the roles on profiles, like the original's; without
@@ -1512,9 +1532,10 @@ impl Plugin for PermissionsViewer {
       open_from(tag, id).await;
    }
 
-   fn surface_filter(tag: Hook, _area: String, kind: String, _payload: String) -> Option<String> {
+   fn surface_filter(tag: Hook, _area: String, kind: String, payload: String) -> Option<String> {
       if menu(tag).is_some() {
-         return (kind == MenusKind::Rows.name())
+         return (kind == MenusKind::Rows.name()
+            && (tag != Hook::ChannelMenu || in_server(&payload)))
             .then(|| menu_rows(tag))
             .flatten();
       }

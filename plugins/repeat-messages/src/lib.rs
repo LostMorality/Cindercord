@@ -187,9 +187,9 @@ struct RepeatMessages;
    platform: "desktop",
    grants: [discord_write, surfaces],
    description: "Allows you to repeat messages quickly. If you hold shift while clicking the Repeat option, it will reply to the message.",
-   version: "1.0.1",
+   version: "1.1.0",
    author: "Tolgchu, thororen",
-   min_sunbird: "2026.12.24.1700",
+   min_sunbird: "2027.01.02.0130",
    tags: Hook,
 )]
 impl Plugin for RepeatMessages {

@@ -341,8 +341,8 @@ struct PetPet;
    grants: [discord_write, files, gateway, http, messages],
    tags: Hook,
    description: "Adds a /petpet slash command to create headpet gifs from any image",
-   version: "1.0.1",
-   min_sunbird: "2026.12.25.1200",
+   version: "1.1.0",
+   min_sunbird: "2027.01.02.0130",
    author: "V, u32",
 )]
 impl Plugin for PetPet {

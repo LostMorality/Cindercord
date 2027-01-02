@@ -84,11 +84,17 @@ pub fn listened(listener: &SurfaceListener) -> Result<(), SurfaceError> {
          crate::navigate::watch();
          Ok(())
       },
+      crate::dm_list::KIND => {
+         crate::dm_list::listened(listener)?;
+         crate::navigate::watch();
+         Ok(())
+      },
       kind => Err(unhooked(AREA, kind)),
    }
 }
 
-pub fn unlistened(_listener: &SurfaceListener) {
+pub fn unlistened(listener: &SurfaceListener) {
+   crate::dm_list::unlistened(listener.id);
    crate::navigate::unwatch();
 }
 

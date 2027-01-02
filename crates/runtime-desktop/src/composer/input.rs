@@ -608,6 +608,7 @@ pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize
       return;
    }
    DRAWN.store(channel as u64, Ordering::Relaxed);
+   crate::dm_list::opened(Some(channel as u64));
    #[cfg(x86_desktop)]
    // SAFETY: forwarded from the caller; the render returned its leases.
    unsafe {
@@ -615,7 +616,7 @@ pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize
    }
    #[cfg(all(x86_desktop, windows))]
    if PANE.load(Ordering::Relaxed) != pane {
-      crate::unread_badge::active::pane_drawn(pane);
+      crate::active_badge::pane_drawn(pane);
    }
    PANE.store(pane, Ordering::Relaxed);
    let pane = ptr::with_exposed_provenance::<u8>(pane);

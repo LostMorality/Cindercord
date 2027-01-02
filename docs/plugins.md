@@ -79,6 +79,7 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [greet-sticker-picker-plus](../plugins/greet-sticker-picker-plus) | Pick which sticker the wave button sends, greet join messages with any sticker, and send greets as normal replies |
 | [hide-client-badges](../plugins/hide-client-badges) | Hides client mod badges, and optionally Nitro and boost badges, so profiles show only Discord's own |
 | [hide-composer-buttons](../plugins/hide-composer-buttons) | Hides extra buttons in the message bar (Gift, Voice Message, etc.) |
+| [hide-group-dms](../plugins/hide-group-dms) | Hide group DMs from your DM list without leaving them by right clicking them. |
 | [hide-media](../plugins/hide-media) | Hides attachments, link previews and stickers until you show them |
 | [horizontal-server-list](../plugins/horizontal-server-list) | Shows the server list in a row across the top or bottom of the window |
 | [i-love-spam](../plugins/i-love-spam) | Do not hide messages from likely spammers |
@@ -117,7 +118,6 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [no-unblock-to-jump](../plugins/no-unblock-to-jump) | Jumps to messages from blocked or ignored users without asking you to unblock them |
 | [normalize-message-links](../plugins/normalize-message-links) | Makes Copy Message Link copy discord.com links, without canary or ptb |
 | [notification-volume](../plugins/notification-volume) | Plays notification, call and other app sounds quieter |
-| [official-custom-typing-indicator](../plugins/official-custom-typing-indicator) | Discord's own Nitro Custom Typing Indicator, now on desktop |
 | [open-in-app](../plugins/open-in-app) | Opens Spotify, Steam, Epic Games, Tidal, Apple Music, VRChat (VRCX) and Telegram links in their apps, from the link's right-click menu, Open in app in the message menu or /openinapp. Clicking a link opens it in its app too |
 | [permission-free-will](../plugins/permission-free-will) | Skips the permission lockout prevention and onboarding requirements checks |
 | [permissions-viewer](../plugins/permissions-viewer) | Shows someone's roles and permissions on a server and in a channel |

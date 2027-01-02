@@ -745,7 +745,7 @@ extern "C" fn render(
    a17: usize,
    a18: usize,
 ) -> usize {
-   let context = if FOUND.get().is_some_and(|found| found.render_flag) {
+   let context = if FOUND.get().is_some_and(|found| found.render_extra_flag) {
       a18
    } else {
       a17

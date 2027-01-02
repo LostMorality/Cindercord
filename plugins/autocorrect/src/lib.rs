@@ -1796,8 +1796,8 @@ struct Autocorrect;
    platform: "desktop",
    grants: [surfaces, messages, files, plugins, gateway, http, database],
    description: "Phone style autocorrect for the chat box and every other box you write in, like your custom status and About Me. Suggestions show above what you type, typos get fixed when you press space, and Backspace undoes a fix.",
-   version: "2.1.4",
-   min_sunbird: "2026.12.25.1200",
+   version: "2.2.0",
+   min_sunbird: "2027.01.02.0130",
    author: "Cindercord",
 )]
 impl Plugin for Autocorrect {

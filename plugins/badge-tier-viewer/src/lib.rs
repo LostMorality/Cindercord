@@ -1042,7 +1042,8 @@ struct BadgeTierViewer;
    platform: "desktop",
    settings: Options,
    description: "In Your Badges, click any tier to preview it in the big badge view. An eye button next to it shows locked tiers either locked or the way they look once unlocked.",
-   version: "0.1.4",
+   version: "0.2.0",
+   min_sunbird: "2027.01.02.0130",
    author: "Cindercord",
 )]
 impl Plugin for BadgeTierViewer {

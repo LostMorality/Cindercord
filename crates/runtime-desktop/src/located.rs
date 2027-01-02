@@ -439,6 +439,8 @@ pub static PROFILE_BADGES: Locator<phoenix_sigs::locate::profile_badges::Profile
    Locator::new("profile_badges::profile_badges", |ix| {
       phoenix_sigs::locate::profile_badges::profile_badges(ix)
    });
+pub static ATTACH_MENU: Locator<usize> =
+   Locator::new("menu::attach_menu", |ix| menu::attach_menu(ix));
 #[cfg(x86_desktop)]
 pub static SERVER_DROPDOWN: Locator<menu::ServerDropdown> =
    Locator::new("menu::server_dropdown", |ix| {
@@ -523,6 +525,14 @@ pub static PICTURE: Locator<locate::paint::Picture> = Locator::new("paint::pictu
 pub static PICTURE_OPACITY: Locator<usize> = Locator::new("paint::opacity", |ix| {
    locate::paint::opacity(ix, ELEMENT_PAINTS.get(ix)?.image)
 });
+#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+pub static PICTURE_FRAMES: Locator<locate::paint::Frames> =
+   Locator::new("paint::frames", |ix| {
+      locate::paint::frames(ix, ELEMENT_PAINTS.get(ix)?.image, &PICTURE.get(ix)?)
+   });
+#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+pub static LOOP_VIDEO: Locator<locate::loop_video::LoopVideo> =
+   Locator::new("loop_video::loop_video", |ix| locate::loop_video::loop_video(ix));
 #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
 pub static MOUSE_INPUT: Locator<locate::mouse_input::MouseInput> =
    Locator::new("mouse_input::mouse_input", |ix| {
@@ -646,10 +656,9 @@ pub static AUTOCOMPLETE: Locator<Autocomplete> =
    Locator::new("autocomplete::autocomplete", |ix| autocomplete::autocomplete(ix));
 pub static PENDING_COUNTS: Locator<PendingCounts> =
    Locator::new("counts::pending_counts", |ix| counts::pending_counts(ix));
-pub static UNREAD_BADGE: Locator<locate::CodePatch> =
-   Locator::new("badge::unread_badge", |ix| {
-      phoenix_sigs::locate::badge::unread_badge(ix)
-   });
+#[cfg(all(x86_desktop, windows))]
+pub static ACTIVE_BADGE: Locator<(usize, usize)> =
+   Locator::new("badge::collect_accounts", |ix| locate::badge::collect_accounts(ix));
 pub static SELECTABLE: Locator<Selectable> =
    Locator::new("selectable::selectable", |ix| selectable::selectable(ix));
 #[cfg(x86_desktop)]
@@ -657,6 +666,9 @@ pub static CHAT_SELECTION: Locator<usize> =
    Locator::new("selectable::chat_selection", |ix| {
       selectable::chat_selection(ix, SELECTION_COPY.get(ix)?)
    });
+#[cfg(all(windows, x86_desktop))]
+pub static WORKSPACE_SELECTION: Locator<(usize, usize)> =
+   Locator::new("selectable::workspace_selection", |ix| selectable::workspace_selection(ix));
 pub static SELECTION_COPY: Locator<usize> =
    Locator::new("selectable::copy_selection", |ix| selectable::copy_selection(ix));
 pub static RAIL_LIST: Locator<List> = Locator::new("rail::list", |ix| rail::list(ix));
@@ -667,8 +679,9 @@ pub static FOLDER_TRANSITION: Locator<usize> =
    Locator::new("rail::folder_transition", |ix| rail::folder_transition(ix));
 pub static FOLDER_AREA: Locator<rail::FolderArea> =
    Locator::new("rail::folder_area", |ix| rail::folder_area(ix));
+// Discard misses cached when this ran after the server list entry was hooked.
 pub static RAIL_TOOLTIPS: Locator<Vec<rail::Tooltip>> =
-   Locator::new("rail::tooltips", |ix| rail::tooltips(ix));
+   Locator::new("rail::tooltips:v2", |ix| rail::tooltips(ix));
 pub static RAIL_BOXES: Locator<channel::RailBoxes> = Locator::new("channel::rail_boxes", |ix| {
    channel::rail_boxes(ix, &CHANNEL_SIDEBAR.get(ix)?)
 });
@@ -676,6 +689,9 @@ pub static PUBLISHED_COLUMN: Locator<channel::PublishedColumn> =
    Locator::new("channel::published_column", |ix| {
       channel::published_column(ix, &CHANNEL_SIDEBAR.get(ix)?)
    });
+pub static SERVER_MENU: Locator<channel::ServerMenu> = Locator::new("channel::server_menu", |ix| {
+   channel::server_menu(ix, &CHANNEL_SIDEBAR.get(ix)?, &PUBLISHED_COLUMN.get(ix)?)
+});
 pub static DISMISS_STACK: Locator<DismissStack> =
    Locator::new("dismiss_stack::dismiss_stack", |ix| {
       dismiss_stack::dismiss_stack(ix)
@@ -905,6 +921,7 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &MESSAGE_ITEM_ALIGN,
       &TARGET_MENUS,
       &STATUS_MENU,
+      &ATTACH_MENU,
       #[cfg(x86_desktop)]
       &MENU_ROW,
       #[cfg(x86_desktop)]
@@ -990,11 +1007,15 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       #[cfg(x86_desktop)]
       &AUTOCOMPLETE,
       &PENDING_COUNTS,
-      &UNREAD_BADGE,
+      #[cfg(all(x86_desktop, windows))]
+      &ACTIVE_BADGE,
       &SELECTABLE,
       &SELECTION_COPY,
+      #[cfg(all(windows, x86_desktop))]
+      &WORKSPACE_SELECTION,
       &RAIL_ITEM,
       &RAIL_FOLDERS,
+      &RAIL_TOOLTIPS,
       &DISMISS_STACK,
       &DEFERRED,
       &CHANNEL_SIDEBAR,
@@ -1145,7 +1166,8 @@ pub fn get<T: Serialize + DeserializeOwned>(
 }
 
 /// Writes what changed for the next start, and logs how many results were
-/// reused.
+/// reused. After a critical patch failed the next start locates everything
+/// again, or a saved miss would keep Discord on No Access until its next update.
 pub fn save() {
    let Some(cache) = cache().take() else {
       return;
@@ -1155,6 +1177,10 @@ pub fn save() {
       cache.reused,
       cache.found
    );
+   if !crate::health::snapshot().critical_failures().is_empty() {
+      let _ = fs::remove_file(&cache.path);
+      return;
+   }
    if !cache.changed {
       return;
    }
@@ -1164,7 +1190,9 @@ pub fn save() {
 }
 
 /// This Discord file and these locators: the file's size and modification
-/// time, its unwind table or build ID, and the locators' source hash.
+/// time, its unwind table or build ID, this Sunbird's version, since some
+/// locators are in this crate, and the source hash of the rest, which a
+/// development build changes without a new version.
 fn key(image: &Image<'_>) -> String {
    let file = fs::metadata(&image.path).ok();
    let size = file.as_ref().map_or(0, fs::Metadata::len);
@@ -1183,7 +1211,11 @@ fn key(image: &Image<'_>) -> String {
       },
       |id| fnv(id.as_bytes()),
    );
-   format!("{}:{size}:{modified}:{build}", phoenix_sigs::SOURCE)
+   format!(
+      "{}:{}:{size}:{modified}:{build}",
+      phoenix_runtime::update::VERSION,
+      phoenix_sigs::SOURCE
+   )
 }
 
 fn fnv(bytes: &[u8]) -> u64 {

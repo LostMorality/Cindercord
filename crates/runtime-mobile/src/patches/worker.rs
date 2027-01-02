@@ -69,6 +69,7 @@ use crate::{
       pages::PageSection,
       patches,
       profile,
+      quiet_replies,
       targets::Target,
       tree,
       wasm,
@@ -83,6 +84,8 @@ use crate::{
 pub enum Job {
    Refresh(Target),
    ConfirmDelete(i32, Place),
+   /// Turns off the ping of the reply whose switch this is.
+   QuietReply(i32),
    Evaluate(ContributionId, Place),
    Evaluated(ContributionId, Place, Outcome),
    /// The piece tapped and who was signed in at the tap.
@@ -179,6 +182,7 @@ pub enum Job {
    },
    /// Reconcile `hidden: true` across live nodes matching `self.hidden`.
    RefreshHidden,
+   ReleaseSelection(Vec<Value>),
    /// A press on custom emoji `id` in the picker, held for the `onEmojiPick`
    /// handlers.
    Emoji {
@@ -219,6 +223,8 @@ pub enum Job {
    FlushBanners,
    /// Dismiss in-app notification banner `id` if still visible.
    DismissBanner(u32),
+   /// Take the links of the closed wasm session off its banners.
+   ForgetBannerLinks(u64),
    /// User tapped in-app notification banner `id`.
    BannerPressed(u32),
    /// Mount a raw JS-built subtree onto `parent` (or `mirror.root()` when
@@ -301,10 +307,12 @@ pub fn try_queue(job: Job) -> bool {
 
 /// Runs `job`'s plugin calls, then returns the ops it leaves for the screen.
 /// The engine and the patch state are never held together.
+#[expect(clippy::too_many_lines, reason = "one arm per job")]
 pub fn run(job: Job) -> Vec<Op> {
    match job {
       Job::Refresh(target) => patches().refreshed(target),
       Job::ConfirmDelete(id, on) => delete_confirm::answer(id, on),
+      Job::QuietReply(switch) => quiet_replies::press(switch),
       Job::Select {
          pager,
          contribution,
@@ -315,11 +323,7 @@ pub fn run(job: Job) -> Vec<Op> {
          contribution,
          height,
       } => patches().page_height(pager, contribution, height),
-      Job::Send {
-         contribution,
-         place,
-         index,
-      } => profile::send(contribution, &place, index),
+      Job::Send { contribution, place, index } => profile::send(contribution, &place, index),
       Job::Menu {
          title,
          body,
@@ -345,6 +349,10 @@ pub fn run(job: Job) -> Vec<Op> {
       Job::ClosePage(id) => pages::close(id),
       Job::PagePress { page, index } => callback(|engine| page_press(engine, page, index)),
       Job::RefreshHidden => patches().refresh_hidden(),
+      Job::ReleaseSelection(handles) => {
+         crate::picker::release(handles);
+         Vec::new()
+      },
       Job::Block {
          contribution,
          place,
@@ -387,6 +395,10 @@ pub fn run(job: Job) -> Vec<Op> {
       Job::ShowBanner(spec) => patches().show_banner(spec),
       Job::FlushBanners => patches().flush_banners(),
       Job::DismissBanner(id) => banners::dismiss(id),
+      Job::ForgetBannerLinks(session) => {
+         patches().forget_links(session);
+         Vec::new()
+      },
       Job::BannerPressed(id) => banners::pressed(id),
       Job::Mount {
          id,

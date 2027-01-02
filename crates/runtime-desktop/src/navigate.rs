@@ -31,15 +31,20 @@ pub fn watch() {
       return;
    }
    let here = here();
+   crate::dm_list::opened(channel_of(&here));
    *SHOWN.lock().unwrap_or_else(PoisonError::into_inner) = Some(here);
    WATCHED.store(true, Ordering::Release);
 }
 
 /// Stops when nothing listens any more.
 pub fn unwatch() {
-   if !crate::surfaces::any(Surface::Window, KIND) {
+   if !crate::surfaces::any(Surface::Window, KIND) && !crate::dm_list::follows() {
       WATCHED.store(false, Ordering::Release);
    }
+}
+
+fn channel_of((channel, _): &Spot) -> Option<u64> {
+   channel.as_deref()?.parse().ok()
 }
 
 fn here() -> Spot {
@@ -84,6 +89,7 @@ fn follow(draws: &mpsc::Receiver<()>) {
          if shown.as_ref() == Some(&now) {
             continue;
          }
+         crate::dm_list::opened(channel_of(&now));
          let payload = payload(&now);
          *shown = Some(now);
          drop(shown);

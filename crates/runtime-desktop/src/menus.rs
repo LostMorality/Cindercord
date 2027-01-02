@@ -156,6 +156,10 @@ pub struct Row {
    /// Both also take the names `action.place` does.
    #[serde(default)]
    pub group:    Vec<String>,
+   /// As `group`, to place this row first in it instead. It wins over the
+   /// other places.
+   #[serde(default)]
+   pub lead:     Vec<String>,
    /// Without one of `group`, gives the row a group of its own above the
    /// menu's last one, which the plugin's other such rows share.
    #[serde(default)]
@@ -262,6 +266,8 @@ pub struct Shown {
    pub before:   Option<String>,
    /// [`Row::group`].
    pub group:    Vec<String>,
+   /// [`Row::lead`].
+   pub lead:     Vec<String>,
    /// [`Row::alone`].
    pub alone:    bool,
    /// [`Row::apart`].
@@ -318,6 +324,7 @@ pub struct Hooked {
    /// The user menu's location field.
    pub user_location: bool,
    pub channel:       bool,
+   pub group_dm:      bool,
    pub guild:         bool,
    pub folder:        bool,
    /// The menu under a server's name.
@@ -350,7 +357,8 @@ pub fn supported(target: &str) -> bool {
       "guild-user" | "dm-user" | "gdm-user" | "thread-user" | "voice-user" => {
          hooked.user && hooked.user_location
       },
-      "channel" | "thread" | "dm" | "gdm" | "category" => hooked.channel,
+      "channel" | "thread" | "dm" | "category" => hooked.channel,
+      "gdm" => hooked.group_dm,
       "guild" => hooked.guild,
       "guild-header" => hooked.guild_header,
       "folder" => hooked.folder,
@@ -703,9 +711,10 @@ fn parse_rows(json: &str) -> Option<Vec<Row>> {
             .take()
             .filter(|id| !id.is_empty() && id.len() <= AFTER_MAX);
       }
-      row.group
-         .retain(|id| !id.is_empty() && id.len() <= AFTER_MAX);
-      row.group.truncate(GROUP_MAX);
+      for ids in [&mut row.group, &mut row.lead] {
+         ids.retain(|id| !id.is_empty() && id.len() <= AFTER_MAX);
+         ids.truncate(GROUP_MAX);
+      }
       row.hide
          .retain(|id| !id.is_empty() && id.len() <= AFTER_MAX);
       row.hide.truncate(HIDE_MAX);
@@ -883,6 +892,7 @@ pub fn rows(opened: &Opened) -> Vec<Shown> {
                after: row.after,
                before: row.before,
                group: row.group,
+               lead: row.lead,
                alone: row.alone,
                apart: row.apart,
                plugin: listener.plugin.clone(),

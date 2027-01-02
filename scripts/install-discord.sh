@@ -116,6 +116,12 @@ main() {
       channel=$(sed -n 's/^ *channel *= *//p' "$conf/sunbird/launcher.conf" 2>/dev/null | tail -n 1 | tr -d ' \r')
    fi
    [ "$channel" = prerelease ] || channel=stable
+   # The same files on GitHub Pages' own host (sunbird-tools/mirror), for a
+   # network whose DNS or web filter blocks the site.
+   if [ -z "${SUNBIRD_SITE:-}" ] &&
+      ! curl -fsSL --max-time 10 "$site/version.json" 2>/dev/null | grep -q '"loader"'; then
+      site=https://sunbird-tools.github.io/mirror
+   fi
    # Each channel's build publishes the pins its release is tested with.
    # Stable's archives from before that have none, so stable then takes main's.
    builds=$site/discord.json

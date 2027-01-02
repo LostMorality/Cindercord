@@ -523,17 +523,31 @@ mod imp {
          });
          let tid = tid.recv().unwrap();
          let mut frames = [0; UI_FRAMES];
-         let count = ui::walk(tid, &mut frames);
+         let walk = |frames: &mut [u64]| {
+            let count = ui::walk(tid, frames);
+            let mut line = Line::new();
+            for &frame in &frames[..count] {
+               place(&mut line, frame as *const c_void);
+               line.write_str(" ").unwrap();
+            }
+            String::from_utf8(line.bytes().to_vec())
+               .unwrap()
+               .to_ascii_lowercase()
+         };
+         // The thread may still be on its way to the wait, in code no walk
+         // leads out of.
+         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+         let text = loop {
+            let text = walk(&mut frames);
+            if text.contains("discord+") && text.contains(" kernel32.dll+")
+               || std::time::Instant::now() > deadline
+            {
+               break text;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+         };
          drop(done);
          held.join().unwrap();
-         let mut line = Line::new();
-         for &frame in &frames[..count] {
-            place(&mut line, frame as *const c_void);
-            line.write_str(" ").unwrap();
-         }
-         let text = String::from_utf8(line.bytes().to_vec())
-            .unwrap()
-            .to_ascii_lowercase();
          assert!(
             text.contains("discord+") && text.contains(" kernel32.dll+"),
             "{text}"

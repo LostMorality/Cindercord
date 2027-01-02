@@ -10,27 +10,20 @@ use std::{
    sync::OnceLock,
 };
 
-use phoenix_sigs::locate::pending::PendingDelete;
+use phoenix_sigs::locate::pending::{
+   PendingDelete,
+   Replay,
+};
 
 /// `(store, channel, message, action) -> (tag, id)`. Rust returns the pair in
 /// the first two return registers on every 64-bit platform, which a C return
 /// of a 16-byte struct does not on Windows.
 type RecordFn = unsafe extern "Rust" fn(*mut c_void, u64, u64, *mut u64) -> (u64, u64);
 type RemoveFn = unsafe extern "C" fn(*mut c_void, u64, u64);
-/// `(store, scopes, scope_count, channel, message, location) -> removed`.
-type SharedFn = unsafe extern "C" fn(
-   *mut c_void,
-   *const c_void,
-   usize,
-   *const u64,
-   *const u64,
-   *const c_void,
-) -> bool;
 
 static RECORD: OnceLock<RecordFn> = OnceLock::new();
 static REMOVE: OnceLock<RemoveFn> = OnceLock::new();
 static REPLAY_REMOVE: OnceLock<RemoveFn> = OnceLock::new();
-static REPLAY_SHARED: OnceLock<SharedFn> = OnceLock::new();
 
 /// The first word of a delete's action, which an edit fills with its text.
 const DELETE: u64 = u64::MAX;
@@ -42,7 +35,7 @@ const DELETE: u64 = u64::MAX;
 ///
 /// `found` is of the running 64-bit client, and `attach` returns code that
 /// runs its target's original body.
-pub unsafe fn install(found: PendingDelete, attach: impl Fn(usize, usize) -> Option<usize>) {
+pub unsafe fn install(found: &PendingDelete, attach: impl Fn(usize, usize) -> Option<usize>) {
    if !cfg!(target_os = "android")
       && let Some(record) = attach(found.record, record_detour as *const () as usize)
    {
@@ -52,7 +45,10 @@ pub unsafe fn install(found: PendingDelete, attach: impl Fn(usize, usize) -> Opt
    let removals = [
       (Some(found.remove), remove_detour as *const (), &REMOVE),
       (
-         found.replay_remove,
+         match found.replay {
+            Replay::Copy(at) => Some(at),
+            Replay::Shared | Replay::Inline(_) => None,
+         },
          replay_remove_detour as *const (),
          &REPLAY_REMOVE,
       ),
@@ -62,13 +58,6 @@ pub unsafe fn install(found: PendingDelete, attach: impl Fn(usize, usize) -> Opt
          // SAFETY: as above, for the removal or its copy.
          let _ = original.set(unsafe { std::mem::transmute::<usize, RemoveFn>(remove) });
       }
-   }
-   if let Some(shared) = found
-      .replay_shared
-      .and_then(|target| attach(target, shared_detour as *const () as usize))
-   {
-      // SAFETY: as above, for the function the removal and the replay share.
-      let _ = REPLAY_SHARED.set(unsafe { std::mem::transmute::<usize, SharedFn>(shared) });
    }
    log::info!(
       "pending delete: hooked record @ {:#x} ({}) and removal @ {:#x} ({})",
@@ -112,28 +101,186 @@ unsafe extern "C" fn remove_detour(store: *mut c_void, channel: u64, message: u6
    }
 }
 
-unsafe extern "C" fn shared_detour(
-   store: *mut c_void,
-   scopes: *const c_void,
-   count: usize,
-   channel: *const u64,
-   message: *const u64,
-   location: *const c_void,
-) -> bool {
-   // SAFETY: both ids are the caller's live locals.
-   if !channel.is_null()
-      && !message.is_null()
-      && unsafe { kept(channel.read_unaligned(), message.read_unaligned()) }
-   {
-      return false;
-   }
-   // SAFETY: forwards the shared function's own arguments.
-   unsafe { REPLAY_SHARED.wait()(store, scopes, count, channel, message, location) }
-}
-
 unsafe extern "C" fn replay_remove_detour(store: *mut c_void, channel: u64, message: u64) {
    if !kept(channel, message) {
       // SAFETY: forwards the removal's own arguments.
       unsafe { REPLAY_REMOVE.wait()(store, channel, message) }
+   }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub use inline::install_replay;
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod inline {
+   use std::{
+      cell::Cell,
+      ffi::c_void,
+      sync::{
+         OnceLock,
+         atomic::{
+            AtomicBool,
+            Ordering,
+         },
+      },
+   };
+
+   use phoenix_sigs::locate::pending::ReplaySite;
+
+   use super::{
+      RECORD,
+      REMOVE,
+      RemoveFn,
+      kept,
+   };
+
+   type StoredFn = unsafe extern "C" fn(
+      *mut c_void,
+      *const c_void,
+      usize,
+      *const u64,
+      *const u64,
+      *const c_void,
+   );
+   static STORED: OnceLock<StoredFn> = OnceLock::new();
+   static CACHED: OnceLock<RemoveFn> = OnceLock::new();
+   static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+   // A replay arm calls the two helpers consecutively. Ask the plugin once
+   // and carry a keep decision only to the matching second call on this thread.
+   #[derive(Clone, Copy, PartialEq, Eq)]
+   struct Row(*mut c_void, u64, u64);
+
+   thread_local! {
+      static KEPT: Cell<Option<Row>> = const { Cell::new(None) };
+   }
+
+   /// Installs only the calls the replay owns. On a partial install, every
+   /// installed callback still forwards its original arguments unconditionally.
+   ///
+   /// # Safety
+   ///
+   /// The sites have been verified for the running Win64 image. Each pair
+   /// calls the same two functions. `attach` returns the original target of
+   /// a replaced call and runs before the client starts any threads.
+   pub unsafe fn install_replay(
+      sites: &[ReplaySite],
+      attach: impl Fn(usize, usize) -> Option<usize>,
+   ) {
+      let complete = RECORD.get().is_some()
+         && REMOVE.get().is_some()
+         && attach_pairs(sites, |site| {
+            let Some(first) = attach(site.stored, stored as *const () as usize) else {
+               return false;
+            };
+            // SAFETY: the locator checked both the borrowed IDs and the two
+            // stack arguments for every occurrence of the same target.
+            STORED.get_or_init(|| unsafe { std::mem::transmute::<usize, StoredFn>(first) });
+            let Some(second) = attach(site.cached, cached as *const () as usize) else {
+               return false;
+            };
+            // SAFETY: the second call takes the same IDs by value.
+            CACHED.get_or_init(|| unsafe { std::mem::transmute::<usize, RemoveFn>(second) });
+            true
+         });
+      ACTIVE.store(complete, Ordering::Release);
+      if complete {
+         log::info!("pending delete: installed {} replay pairs", sites.len());
+      } else {
+         log::warn!("pending delete: could not install all startup replay callbacks");
+      }
+   }
+
+   fn attach_pairs(sites: &[ReplaySite], attach: impl FnMut(&ReplaySite) -> bool) -> bool {
+      !sites.is_empty() && sites.iter().all(attach)
+   }
+
+   fn keep_pair(row: Option<Row>, check: impl FnOnce(u64, u64) -> bool) -> bool {
+      let keep = row.filter(|row| check(row.1, row.2));
+      KEPT.set(keep);
+      keep.is_some()
+   }
+
+   fn keep_cached(row: Row) -> bool {
+      KEPT.take() == Some(row)
+   }
+
+   unsafe extern "C" fn stored(
+      store: *mut c_void,
+      keys: *const c_void,
+      count: usize,
+      channel: *const u64,
+      message: *const u64,
+      location: *const c_void,
+   ) {
+      let row =
+         (ACTIVE.load(Ordering::Acquire) && count == 1 && !channel.is_null() && !message.is_null())
+            .then(|| {
+               // SAFETY: both pointers reference initialized stack slots in the
+               // caller, checked against the values forwarded to the next call.
+               unsafe { Row(store, channel.read_unaligned(), message.read_unaligned()) }
+            });
+      if keep_pair(row, kept) {
+         return;
+      }
+      // SAFETY: forwards the first helper's arguments intact.
+      unsafe { STORED.wait()(store, keys, count, channel, message, location) }
+   }
+
+   unsafe extern "C" fn cached(store: *mut c_void, channel: u64, message: u64) {
+      if !keep_cached(Row(store, channel, message)) {
+         // SAFETY: forwards the second helper's arguments intact.
+         unsafe { CACHED.wait()(store, channel, message) }
+      }
+   }
+
+   #[cfg(test)]
+   mod tests {
+      use super::{
+         ReplaySite,
+         Row,
+         attach_pairs,
+         keep_cached,
+         keep_pair,
+      };
+
+      #[test]
+      fn one_decision_per_matching_replay_pair() {
+         let row = Row(std::ptr::dangling_mut(), 7, 9);
+         let drop_delete = |channel, message| (channel, message) == (7, 9);
+         assert!(keep_pair(Some(row), drop_delete));
+         assert!(keep_cached(row));
+         assert!(!keep_cached(row));
+         for other in [
+            Row(row.0, 8, 9),
+            Row(row.0, 7, 10),
+            Row(std::ptr::null_mut(), 7, 9),
+         ] {
+            assert!(keep_pair(Some(row), drop_delete));
+            assert!(!keep_cached(other));
+            assert!(!keep_cached(row));
+         }
+         assert!(!keep_pair(Some(row), |_, _| false));
+         assert!(!keep_cached(row));
+         assert!(!keep_pair(None, drop_delete));
+         assert!(!keep_cached(row));
+      }
+
+      #[test]
+      fn replay_requires_every_pair() {
+         let sites = [
+            ReplaySite {
+               stored: 1,
+               cached: 2,
+            },
+            ReplaySite {
+               stored: 3,
+               cached: 4,
+            },
+         ];
+         assert!(!attach_pairs(&[], |_| true));
+         assert!(!attach_pairs(&sites, |site| site.cached != 4));
+         assert!(attach_pairs(&sites, |_| true));
+      }
    }
 }

@@ -701,8 +701,8 @@ struct QuickReply;
    settings: Options,
    grants: [gateway, discord_write, surfaces],
    description: "Reply to (ctrl + up/down) and edit (ctrl + shift + up/down) messages via keybinds",
-   version: "1.0.1",
-   min_sunbird: "2026.12.25.1200",
+   version: "1.1.0",
+   min_sunbird: "2027.01.02.0130",
    author: "fawn, V, pylix",
 )]
 impl Plugin for QuickReply {

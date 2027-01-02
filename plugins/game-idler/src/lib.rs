@@ -513,8 +513,8 @@ struct GameIdler;
    settings: Options,
    grants: [discord_read, discord_write, gateway_send, surfaces],
    description: "Shows any detectable PC game as being played, without launching it",
-   version: "1.1.0",
-   min_sunbird: "2026.12.25.1200",
+   version: "1.2.0",
+   min_sunbird: "2027.01.02.0130",
    author: "Cindercord",
 )]
 impl Plugin for GameIdler {

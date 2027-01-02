@@ -48,6 +48,9 @@ use wasmtime::component::{
 };
 
 use crate::{
+   Banner,
+   BannerLink,
+   BannerPicture,
    ButtonSpec,
    Choice,
    Chosen,
@@ -117,6 +120,11 @@ use crate::{
             log as guest_log,
             messages,
             native,
+            notifications::{
+               self,
+               NotifyOptions,
+            },
+            links,
             rewrite,
             settings,
             sounds,
@@ -2322,6 +2330,21 @@ impl<T: Send> discord_write::HostWithStore<T> for HasSelf<Guest> {
       .ok_or("no thread")?
    }
 
+   async fn set_account_text(
+      accessor: &Accessor<T, Self>,
+      key: String,
+      text: String,
+   ) -> Result<(), String> {
+      off_thread(&owner(accessor), move || {
+         crate::platform()
+            .ok_or(crate::discord::DiscordError::NotStarted)
+            .and_then(|platform| platform.set_account_text(&key, &text))
+            .map_err(|err| err.to_string())
+      })
+      .await
+      .ok_or("no thread")?
+   }
+
    async fn voice(
       accessor: &Accessor<T, Self>,
       action: discord_write::VoiceAction,
@@ -2663,7 +2686,10 @@ pub fn intercept_response(
       };
       let changed = lock(&doc).changed;
       let (new_status, text, kept) = match replaced {
-         Some(replaced) => (i32::from(replaced.status), replaced.body, false),
+         Some(replaced) => {
+            let status = crate::discord::hook_status(i32::from(replaced.status));
+            (status.unwrap_or(draft.status), replaced.body, false)
+         },
          None if !changed => continue,
          None => {
             let Some(text) = written(&lock(&doc).parsed) else {
@@ -2812,6 +2838,12 @@ impl<T: Send> stores::HostWithStore<T> for HasSelf<Guest> {
 impl http::Host for Guest {
    fn require_grant(&mut self) {}
 
+   fn open_url(&mut self, url: String) -> Result<(), ui::UiError> {
+      ui::Host::open_url(self, url)
+   }
+}
+
+impl links::Host for Guest {
    fn open_url(&mut self, url: String) -> Result<(), ui::UiError> {
       ui::Host::open_url(self, url)
    }
@@ -3177,7 +3209,7 @@ impl Guest {
       match hold {
          settings::Hold::Tweak(name) => {
             let tweak = name.parse::<Tweak>().map_err(|()| ui::UiError::NotFoundInThisBuild)?;
-            if tweak == Tweak::NoDeleteConfirm
+            if matches!(tweak, Tweak::NoDeleteConfirm | Tweak::RepliesWithoutPing)
                && !self.plugin.permissions.allows(Permission::DiscordWrite)
             {
                return Err(ui::UiError::Refused);
@@ -4500,6 +4532,15 @@ impl Guest {
          platform.add_shortcut(id, spec).map_err(refusal)?;
          Mounted::Shortcut(id)
       };
+      self.hold_control(id, tag, mounted)
+   }
+
+   fn hold_control(
+      &mut self,
+      id: u64,
+      tag: u32,
+      mounted: Mounted,
+   ) -> Result<Resource<Mounted>, ui::UiError> {
       lock(&MOUNTS).insert(id, Mount {
          session: self.session.clone(),
          tag,
@@ -4615,6 +4656,19 @@ impl ui::Host for Guest {
          .ok_or(ui::UiError::NotOnThisPlatform)?
          .repeat_shortcut(*id, on)
          .map_err(refusal)
+   }
+
+   fn add_selection_button(
+      &mut self,
+      tag: u32,
+      icon: Icon,
+   ) -> Result<Resource<Mounted>, ui::UiError> {
+      let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+      let id = next_id();
+      platform
+         .add_selection_button(id, &icon.into())
+         .map_err(refusal)?;
+      self.hold_control(id, tag, Mounted::Button(id))
    }
 
    fn add_double_tap(&mut self, tag: u32) -> Result<Resource<Mounted>, ui::UiError> {
@@ -4963,6 +5017,14 @@ impl ui::Host for Guest {
       self.add_message_button(tag, action)
    }
 
+   fn add_edit_button(
+      &mut self,
+      tag: u32,
+      action: ui::MessageAction,
+   ) -> Result<Resource<crate::wasm::actions::Action>, ui::UiError> {
+      self.add_edit_button(tag, action)
+   }
+
    fn add_menu_action(
       &mut self,
       tag: u32,
@@ -4978,6 +5040,14 @@ impl ui::Host for Guest {
       action: ui::MenuAction,
    ) -> Result<Resource<crate::wasm::actions::Action>, ui::UiError> {
       self.add_status_row(tag, action)
+   }
+
+   fn add_attach_action(
+      &mut self,
+      tag: u32,
+      action: ui::MenuAction,
+   ) -> Result<Resource<crate::wasm::actions::Action>, ui::UiError> {
+      self.add_attach_row(tag, action)
    }
 
    fn add_gif_action(
@@ -5090,9 +5160,12 @@ impl ui::Host for Guest {
    }
 
    fn notify(&mut self, title: String, body: Option<String>, sticky: bool) {
-      if let Some(platform) = crate::platform() {
-         platform.banner(&self.plugin.name, &title, body.as_deref(), sticky, None);
-      }
+      notifications::Host::notify(self, title, NotifyOptions {
+         body,
+         sticky,
+         picture: None,
+         link: None,
+      });
    }
 
    fn notify_picture(
@@ -5103,22 +5176,12 @@ impl ui::Host for Guest {
       url: String,
       shape: ui::PictureShape,
    ) {
-      let picture = if url.starts_with("https://") && self.plugin.permissions.image(&url) {
-         Some(crate::platform::BannerPicture {
-            url:   &url,
-            round: matches!(shape, ui::PictureShape::Circle),
-         })
-      } else {
-         log::warn!(
-            "[{}] notify: no picture from {}",
-            self.plugin.name,
-            url_host(&url).as_deref().unwrap_or("that URL")
-         );
-         None
-      };
-      if let Some(platform) = crate::platform() {
-         platform.banner(&self.plugin.name, &title, body.as_deref(), sticky, picture);
-      }
+      notifications::Host::notify(self, title, NotifyOptions {
+         body,
+         sticky,
+         picture: Some(notifications::Picture { url, shape }),
+         link: None,
+      });
    }
 
    fn copy(&mut self, text: String) {
@@ -5158,6 +5221,50 @@ impl ui::Host for Guest {
          Some(platform) => platform.discord_texts(&asked),
          None => asked.into_iter().map(|(_, english)| english).collect(),
       }
+   }
+}
+
+impl notifications::Host for Guest {
+   fn notify(&mut self, title: String, options: NotifyOptions) {
+      let Some(platform) = crate::platform() else {
+         return;
+      };
+      let permissions = &self.plugin.permissions;
+      let refused = |what, url| {
+         log::warn!(
+            "[{}] notify: no {what} from {}",
+            self.plugin.name,
+            url_host(url).as_deref().unwrap_or("that URL")
+         );
+      };
+      let picture = options.picture.as_ref().and_then(|picture| {
+         let url = picture.url.as_str();
+         if !url.starts_with("https://") || !permissions.image(url) {
+            refused("picture", url);
+            return None;
+         }
+         Some(BannerPicture {
+            url,
+            round: matches!(picture.shape, ui::PictureShape::Circle),
+         })
+      });
+      let link = options.link.as_deref().and_then(|url| {
+         if !permissions.link(url) {
+            refused("link", url);
+            return None;
+         }
+         Some(BannerLink {
+            url,
+            session: *self.banner_owner.get_or_insert_with(next_id),
+         })
+      });
+      platform.banner(&self.plugin.name, Banner {
+         title: &title,
+         body: options.body.as_deref(),
+         sticky: options.sticky,
+         picture,
+         link,
+      });
    }
 }
 
@@ -5204,6 +5311,12 @@ fn pressed_from(id: u64, channel: Option<u64>, user: Option<u64>) -> bool {
       },
       None => send_mounted(id, None, UiEvent::Press, channel, user),
    }
+}
+
+/// A press of a selection button submits the text to its owner.
+pub fn selection_pressed(id: u64, text: String) {
+   let user = crate::account::current_user();
+   let _ = send_mounted(id, None, UiEvent::Submit(text), None, user);
 }
 
 /// The slots `plugin` has a button in.
@@ -5296,21 +5409,32 @@ fn send_mounted_with(
          let Some(handler) = exports.ui.as_ref() else {
             return Ok(());
          };
-         if let Some(target) = target {
-            accessor.with(|mut access| access.get().composers.push(target));
-         }
-         let result = handler.call_on_event(accessor, tag, event, place).await;
-         if let Some(target) = target {
-            accessor.with(|mut access| {
-               let held = &mut access.get().composers;
-               if let Some(at) = held.iter().position(|item| *item == target) {
-                  held.swap_remove(at);
-               }
-            });
-         }
-         result
+         let call = handler.call_on_event(accessor, tag, event, place);
+         pressed_in(accessor, target, call).await
       })
    }))
+}
+
+/// Runs `call`, a press in the message box `target`, during which the plugin
+/// may read that box and type into it.
+pub(crate) async fn pressed_in<R>(
+   accessor: &wasmtime::component::Accessor<Guest>,
+   target: Option<crate::ComposerTarget>,
+   call: impl Future<Output = R>,
+) -> R {
+   if let Some(target) = target {
+      accessor.with(|mut access| access.get().composers.push(target));
+   }
+   let result = call.await;
+   if let Some(target) = target {
+      accessor.with(|mut access| {
+         let held = &mut access.get().composers;
+         if let Some(at) = held.iter().position(|item| *item == target) {
+            held.swap_remove(at);
+         }
+      });
+   }
+   result
 }
 
 #[cfg(test)]

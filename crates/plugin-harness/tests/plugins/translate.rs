@@ -1,6 +1,7 @@
 use phoenix_runtime::{
    Decoration,
    HeldKeys,
+   MenuSide,
    MountSlot,
    Surface,
 };
@@ -10,6 +11,7 @@ use plugin_harness::{
    Event,
    Host,
    Message,
+   Placement,
    scenario,
 };
 use serde::Serialize;
@@ -120,6 +122,21 @@ scenario!(shows_only_on_a_message_with_text, |app| {
    assert!(row.shown_on(&Message::new(900).saying("hola")));
    assert!(row.shown_on(&Message::new(902).forwarding(Message::new(903).saying("hola"))));
    assert!(!row.shown_on(&Message::new(901)));
+});
+
+scenario!(puts_its_row_below_copy_text_or_first_on_phones, |app| {
+   let (side, row) = if app.host().desktop() {
+      (MenuSide::After, "copy-text")
+   } else {
+      (MenuSide::Before, "first")
+   };
+   assert_eq!(
+      app.action().place(),
+      Some(Placement {
+         side,
+         row: row.to_owned(),
+      })
+   );
 });
 
 scenario!(draws_the_translation_under_the_message, |app| {

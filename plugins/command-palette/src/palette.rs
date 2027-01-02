@@ -87,6 +87,10 @@ const BAR: u32 = 41;
 const LIST: u32 = HEIGHT - HEADER - BAR - 3;
 const ROW_HEIGHT: u32 = 40;
 const TITLE_HEIGHT: u32 = 30;
+const ACTION_HEIGHT: u32 = 36;
+/// The most the rows of the Actions list take, and the room it needs besides.
+const ACTIONS: u32 = 260;
+const ACTIONS_FRAME: u32 = 60;
 /// How many rows fit under the search box, their sections' names included.
 const VISIBLE: usize = 7;
 const VISIBLE_ACTIONS: usize = 7;
@@ -174,7 +178,7 @@ fn row_style(selected: bool) -> BoxStyle {
 fn action_style(selected: bool) -> BoxStyle {
    BoxStyle {
       gap: 10,
-      height: Some(36),
+      height: Some(ACTION_HEIGHT),
       padding: (8, 0),
       background: selected.then(|| SELECTION.to_owned()),
       radius: 8,
@@ -763,7 +767,7 @@ impl Palette {
          &[label("Actions", 11, 600, MUTED)?],
       )?;
       panel.insert(&title, None);
-      panel.insert(&scrolled(&list, 260)?, None);
+      panel.insert(&scrolled(&list, ACTIONS)?, None);
       panel.set_box_shadow(&[below(12, 40, "#00000080")])?;
       panel.set_layer(Some(Layer {
          top:    None,
@@ -902,7 +906,20 @@ impl Palette {
          } else {
             self.draw_rows()?
          };
-         let body = around(&BOX, &[main])?;
+         // The Actions list opens upwards, over the search box without this.
+         let room = self
+            .actions
+            .map(|_| self.list_actions().len() as u32 * ACTION_HEIGHT)
+            .map(|rows| rows.min(ACTIONS) + ACTIONS_FRAME)
+            .filter(|room| *room > height);
+         let height = room.unwrap_or(height);
+         let body = around(
+            &BoxStyle {
+               height: room,
+               ..BOX
+            },
+            &[main],
+         )?;
          if let Some(chosen) = self.actions {
             body.insert(&self.draw_actions(chosen)?, None);
          }

@@ -41,6 +41,7 @@ use crate::{
    remove_activity_section,
    remove_channel_suggestions,
    reply_commands,
+   server_tags,
    show_poll_vote_counts,
    show_resource_channels,
    settings_pages,
@@ -94,6 +95,7 @@ pub enum Patch {
    OwnActivityButtons,
    AlwaysShowUsername,
    PlainMemberNames,
+   HideServerTags,
 }
 
 impl Patch {
@@ -140,6 +142,7 @@ impl Patch {
          Self::OwnActivityButtons => "own activity buttons",
          Self::AlwaysShowUsername => "account panel roll",
          Self::PlainMemberNames => "member name styles",
+         Self::HideServerTags => "server tags",
       }
    }
 
@@ -186,6 +189,7 @@ impl Patch {
          Self::OwnActivityButtons => own_activity_buttons::acquire(),
          Self::AlwaysShowUsername => user_panel_roll::acquire(),
          Self::PlainMemberNames => plain_names::acquire(),
+         Self::HideServerTags => server_tags::acquire(),
       }
    }
 
@@ -232,6 +236,7 @@ impl Patch {
          Self::OwnActivityButtons => own_activity_buttons::release(),
          Self::AlwaysShowUsername => user_panel_roll::release(),
          Self::PlainMemberNames => plain_names::release(),
+         Self::HideServerTags => server_tags::release(),
       }
    }
 }
@@ -257,6 +262,7 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
    feature("no_quests_on_startup", || no_quests_on_startup::install(ix));
    feature("plain_typing_dots", || plain_typing_dots::install(ix));
    feature("plain_status_icons", || plain_status_icons::install(image, ix));
+   feature("server_tags", || server_tags::install(image, ix));
    feature("own_activity_buttons", || own_activity_buttons::install(ix));
    feature("user_panel_roll", || user_panel_roll::install(ix));
    feature("remove_activity_section", || remove_activity_section::install(ix));

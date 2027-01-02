@@ -87,6 +87,7 @@ pub enum Hold {
    OpenRoles,
    StayAfterForward,
    NoDeleteConfirm,
+   RepliesWithoutPing,
    OpenUnloadedUsers,
    SuperReactions,
    QuickReactions(u8),
@@ -167,6 +168,7 @@ impl Hold {
          Self::OpenRoles => "opened profile role list",
          Self::StayAfterForward => "forwarding",
          Self::NoDeleteConfirm => "delete confirmation",
+         Self::RepliesWithoutPing => "reply pings",
          Self::OpenUnloadedUsers => "user links",
          Self::SuperReactions => "super reactions",
          Self::QuickReactions(_) => "quick reactions",
@@ -301,7 +303,7 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::ExpandRoles => roles::acquire(),
       Hold::OpenRoles => roles::open(),
       Hold::StayAfterForward => forward::acquire(),
-      Hold::NoDeleteConfirm => crate::delete_confirm::ready(),
+      Hold::NoDeleteConfirm | Hold::RepliesWithoutPing => crate::delete_confirm::ready(),
       Hold::OpenUnloadedUsers => user_link::acquire(),
       #[cfg(all(target_os = "linux", x86_desktop))]
       Hold::WheelLineHeight => wheel::acquire(),
@@ -335,7 +337,7 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::GifPaste => false,
       Hold::StillTypingDots => crate::still_typing_dots::acquire(),
       #[cfg(all(x86_desktop, windows))]
-      Hold::ActiveAccountBadge => crate::unread_badge::active::ready(),
+      Hold::ActiveAccountBadge => crate::active_badge::ready(),
       #[cfg(all(x86_desktop, windows))]
       Hold::ExpandedMessageToolbar => crate::message_toolbar::expanded::ready(),
       #[cfg(not(all(x86_desktop, windows)))]
@@ -484,6 +486,7 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          | Hold::NoMessageFade
          | Hold::RoleColors(_)
          | Hold::NoDeleteConfirm
+         | Hold::RepliesWithoutPing
          | Hold::NativeTitlebar
          | Hold::CtrlEnterSend
          | Hold::GifPaste
@@ -632,6 +635,11 @@ fn apply(held: &[Held]) {
    #[cfg(target_os = "linux")]
    crate::titlebar::enable(held.iter().any(|entry| entry.hold == Hold::NativeTitlebar));
    crate::delete_confirm::skip(held.iter().any(|entry| entry.hold == Hold::NoDeleteConfirm));
+   crate::delete_confirm::quiet_replies(
+      held
+         .iter()
+         .any(|entry| entry.hold == Hold::RepliesWithoutPing),
+   );
    #[cfg(x86_desktop)]
    crate::message_fade::enable(held.iter().any(|entry| entry.hold == Hold::NoMessageFade));
    #[cfg(all(windows, x86_desktop))]
@@ -641,7 +649,7 @@ fn apply(held: &[Held]) {
    #[cfg(any(x86_desktop, arm64_desktop))]
    crate::gif_paste::enable(held.iter().any(|entry| entry.hold == Hold::GifPaste));
    #[cfg(all(x86_desktop, windows))]
-   crate::unread_badge::active::enable(held.iter().any(|h| h.hold == Hold::ActiveAccountBadge));
+   crate::active_badge::enable(held.iter().any(|h| h.hold == Hold::ActiveAccountBadge));
    #[cfg(all(x86_desktop, windows))]
    crate::message_toolbar::expanded::enable(
       held

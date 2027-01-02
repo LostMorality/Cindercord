@@ -42,6 +42,7 @@ use phoenix_themes::elements::{
       Overflow,
       Placement,
       Prop,
+      Region,
       Sizes,
    },
    rules::Rule,
@@ -60,6 +61,7 @@ use crate::{
       Hook,
       InEffect,
       guard,
+      image,
       inspecting,
       lays_out,
       letters::{
@@ -114,8 +116,6 @@ thread_local! {
 
 /// The ID of the workspace's body, under its title bar.
 const BODY: &[u8] = b"app-body";
-/// What the type name of Discord's text component ends in.
-const TEXT: &[u8] = b"::components::text::Text";
 /// What Discord's ids are from its first summer on, which no pointer and no
 /// text in an entry is.
 pub(super) const SNOWFLAKES: Range<u64> = 1 << 56..1 << 61;
@@ -153,7 +153,8 @@ unsafe fn request_layout(call: Call) -> usize {
       // SAFETY: the caller's call.
       return unsafe { NODE.pass(&call) };
    };
-   let style = found.nodes.style_arg;
+   let keyed = found.nodes.keyed;
+   let style = 1 + usize::from(keyed);
    let rem = call.float(0, style + 1);
    if (4.0..=256.0).contains(&rem) {
       let _ = REM.try_with(|cell| cell.set(rem));
@@ -162,9 +163,14 @@ unsafe fn request_layout(call: Call) -> usize {
    if (0.5..=5.0).contains(&scale) {
       let _ = SCALE.try_with(|cell| cell.set(scale));
    }
-   // SAFETY: the style the engine is handed, `&mut Style`, and the number of
-   // children.
-   guard("styling a layout node", || unsafe { style_node(call.int(style, 0), call.int(style + 2, 2)) });
+   let (children, count) = (call.int(style + 1, 2), call.int(style + 2, 2));
+   // Keyed builds bring texts and other measured boxes here too, which hand it
+   // an empty slice of their own rather than the window's buffer.
+   if !keyed || (children, count) != (align_of::<u64>(), 0) {
+      // SAFETY: the style the engine is handed, `&mut Style`, and the number
+      // of children.
+      guard("styling a layout node", || unsafe { style_node(call.int(style, 0), count) });
+   }
    // SAFETY: the caller's call.
    unsafe { NODE.pass(&call) }
 }
@@ -286,10 +292,15 @@ unsafe fn style_node(style: usize, count: usize) {
    let width = unsafe {
       (style as *const u8).add(found.nodes.style.size[0]).cast::<[u32; 2]>().read_unaligned()
    };
+   let mut hidden = false;
    leaf(&sheet, stack, Target::Node, Some(count), whole_width(width), |rule| {
       // SAFETY: the caller's `Style`, whose fields `nodes.style` holds.
-      unsafe { write_node(style as *mut u8, &found.nodes.style, &rule.props) };
+      hidden = unsafe { write_node(style as *mut u8, &found.nodes.style, &rule.props, hidden) };
    });
+   if hidden {
+      // SAFETY: as above.
+      unsafe { write_node(style as *mut u8, &found.nodes.style, &OUT_OF_SIGHT, false) };
+   }
 }
 
 /// The width a full `Style` holds as `[tag, number]`, if that is a whole
@@ -599,6 +610,11 @@ unsafe fn lay_out_row(window: usize, div: *mut u8, edge: usize, px: f32) {
    let Some((interactivity, name, stack)) = (unsafe { own_name(window, div) }) else {
       return;
    };
+   if name == crate::rail_row::RAIL {
+      // SAFETY: the caller's live Div, whose children are not laid out yet.
+      unsafe { crate::rail_row::hold_row(div) };
+      return;
+   }
    let in_row = || {
       stack
          .names(0)
@@ -612,7 +628,10 @@ unsafe fn lay_out_row(window: usize, div: *mut u8, edge: usize, px: f32) {
       return;
    };
    if name != BODY {
-      crate::rail_row::fit_button(name, &style);
+      // SAFETY: the caller's Div has not laid out its children yet.
+      if !unsafe { crate::rail_row::turn_zone(name, div, &style) } {
+         crate::rail_row::fit_button(name, &style);
+      }
       return;
    }
    let field = style.at.padding[edge];
@@ -810,7 +829,7 @@ unsafe fn own_name<'a>(window: usize, div: *mut u8) -> Option<(*mut u8, &'a [u8]
       return None;
    }
    // SAFETY: the caller's live window, whose ID stack ends in the Div's.
-   let stack = unsafe { found.stack(window) }?;
+   let stack = unsafe { found.stack(window) }.filter(|stack| !stack.is_text())?;
    Some((
       interactivity,
       stack.name(stack.len().checked_sub(1)?)?,
@@ -945,18 +964,27 @@ unsafe fn paint_over(div: *mut u8) {
    }
 }
 
-/// Child `index`'s place among the `count` of a container, `added` a
-/// `::before` first and an `::after` last: none for those, which CSS does not
-/// count.
-fn place(index: usize, count: usize, [before, after]: [bool; 2]) -> Option<(u32, u32)> {
-   let ours = (before && index == 0) || (after && index + 1 == count);
-   let total = count.saturating_sub(usize::from(before) + usize::from(after));
+/// Child `index`'s place among the `count` of a container, `added` so many
+/// first and last: none for those, which CSS does not count.
+fn place(index: usize, count: usize, [before, after]: [usize; 2]) -> Option<(u32, u32)> {
+   let total = count.saturating_sub(before + after);
    let number = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
-   (!ours).then(|| (number(index + 1 - usize::from(before)), number(total)))
+   let place = index.checked_sub(before).filter(|&place| place < total)?;
+   Some((number(place + 1), number(total)))
+}
+
+/// The last `-webkit-app-region` of `props`.
+fn region_of(props: &[Prop]) -> Option<Region> {
+   props.iter().rev().find_map(|prop| {
+      match prop {
+         Prop::Region(region) => Some(*region),
+         _ => None,
+      }
+   })
 }
 
 /// Writes the rules that match the `Div` whose frame is `depth`, and adds its
-/// `::before` and `::after`.
+/// background image, `::before` and `::after`.
 ///
 /// # Safety
 /// `window` is the live window and `div` the `Div` it is laying out, which
@@ -976,25 +1004,24 @@ unsafe fn style(found: &Found, window: usize, div: *mut u8, depth: usize) {
    let Some(stack) = (unsafe { found.stack(window) }) else {
       return;
    };
+   let has_id = has_id && !stack.is_text();
    // SAFETY: the `Div`'s base style, as `interactivity` has it.
    let base = LazyCell::new(|| unsafe { Boxed::open(base, found) });
    let mut hover = None;
    let mut own = Lettering::default();
    let mut current = None;
    let mut pressed = None;
+   let mut picture = image::Layer::default();
    let tall = || {
       base
          .as_ref()
          .and_then(|boxed| look::whole_height(&boxed.style))
    };
    let styled = container(stack, depth, has_id, tall, |rule| {
-      let region = rule.props.iter().rev().find_map(|prop| {
-         match prop {
-            Prop::Region(region) => Some(*region),
-            _ => None,
-         }
-      });
-      pressed = region.or(pressed);
+      pressed = region_of(&rule.props).or(pressed);
+      if rule.block == Block::Set {
+         picture.read(&rule.props);
+      }
       let boxed = match rule.block {
          Block::Set => base.as_ref(),
          Block::Hover if has_id => {
@@ -1030,7 +1057,7 @@ unsafe fn style(found: &Found, window: usize, div: *mut u8, depth: usize) {
       stack.len() > *since
          && stack
             .name(stack.len() - 1)
-            .is_some_and(|name| name.ends_with(TEXT))
+            .is_some_and(|name| name.ends_with(path::TEXT))
    });
    let beside = [&mut before, &mut after]
       .map(|added| Some(added.take_if(|(_, join)| *join == Some(Join::Text))?.0));
@@ -1043,15 +1070,21 @@ unsafe fn style(found: &Found, window: usize, div: *mut u8, depth: usize) {
       gpui::push_any(before, &mut joined);
    }
    let [before, after] = [before, after].map(|added| added.and_then(|(div, _)| gpui::div_any(div)));
+   let before = styled
+      .as_ref()
+      .and_then(|(sheet, _)| picture.build(&sheet.images, window))
+      .into_iter()
+      .chain(before)
+      .collect::<Vec<_>>();
+   let after = after.into_iter().collect::<Vec<_>>();
    let added = [
-      around[0] || before.is_some(),
-      around[1] || after.is_some(),
+      usize::from(around[0]) + before.len(),
+      usize::from(around[1]) + after.len(),
    ];
-   if added == [false; 2] {
+   if added == [0; 2] {
       return;
    }
-   if before.is_some() || after.is_some() {
-      let (before, after) = (before.into_iter().collect(), after.into_iter().collect());
+   if !before.is_empty() || !after.is_empty() {
       // SAFETY: the caller's `Div`, whose children are not read yet.
       unsafe { crate::views::fill(div, before, after, false) };
    }
@@ -1545,14 +1578,40 @@ const fn overflow_byte(overflow: Overflow) -> u8 {
    }
 }
 
+/// What a hidden `node` gets in place of `display: none`: no room in its
+/// parent, and a place no window reaches. The layout engine skips a box with
+/// no display and so never measures its text, but only the engine knows: the
+/// element that asked for the box still paints its children, and GPUI ends the
+/// process over a text without a measure.
+const OUT_OF_SIGHT: [Prop; 3] = [
+   Prop::Position(Placement::Absolute),
+   Prop::Edge(Edges::Inset, 1, Len::Auto),
+   Prop::Edge(Edges::Inset, 3, Len::Dpx(-100_000.0)),
+];
+
 /// Writes the `node` declarations of `props` into a full `Style`, whose
-/// lengths are encoded as a refinement's.
+/// lengths are encoded as a refinement's. Returns whether the box is hidden
+/// after them, `hidden` before, which the style does not say
+/// ([`OUT_OF_SIGHT`]).
 ///
 /// # Safety
 /// `style` is a live full `Style` whose fields `at` holds.
-unsafe fn write_node(style: *mut u8, at: &NodeStyle, props: &[Prop]) {
+unsafe fn write_node(
+   style: *mut u8,
+   at: &NodeStyle,
+   props: &[Prop],
+   mut hidden: bool,
+) -> bool {
    let boxes = Boxes::from(at);
    for prop in props {
+      match prop {
+         Prop::Hidden => {
+            hidden = true;
+            continue;
+         },
+         Prop::FlexBox => hidden = false,
+         _ => {},
+      }
       write_box(
          &boxes,
          prop,
@@ -1562,6 +1621,7 @@ unsafe fn write_node(style: *mut u8, at: &NodeStyle, props: &[Prop]) {
          |field, byte| unsafe { style.add(field).write(byte) },
       );
    }
+   hidden
 }
 
 /// A length as GPUI's styles encode it: `px` in rems, which follow
@@ -1583,7 +1643,7 @@ fn definite_word(len: Len) -> Option<u64> {
 
 /// A border, corner or font size, which GPUI holds as an `AbsoluteLength`:
 /// no share of the parent.
-fn absolute_word(len: Len) -> Option<u64> {
+pub(super) fn absolute_word(len: Len) -> Option<u64> {
    matches!(len, Len::Px(_) | Len::Dpx(_)).then(|| length_word(len))
 }
 
@@ -1936,6 +1996,7 @@ mod tests {
       let elements = Arc::new(ThemeSpec::parse_css(css).elements());
       IN_EFFECT.set(Some(Rc::new(InEffect {
          elements,
+         images: Vec::new(),
          mode: ThemeMode::Dark,
          generation: 1,
       })));
@@ -1969,6 +2030,44 @@ mod tests {
       assert_eq!(said(&[Some("list"), Some("title")], 2), []);
       assert_eq!(said(&[Some("list"), Some("other")], 1), []);
       assert_eq!(said(&[Some("list")], 0), []);
+   }
+
+   /// The heading of a text is styled alike with the ID accessibility gives
+   /// it and without.
+   #[test]
+   fn a_text_with_an_id_of_its_own_is_styled_as_one_without() {
+      let css = "#list > Text > div:not([id]) { gap: 1px; }\n#list Text::text { letter-spacing: 2px; }";
+      let elements = Arc::new(ThemeSpec::parse_css(css).elements());
+      let styled = |names: &[Option<&'static str>]| {
+         IN_EFFECT.set(Some(Rc::new(InEffect {
+            elements: Arc::clone(&elements),
+            images: Vec::new(),
+            mode: ThemeMode::Dark,
+            generation: 1,
+         })));
+         let list = stack(&names[..1]);
+         let bytes = stack(names);
+         let text = Stack::new(&bytes);
+         FRAMES.set(vec![Frame::default(); 2]);
+         container(Stack::new(&list), 0, true, || None, |_| {});
+         let mut said = Vec::new();
+         let (sheet, since) = container(
+            text,
+            1,
+            names.len() > 2 && !text.is_text(),
+            || None,
+            |rule| said.extend(rule.props.iter().cloned()),
+         )
+         .expect("sheet");
+         lettered(&sheet, text, since, |prop| said.push(prop.clone()));
+         IN_EFFECT.take();
+         FRAMES.take();
+         said
+      };
+      let text = Some("mana::components::text::Text");
+      let whole = [Prop::Gap(Len::Px(1.0)), Prop::LetterSpacing(Len::Px(2.0))];
+      assert_eq!(styled(&[Some("list"), text]), whole);
+      assert_eq!(styled(&[Some("list"), text, Some("mana-text")]), whole);
    }
 
    /// A leaf's path is read only once a rule's names are all on it.
@@ -2026,22 +2125,24 @@ mod tests {
       assert_eq!(whole_width([1, 72.0_f32.to_bits()]), None, "rems");
    }
 
+   const BOX: NodeStyle = NodeStyle {
+      display:  0,
+      position: 1,
+      padding:  [8, 16, 24, 32],
+      margin:   [40, 48, 56, 64],
+      inset:    [72, 80, 88, 96],
+      gap:      [104, 112],
+      size:     [120, 128],
+      min_size: [136, 144],
+      max_size: [152, 160],
+   };
+
    /// A `node` rule writes only what a full `Style` holds: no `auto` gap or
    /// padding, which GPUI holds as definite lengths, and nothing a node has
    /// no field for.
    #[test]
    fn a_node_rule_writes_only_what_a_style_holds() {
-      let at = NodeStyle {
-         display:  0,
-         position: 1,
-         padding:  [8, 16, 24, 32],
-         margin:   [40, 48, 56, 64],
-         inset:    [72, 80, 88, 96],
-         gap:      [104, 112],
-         size:     [120, 128],
-         min_size: [136, 144],
-         max_size: [152, 160],
-      };
+      let at = BOX;
       let mut style = [0xAA_u8; 168];
       let unwritten = [
          Prop::Gap(Len::Auto),
@@ -2051,15 +2152,39 @@ mod tests {
       ];
       // SAFETY: a buffer as long as the fields `at` holds.
       unsafe {
-         write_node(style.as_mut_ptr(), &at, &unwritten);
+         write_node(style.as_mut_ptr(), &at, &unwritten, false);
          assert_eq!(style, [0xAA; 168]);
-         write_node(style.as_mut_ptr(), &at, &[Prop::Gap(Len::Px(4.0))]);
+         write_node(style.as_mut_ptr(), &at, &[Prop::Gap(Len::Px(4.0))], false);
       }
       assert_eq!(
          style[104..112],
          gpui::zoomed(4.0).to_ne_bytes(),
          "px in rems"
       );
+   }
+
+   /// A hidden `node` keeps its display, or the texts in it would be painted
+   /// without a measure, which ends the process.
+   #[test]
+   fn a_hidden_node_keeps_its_display() {
+      let mut style = [0xAA_u8; 168];
+      // SAFETY: a buffer as long as the fields `BOX` holds.
+      let mut write = |props: &[Prop], hidden| {
+         let hidden = unsafe { write_node(style.as_mut_ptr(), &BOX, props, hidden) };
+         (hidden, style)
+      };
+      assert_eq!(write(&[Prop::Hidden], false), (true, [0xAA; 168]));
+      assert!(write(&[Prop::Gap(Len::Px(4.0))], true).0, "a later rule");
+      assert_eq!(
+         write(&OUT_OF_SIGHT, false).1[..2],
+         [0xAA, 1],
+         "out of its parent's flow"
+      );
+      let (hidden, style) = write(&[Prop::FlexBox], true);
+      assert!(!hidden, "shown again");
+      assert_eq!(style[0], gpui::DISPLAY_FLEX);
+      assert_eq!(style[80..88], gpui::LENGTH_AUTO.to_ne_bytes());
+      assert_eq!(style[96..104], length_word(Len::Dpx(-100_000.0)).to_ne_bytes());
    }
 
    /// An added `::before` and `::after` take no place, and the children
@@ -2071,23 +2196,29 @@ mod tests {
             .map(|index| place(index, 4, added))
             .collect::<Vec<_>>()
       };
-      assert_eq!(places([false; 2]), [
+      assert_eq!(places([0; 2]), [
          Some((1, 4)),
          Some((2, 4)),
          Some((3, 4)),
          Some((4, 4))
       ]);
-      assert_eq!(places([true, false]), [
+      assert_eq!(places([1, 0]), [
          None,
          Some((1, 3)),
          Some((2, 3)),
          Some((3, 3))
       ]);
-      assert_eq!(places([true, true]), [
+      assert_eq!(places([1, 1]), [
          None,
          Some((1, 2)),
          Some((2, 2)),
          None
+      ]);
+      assert_eq!(places([2, 0]), [
+         None,
+         None,
+         Some((1, 2)),
+         Some((2, 2))
       ]);
    }
 }

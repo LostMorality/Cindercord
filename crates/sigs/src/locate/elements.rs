@@ -20,6 +20,7 @@ use crate::{
    layout,
    locate::{
       arg_offset,
+      element_places,
       gpui::Gpui,
       gpui_layout::{
          AXES,
@@ -32,15 +33,15 @@ use crate::{
       kept,
       off_stack,
       one_decoded,
-      element_places,
+      paint,
       passes_on,
       regs_of,
       seeded_steps,
       selectable::holders,
       stack_arg,
+      stack_arity,
       svg::SvgBuilders,
    },
-   one,
    only,
 };
 
@@ -752,14 +753,15 @@ fn id_stack(capacity: isize, inline: u64, length: u64) -> Option<IdStack> {
 /// What [`node_layout`] finds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NodeLayout {
-   /// `TaffyLayoutEngine::request_layout(engine, &mut Style, children,
+   /// `TaffyLayoutEngine::request_layout(engine, [key,] &mut Style, children,
    /// count)`, where every element hands the layout engine its finished
    /// style. `rem_size` and `scale_factor` ride in the first two float
-   /// registers. Later builds take the node's key ahead of the style.
-   pub request:   usize,
-   /// Which argument the style is: the count of children is two past it.
-   pub style_arg: usize,
-   pub style:     NodeStyle,
+   /// slots after the style.
+   pub request: usize,
+   /// Windows 2.0.101989 and Linux 2.0.102204 insert a cache key between the
+   /// engine and the style.
+   pub keyed:   bool,
+   pub style:   NodeStyle,
 }
 
 /// The fields of the full `Style` a `node` rule writes, encoded as their
@@ -781,17 +783,27 @@ pub struct NodeStyle {
 ///
 /// The request is the `taffy.rs` function that names the layout error it
 /// expects never to see and keeps the style and the children without boxing
-/// them. Its first call turns the `Style` into taffy's, and reads each field
-/// `node_style` finds where it has it, a set of edges or sizes by its first
+/// them. The original request converts the `Style` in its first call.
+/// Newer builds take a key before it and copy its fields into the cache.
+/// Both read what `node_style` finds, a set of edges or sizes by its first
 /// field or the address of it handed to a helper.
-///
-/// Later builds keep each node between frames and copy the fields into it
-/// there, in the one such function that reads them all off its style.
 pub fn node_layout(ix: &Index<'_>) -> Found<NodeLayout> {
    const HEAD: usize = 24;
-   /// Where the style is once a node's key comes before it.
-   const KEYED: usize = 2;
-   let named = ix.literal(b"we should avoid taffy layout errors").and(&ix.source("src/taffy.rs"));
+   let candidates = ix
+      .literal(b"we should avoid taffy layout errors")
+      .and(&ix.source("src/taffy.rs"));
+   let requests = |keyed: bool| {
+      let shift = usize::from(keyed);
+      candidates.iter().filter(move |func| {
+         [(1, 0), (2, 2), (3, 2)]
+            .into_iter()
+            .all(|(arg, floats)| kept(ix, func, ix.isa.int_arg(arg + shift, floats), HEAD))
+            && (!keyed
+               || kept(ix, func, 1, HEAD)
+                  && stack_arity(ix, func).is_none_or(|arity| arity == ix.isa.int_arg(5, 2)))
+            && !boxes_children(ix, func, ix.isa.int_arg(2 + shift, 2))
+      })
+   };
    let style = node_style(ix)?;
    let fields = [
       style.display,
@@ -804,59 +816,40 @@ pub fn node_layout(ix: &Index<'_>) -> Found<NodeLayout> {
       style.min_size[0],
       style.max_size[0],
    ];
-   let keyed = named
-      .iter()
-      .filter(|func| {
-         let Some(arg) = ix.isa.arg(KEYED) else {
-            return false;
+   let located = |keyed: bool| {
+      one_decoded("TaffyLayoutEngine::request_layout", requests(keyed), |func| {
+         passes_on(ix, func, element_places(ix.isa))?;
+         // Keyed requests build the cache entry directly from the third
+         // argument.
+         let (reader, arg) = if keyed {
+            (*func, ix.isa.arg(2))
+         } else {
+            (func.call(0)?, ix.isa.slot_arg(0))
          };
-         let read = spans(ix, func, arg);
-         fields.iter().all(|field| read.iter().any(|span| span.contains(field)))
+         let arg = arg.ok_or("no style argument")?;
+         let read = reads(ix, reader.steps(), arg, keyed);
+         for field in fields {
+            if !read.contains(&field) {
+               return Err(format!("{reader:?} reads no Style field at {field:#x}"));
+            }
+         }
+         Ok(NodeLayout {
+            request: func.start,
+            keyed,
+            style,
+         })
       })
-      .map(|func| func.start)
-      .collect::<Vec<_>>();
-   if !keyed.is_empty() {
-      let request = one("TaffyLayoutEngine::request_layout", &keyed)?;
-      passes_on(ix, &ix.func(request)?, element_places(ix.isa))?;
-      return Ok(NodeLayout {
-         request,
-         style_arg: KEYED,
-         style,
-      });
-   }
-   let found = named
-      .filter(|func| {
-         [(1, 0), (2, 2), (3, 2)]
-            .into_iter()
-            .all(|(arg, floats)| kept(ix, func, ix.isa.int_arg(arg, floats), HEAD))
-            && !boxes_children(ix, func)
-      })
-      .iter()
-      .map(|func| func.start)
-      .collect::<Vec<_>>();
-   let request = one("TaffyLayoutEngine::request_layout", &found)?;
-   passes_on(ix, &ix.func(request)?, element_places(ix.isa))?;
-   let to_taffy = ix.func(request)?.call(0)?;
-   let read = reads(ix, &to_taffy);
-   for field in fields {
-      if !read.contains(&field) {
-         return Err(format!("{to_taffy:?} reads no Style field at {field:#x}"));
-      }
-   }
-   Ok(NodeLayout {
-      request,
-      style_arg: 1,
-      style,
-   })
+   };
+   // Without its last argument a keyed request looks like the original.
+   located(true).or_else(|_| located(false))
 }
 
-/// Whether `func` stores its children, argument 2, anywhere but its own
+/// Whether `func` stores its children anywhere but its own
 /// stack: a measured layout of the request's shape boxes its closure there,
 /// and the request only hands the children on. Win64 passes them on the
 /// stack, so they are followed from where they are loaded, a whole word as
 /// the request takes them; a load of less is of a closure's field.
-fn boxes_children(ix: &Index<'_>, func: &Func<'_>) -> bool {
-   let arg = ix.isa.int_arg(2, 2);
+fn boxes_children(ix: &Index<'_>, func: &Func<'_>, arg: usize) -> bool {
    let steps = func.steps();
    let regs = regs_of(ix, &steps);
    let load = steps.iter().zip(&regs).enumerate().find_map(|(at, (step, regs))| {
@@ -981,66 +974,32 @@ fn refine_copies(ix: &Index<'_>, steps: Vec<Step>) -> Vec<(usize, usize, u8)> {
    copies
 }
 
-/// The offsets a function returning through a slot loads through its first
-/// argument, or a register holding it, or takes the address of.
-fn reads(ix: &Index<'_>, func: &Func<'_>) -> Vec<usize> {
-   let Some(arg) = ix.isa.slot_arg(0) else {
-      return Vec::new();
-   };
+/// Offsets read or addressed through the style. Keyed requests copy whole
+/// vectors, including the packed display and position bytes.
+fn reads(ix: &Index<'_>, steps: Vec<Step>, arg: Reg, keyed: bool) -> Vec<usize> {
    let mut offsets = Vec::new();
-   flow::follow(ix.isa, &func.steps(), arg, |step, holds| {
+   flow::walk(ix.isa, &seeded_steps(ix, steps, &[(arg, 0)]), |_, step, regs| {
+      let field = |base: Reg, offset: isize| {
+         usize::try_from(arg_offset(regs[usize::from(base)])? + offset).ok()
+      };
+      if keyed
+         && let Some((base, offset, size)) = paint::float(ix, step).and_then(|float| float.read())
+         && let Some(at) = field(base, offset)
+      {
+         offsets.extend(at..at + size);
+      }
       match step.op {
-         Op::Load { base, offset, .. } | Op::Offset { base, offset, .. } if holds(base) => {
-            offsets.extend(usize::try_from(offset));
+         Op::Load { base, offset, .. } | Op::Offset { base, offset, .. } => {
+            offsets.extend(field(base, offset));
          },
-         Op::LoadPair { base, offset, size, .. } if holds(base) => {
-            offsets.extend(usize::try_from(offset));
-            offsets.extend(usize::try_from(offset).map(|at| at + usize::from(size)));
+         Op::LoadPair { base, offset, size, .. } => {
+            offsets.extend(field(base, offset));
+            offsets.extend(field(base, offset + isize::from(size)));
          },
          _ => {},
       }
    });
    offsets
-}
-
-/// The bytes `func` loads through the argument in `arg`, or a register holding
-/// it, whatever kind of register they go to.
-fn spans(ix: &Index<'_>, func: &Func<'_>, arg: Reg) -> Vec<std::ops::Range<usize>> {
-   let mut spans = Vec::new();
-   flow::follow(ix.isa, &func.steps(), arg, |step, holds| {
-      let (base, offset, len) = match (step.op, step.untraced_load) {
-         (
-            Op::Load {
-               base, offset, size, ..
-            }
-            | Op::VecLoad {
-               base, offset, size, ..
-            },
-            _,
-         ) => (base, offset, usize::from(size)),
-         (
-            Op::LoadPair {
-               base, offset, size, ..
-            }
-            | Op::VecLoadPair {
-               base, offset, size, ..
-            },
-            _,
-         ) => (base, offset, 2 * usize::from(size)),
-         (
-            _,
-            Some(crate::index::op::Read {
-               base,
-               span: Some((offset, len)),
-            }),
-         ) => (base, offset, len.unsigned_abs()),
-         _ => return,
-      };
-      if let (true, Ok(offset)) = (holds(base), usize::try_from(offset)) {
-         spans.push(offset..offset + len);
-      }
-   });
-   spans
 }
 
 #[cfg(test)]

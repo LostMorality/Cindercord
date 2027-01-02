@@ -522,9 +522,9 @@ struct Timezones;
    settings: Options,
    grants: [gateway, discord_write, http, surfaces],
    description: "Shows the local time of users in profiles and message headers",
-   version: "1.0.1",
+   version: "1.1.0",
    author: "Syncxv, creations",
-   min_sunbird: "2026.12.25.1200",
+   min_sunbird: "2027.01.02.0130",
    tags: Hook,
 )]
 impl Plugin for Timezones {

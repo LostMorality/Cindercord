@@ -2211,10 +2211,10 @@ struct ReviewDb;
 #[sunbird_sdk::plugin(
    grants: [discord_write, gateway, http, surfaces],
    description: "Review other users (Adds a new settings to profiles)",
-   version: "0.3.5-cc.4",
+   version: "0.3.5-cc.5",
    author: "mantikafasi, V",
 // A component that imports what the loader lacks doesn't load at all.
-   min_sunbird: "2026.12.25.1200",
+   min_sunbird: "2027.01.02.0130",
 )]
 impl Plugin for ReviewDb {
    async fn init() -> Result<(), String> {
