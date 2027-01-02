@@ -3341,6 +3341,15 @@ impl App {
       })
    }
 
+   /// Whether the plugin's panel goes under Discord's row with your game or
+   /// stream.
+   #[must_use]
+   pub fn panel_under_activity(&self) -> bool {
+      RECORDER
+         .panel()
+         .is_some_and(|panel| panel.place == phoenix_runtime::PanelPlace::Activity)
+   }
+
    /// The labels of the buttons on the plugin's panel.
    #[must_use]
    pub fn panel_buttons(&self) -> Vec<String> {

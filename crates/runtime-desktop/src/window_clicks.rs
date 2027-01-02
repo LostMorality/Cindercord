@@ -26,6 +26,7 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
       },
       #[cfg(x86_desktop)]
       "create-thread" => create_thread(call.args),
+      "panels-under-activity" if crate::user_panel::activity::hooked() => Ok("null".to_owned()),
       op => Err(unhooked(AREA, op)),
    }
 }

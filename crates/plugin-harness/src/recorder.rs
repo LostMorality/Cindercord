@@ -2249,7 +2249,8 @@ impl Platform for Recorder {
             self.with(|state| state.fields.insert(call.plugin.to_owned(), args["fields"].clone()));
             Ok("null".to_owned())
          },
-         (Surface::Profile, "refresh") => Ok("null".to_owned()),
+         (Surface::Profile, "refresh")
+         | (Surface::Window, "panels-under-activity") => Ok("null".to_owned()),
          (Surface::Window, "selected-text") => {
             Ok(serde_json::json!(self.with(|state| state.selected.clone())).to_string())
          },

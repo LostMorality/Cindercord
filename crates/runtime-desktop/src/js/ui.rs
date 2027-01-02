@@ -3280,6 +3280,7 @@ fn show_panel<'js>(registry: &Desktop<'js>, plugin: &str, id: u64, spec: PanelSp
       subtitle: spec.subtitle,
       progress: spec.progress,
       buttons,
+      place: phoenix_runtime::PanelPlace::Card,
    });
 }
 

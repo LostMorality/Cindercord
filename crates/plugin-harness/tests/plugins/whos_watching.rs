@@ -11,6 +11,7 @@ scenario!(names_everyone_watching_over_the_count_of_the_rest, |app| {
    let panel = app.panel().expect("the panel is drawn");
    assert_eq!((&*panel.title, &*panel.subtitle), ("SPECTATORS - 0", "No spectators"));
    assert_eq!(app.panel_buttons(), [""; 0]);
+   assert!(app.panel_under_activity());
 
    // Nobody the client knows.
    app.gateway_event(

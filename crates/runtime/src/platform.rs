@@ -181,6 +181,16 @@ pub struct PanelButtonSpec {
    pub active: bool,
 }
 
+/// Where a plugin's panels above the account row go.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PanelPlace {
+   /// A card of its own.
+   #[default]
+   Card,
+   /// Under the row with the game or stream you share, in its card.
+   Activity,
+}
+
 /// A wasm plugin's panel above the account row, as the platform draws it.
 #[derive(Clone, Debug)]
 pub struct PanelSpec {
@@ -190,6 +200,7 @@ pub struct PanelSpec {
    pub subtitle: String,
    pub progress: Option<ProgressSpec>,
    pub buttons:  Vec<PanelButtonSpec>,
+   pub place:    PanelPlace,
 }
 
 /// A recording's cancellation ID and the wait for its result.

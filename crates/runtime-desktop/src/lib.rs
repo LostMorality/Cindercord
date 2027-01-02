@@ -20,6 +20,7 @@ mod block_krisp;
 mod builtins;
 mod cache;
 mod call_buttons;
+mod call_grid;
 mod call_idle;
 mod channel_gate;
 mod channels;
@@ -862,6 +863,9 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("downloads", || downloads::install(&image, &ix));
    feature("gif_search_label", || gif_search_label::install(&image, &ix));
    feature("user_panel", || user_panel::install(&image, &ix));
+   feature("activity_row", || {
+      user_panel::activity::install(&image, &ix);
+   });
    if X86_CODE {
       views::install(&ix);
    }
@@ -938,6 +942,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    #[cfg(all(x86_desktop, not(target_os = "macos")))]
    feature("reaction_pills", || reaction_pills::install(&image, &ix));
    feature("call_buttons", || call_buttons::install(&image, &ix));
+   feature("call_grid", || call_grid::install(&image, &ix));
    feature("call_idle_dm", || call_idle::install_dm(&image, &ix));
    feature("call_idle_afk", || call_idle::install_guild_afk(&image, &ix));
    feature("sound_volume", || sound_volume::install(&image, &ix));
@@ -1726,6 +1731,7 @@ impl Platform for Desktop {
                }
             })
             .collect(),
+         place: panel.place,
       });
    }
 

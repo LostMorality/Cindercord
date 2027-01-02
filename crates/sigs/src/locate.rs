@@ -7,6 +7,7 @@
 #[cfg(desktop_locators)] pub mod badge;
 #[cfg(desktop_locators)] pub mod blocked_users;
 #[cfg(desktop_locators)] pub mod build_expiry;
+#[cfg(desktop_locators)] pub mod call_grid;
 #[cfg(desktop_locators)] pub mod call_idle;
 #[cfg(desktop_locators)] pub mod calls;
 #[cfg(desktop_locators)] pub mod channel;
@@ -2535,6 +2536,24 @@ pub const LOCATORS: &[Locator] = &[
             )
          })
       },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "call grid",
+      families: DESKTOP,
+      run:      |ix| {
+         let found = call_grid::call_grid(ix)?;
+         for &entry in found.clicks.iter().chain([&found.focus, &found.shown]) {
+            hookable(ix, entry)?;
+         }
+         Ok(format!("{found:x?}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "activity row",
+      families: DESKTOP,
+      run:      |ix| user_panel::activity_row(ix).and_then(|render| hookable(ix, render)),
    },
    #[cfg(desktop_locators)]
    Locator {

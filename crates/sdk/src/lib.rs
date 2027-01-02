@@ -1406,6 +1406,10 @@ names! {
       /// as Create Thread in its menu does. It runs on the next input like `ui.start-gesture`, and
       /// is refused for a message Discord hasn't drawn. Desktop, so far on x86-64.
       CreateThread = "create-thread",
+      /// Args `{}`, answers `null`: the panels of `ui.add-user-panel` that are updated from then on
+      /// draw under the row with the game or stream you share, in the same card, in place of a
+      /// card of their own. Without that row they don't draw. Desktop only.
+      PanelsUnderActivity = "panels-under-activity",
    }
 }
 

@@ -208,6 +208,25 @@ fn wrap_call(isa: Isa, steps: &[Step]) -> Result<(usize, usize), String> {
    }
 }
 
+/// What the activity row is drawn with, named in the card's builder and in the
+/// one function that calls it.
+const ACTIVITY_CARD: &[u8] = b"activity-card-quality-wheel";
+/// The view closures calling the render: 3 on Windows, 4 on Linux, 6 on macOS.
+const MOST_ROW_CALLERS: usize = 8;
+
+/// The render of the row over the voice panel with the game or stream you
+/// share, `discord-desktop-voice-view/src/features_ui/activity_panel.rs`:
+/// `(out, props, &mut Window, &mut App) -> AnyElement`.
+pub fn activity_row(ix: &Index<'_>) -> Found<usize> {
+   let named = funcs_loading(ix, ACTIVITY_CARD);
+   let row = named.callers().and(&named).one("activity row render")?;
+   let callers = row.callers().iter().count();
+   if !(1..=MOST_ROW_CALLERS).contains(&callers) {
+      return Err(format!("activity row render {row:?} has {callers} callers"));
+   }
+   Ok(row.start)
+}
+
 /// Discord's `Node` GPUI-component bridge: builds a keyed component leaf
 /// wrapping an `Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>` with a fresh
 /// fallback node, and pushes it onto a `Node`.
@@ -308,7 +327,7 @@ pub fn account_actions(ix: &Index<'_>) -> Found<AccountActions> {
 }
 
 /// Every function loading `text` directly (pooled or NUL-terminated).
-fn funcs_loading<'ix>(ix: &'ix Index<'ix>, text: &[u8]) -> crate::index::Funcs<'ix> {
+pub(super) fn funcs_loading<'ix>(ix: &'ix Index<'ix>, text: &[u8]) -> crate::index::Funcs<'ix> {
    ix.funcs(
       ix.text(text)
          .into_iter()

@@ -40,6 +40,7 @@ use sunbird_sdk::{
    Event,
    ProfileOp,
    Surface,
+   WindowOp,
 };
 
 const STREAM_CREATE: &str = "STREAM_CREATE";
@@ -289,7 +290,7 @@ struct WhosWatching;
    settings: Options,
    grants: [gateway, surfaces],
    description: "Hover over the screenshare icon to view what users are watching your stream",
-   version: "0.3.0",
+   version: "0.4.0",
    min_sunbird: "2026.12.24.0100",
    author: "Cindercord",
 )]
@@ -300,6 +301,18 @@ impl Plugin for WhosWatching {
          guild:   None,
          author:  None,
       };
+      // Under your stream as the original's, or in a card of its own on a
+      // client that can't put it there.
+      if let Err(err) = call(
+         Surface::Window.name(),
+         WindowOp::PanelsUnderActivity.name(),
+         "null",
+      ) {
+         write(
+            Level::Warn,
+            &format!("spectators get a card of their own: {}", err.name()),
+         );
+      }
       let panel = add_user_panel(None)?;
       let parts = call(
          Surface::Decorations.name(),

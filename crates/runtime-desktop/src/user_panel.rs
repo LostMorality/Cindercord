@@ -10,6 +10,11 @@
 //! child that paints over the whole stack, so the panels themselves go in at
 //! the render's last call, which wraps the finished stack: [`wrap_detour`]
 //! appends them there, laid over their spacers.
+//!
+//! [`activity`] has the panels that go under Discord's row with your game or
+//! stream.
+
+pub mod activity;
 
 use std::{
    cell::{
@@ -31,6 +36,7 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
+use phoenix_runtime::PanelPlace;
 use phoenix_sigs::locate::user_panel::{
    Anchor,
    MOST_ARGS,
@@ -53,6 +59,7 @@ use crate::{
       style_div,
       svg_any,
       text_block,
+      text_line,
       v_stack,
    },
    headers::chrome_px,
@@ -111,6 +118,8 @@ pub struct Panel {
    pub subtitle: String,
    pub progress: Option<Progress>,
    pub buttons:  Vec<Button>,
+   /// A card of its own here, or under the row [`activity`] draws.
+   pub place:    PanelPlace,
 }
 
 static PANELS: Mutex<Vec<Panel>> = Mutex::new(Vec::new());
@@ -158,6 +167,7 @@ const TEXT_PX: f32 = 38.0;
 /// What each line after the first adds to the title and to the subtitle (a
 /// plugin breaks long text with `\n`, which GPUI's text layout honors).
 const TITLE_LINE_PX: f32 = 20.0;
+const TITLE_PX: f32 = 16.0;
 const SUBTITLE_LINE_PX: f32 = 18.0;
 const GAP_PX: f32 = 6.0;
 const PROGRESS_PX: f32 = 24.0;
@@ -165,6 +175,13 @@ const BAR_PX: f32 = 4.0;
 const BUTTONS_PX: f32 = 28.0;
 /// A picture among the buttons, as large as Discord's in a row of people.
 const AVATAR_PX: f32 = 24.0;
+/// The ring around it, which cuts it out of the one before it, and how far it
+/// goes over that one.
+const CELL_PX: f32 = 2.0;
+const OVERLAP_PX: f32 = 4.0;
+/// The text of how many more people there are, in a pill as high as a picture.
+const MORE_PX: f32 = 12.0;
+const MORE_PAD_PX: f32 = 6.0;
 /// The image is as tall as the title and subtitle, with a little room and
 /// rounding.
 const IMAGE_GAP_PX: f32 = 8.0;
@@ -381,7 +398,10 @@ pub fn join(stack: *mut RawDiv) {
       let mut top = 0.0;
       let mut room = Vec::new();
       let mut cards = Vec::new();
-      for panel in panels.iter() {
+      for panel in panels
+         .iter()
+         .filter(|panel| panel.place == PanelPlace::Card)
+      {
          let px = height(panel);
          if let Some(card) = card(panel, top, px) {
             let px = if floating() { px + CARD_GAP_PX } else { px };
@@ -411,7 +431,11 @@ pub fn clear_under(id: &[u8], div: *mut RawDiv) {
    }
    let _ = panic::catch_unwind(AssertUnwindSafe(|| {
       let panels = PANELS.lock().unwrap_or_else(PoisonError::into_inner);
-      let room: f32 = panels.iter().map(|panel| height(panel) + CARD_GAP_PX).sum();
+      let room: f32 = panels
+         .iter()
+         .filter(|panel| panel.place == PanelPlace::Card)
+         .map(|panel| height(panel) + CARD_GAP_PX)
+         .sum();
       drop(panels);
       if room > 0.0 {
          // SAFETY: `div` holds the div `Div::id` just returned.
@@ -454,7 +478,6 @@ fn card(panel: &Panel, top: f32, px: f32) -> Option<RawDiv> {
       [h, s, l, a.max(0.92)]
    };
    let line = mana_theme::color_to_hsla(palette.border, None);
-   let icon = mana_theme::color_to_hsla(palette.icon, None);
    let accent = mana_theme::color_to_hsla(palette.accent, None);
    let muted = mana_theme::color_to_hsla(palette.text_muted, None);
    let mut card = v_stack(chrome_px(GAP_PX))?;
@@ -485,34 +508,66 @@ fn card(panel: &Panel, top: f32, px: f32) -> Option<RawDiv> {
       card = push_div(card, progress_bar(progress, line, accent, muted)?);
    }
    if !panel.buttons.is_empty() {
-      // People stand next to each other, where controls spread out.
-      let people = panel.buttons.iter().any(|button| button.avatar.is_some());
-      let mut row = h_row(0.0, !people)?;
-      style_div(&mut row, |s| {
-         s.length(s.at.size[0], W_FULL);
-         s.set(s.at.align_items, ALIGN_CENTER);
-      });
-      for button in &panel.buttons {
-         let color = if button.active { accent } else { icon };
-         let Some(cell) = button_cell(button, color) else {
-            continue;
-         };
-         match button.tooltip() {
-            Some(tip) => {
-               let id = format!("sunbird-panel-{}", button.id);
-               let mut tipped = crate::composer::buttons::with_tooltip(cell, &id, tip)?;
-               push_any(&mut row, &mut tipped);
-            },
-            None => row = push_div(row, cell),
-         }
-      }
-      card = push_div(card, row);
+      card = push_div(card, button_row(&panel.buttons)?);
    }
    Some(card)
 }
 
+/// `buttons` side by side, across the whole width.
+fn button_row(buttons: &[Button]) -> Option<RawDiv> {
+   let palette = mana_theme::sunbird_palette();
+   let icon = mana_theme::color_to_hsla(palette.icon, None);
+   let accent = mana_theme::color_to_hsla(palette.accent, None);
+   let text = mana_theme::color_to_hsla(palette.text, None);
+   // People stand next to each other, where controls spread out.
+   let people = buttons.iter().any(|button| button.avatar.is_some());
+   let mut row = h_row(0.0, !people)?;
+   style_div(&mut row, |s| {
+      s.length(s.at.size[0], W_FULL);
+      s.set(s.at.align_items, ALIGN_CENTER);
+   });
+   let surface = mana_theme::gradient_tinted(palette.bg_surface);
+   let mut surface = mana_theme::color_to_hsla(surface, None);
+   // See-through, the ring would show the picture it cuts out.
+   surface[3] = 1.0;
+   for (at, button) in buttons.iter().enumerate() {
+      let color = if button.active { accent } else { icon };
+      let cell = if people && button.avatar.is_none() && button.icon.is_none() {
+         more_cell(button, if button.active { accent } else { text })
+      } else {
+         button_cell(button, color)
+      };
+      let Some(mut cell) = cell else {
+         continue;
+      };
+      if people && at > 0 {
+         // As Discord's rows of people, each over the edge of the last.
+         style_div(&mut cell, |s| {
+            s.length(s.at.margin[3], scaled(CELL_PX.mul_add(-2.0, -OVERLAP_PX)));
+            s.solid_background(surface);
+            s.lengths(&s.at.corner_radii, scaled(AVATAR_PX.mul_add(0.5, CELL_PX)));
+         });
+      }
+      match button.tooltip() {
+         Some(tip) => {
+            let id = format!("sunbird-panel-{}", button.id);
+            let mut tipped = crate::composer::buttons::with_tooltip(cell, &id, tip)?;
+            push_any(&mut row, &mut tipped);
+         },
+         None => row = push_div(row, cell),
+      }
+   }
+   Some(row)
+}
+
 /// The panel's title over its subtitle, after its image when it has one.
 fn heading(panel: &Panel) -> Option<RawDiv> {
+   if panel.subtitle.is_empty() && panel.image.is_none() {
+      // Discord's text block keeps the subtitle's line even without one, which
+      // would push the buttons past the room [`height`] gives the panel.
+      let text = mana_theme::color_to_hsla(mana_theme::sunbird_palette().text, None);
+      return lines(&panel.title, text, chrome_px(TITLE_PX), Some(600.0));
+   }
    let text = text_block(&panel.title, &panel.subtitle)?;
    let Some(url) = &panel.image else {
       return Some(text);
@@ -533,6 +588,15 @@ fn heading(panel: &Panel) -> Option<RawDiv> {
       row = push_div(row, frame);
    }
    Some(push_div(row, text))
+}
+
+/// `text` with a line of its own for each of its lines.
+fn lines(text: &str, color: [f32; 4], px: f32, weight: Option<f32>) -> Option<RawDiv> {
+   let mut stack = v_stack(0.0)?;
+   for line in text.lines() {
+      stack = push_div(stack, text_line(line, color, px, weight)?);
+   }
+   Some(stack)
 }
 
 /// A bar in the theme's border color filled in its accent color, over a row
@@ -583,6 +647,39 @@ fn progress_bar(
    Some(push_div(part, times))
 }
 
+/// Discord's theme color `name`, or `fallback` when the theme can't be read.
+fn token(name: &str, fallback: [f32; 4]) -> [f32; 4] {
+   mana_theme::read_token(name).map_or(fallback, |color| mana_theme::color_to_hsla(color, None))
+}
+
+/// How many more people there are than the pictures before it.
+fn more_cell(button: &Button, color: [f32; 4]) -> Option<RawDiv> {
+   let palette = mana_theme::sunbird_palette();
+   let border = mana_theme::color_to_hsla(palette.border, None);
+   let mut pill = h_row(0.0, false)?;
+   style_div(&mut pill, |s| {
+      s.length(s.at.size[1], scaled(AVATAR_PX));
+      s.set(s.at.align_items, ALIGN_CENTER);
+      s.length(s.at.padding[1], scaled(MORE_PAD_PX));
+      s.length(s.at.padding[3], scaled(MORE_PAD_PX));
+      s.lengths(&s.at.corner_radii, scaled(AVATAR_PX / 2.0));
+      s.solid_background(token("background-mod-strong", border));
+   });
+   pill = push_div(
+      pill,
+      text_line(button.text(), color, chrome_px(MORE_PX), Some(500.0))?,
+   );
+   let mut cell = h_row(0.0, false)?;
+   style_div(&mut cell, |s| {
+      s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
+      s.lengths(&s.at.padding, scaled(CELL_PX));
+   });
+   cell = push_div(cell, pill);
+   // The id is never 0, so the data pointer is never null.
+   modal::listen_mouse_down(&mut cell, button.id as *mut u8, &MOUSE_VTBL);
+   Some(cell)
+}
+
 /// A button drawn like the chat bar's: its icon in Discord's interactive icon
 /// color, or its label in that color without one.
 fn button_cell(button: &Button, color: [f32; 4]) -> Option<RawDiv> {
@@ -591,7 +688,7 @@ fn button_cell(button: &Button, color: [f32; 4]) -> Option<RawDiv> {
       s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
       s.lengths(
          &s.at.padding,
-         scaled(if button.avatar.is_some() { 2.0 } else { 4.0 }),
+         scaled(if button.avatar.is_some() { CELL_PX } else { 4.0 }),
       );
    });
    let side = chrome_px(AVATAR_PX);

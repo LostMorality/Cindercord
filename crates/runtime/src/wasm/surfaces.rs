@@ -159,14 +159,18 @@ impl surfaces::Host for Guest {
          _ => {},
       }
       let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
-      platform
+      let answer = platform
          .surface_call(&SurfaceCall {
             plugin: &self.plugin.name,
             area,
             op: &op,
             args: &args,
          })
-         .map_err(error)
+         .map_err(error)?;
+      if area == Surface::Window && op == "panels-under-activity" {
+         self.panel_place = crate::PanelPlace::Activity;
+      }
+      Ok(answer)
    }
 
    fn listen(

@@ -233,7 +233,8 @@ pub struct Guest {
    /// the call may use.
    cpu_at:        Duration,
    allowed:       Duration,
-   /// `None` until `init` returns. The executor turns a refusal into the failed state.
+   /// `None` until `init` returns. The executor turns a refusal into the failed
+   /// state.
    init:          Option<Result<(), String>>,
    /// While `on-request` runs on a request that can be held: the token the
    /// plugin asked to hold it under, if it did.
@@ -245,6 +246,8 @@ pub struct Guest {
    pressed:       Option<String>,
    /// What `decorations` `detail` said during the render running now.
    detail:        Option<crate::Detail>,
+   /// Where its user panels go, `Card` until `window` `panels-under-activity`.
+   panel_place:   crate::PanelPlace,
    /// One entry per in-flight composer press. Async handlers can overlap.
    composers:     Vec<crate::ComposerTarget>,
 }
@@ -969,6 +972,7 @@ impl Host {
          clicked_piece: None,
          pressed:       None,
          detail:        None,
+         panel_place:   crate::PanelPlace::Card,
          composers:     Vec::new(),
       };
       let mut store = session::store(&self.engine, guest);

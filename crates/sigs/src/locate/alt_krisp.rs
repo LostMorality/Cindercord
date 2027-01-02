@@ -50,10 +50,11 @@ pub struct AltKrisp {
    /// App)`, which calls the Krisp-only setter with `apply` 1 and location 1.
    pub on_change: usize,
    /// The setter taking every field, `fn(cx: &mut App, apply: u32, location:
-   /// u8, value: &u32)`. `apply` and `value` hold a byte per field, low to
-   /// high: echo cancellation, Standard noise suppression, Krisp, gain
-   /// control. An `apply` byte of 1 applies the field to the engine, a
-   /// `value` byte of 2 leaves the field as stored.
+   /// u8, value: &u32)`. `value` holds a byte per field, low to high: echo
+   /// cancellation, Standard noise suppression, Krisp, gain control, where 2
+   /// leaves the field as stored. An `apply` byte of 1 applies a field to the
+   /// engine, in an order of its own: Krisp is the lowest byte and Standard
+   /// the next.
    pub set_flags: usize,
 }
 

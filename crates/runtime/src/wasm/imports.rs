@@ -3416,6 +3416,7 @@ impl Guest {
             }
          }),
          buttons,
+         place: self.panel_place,
       }
    }
 
