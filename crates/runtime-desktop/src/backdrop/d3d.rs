@@ -13,8 +13,9 @@
 //! each outermost renderer draw is then followed by one full-screen triangle
 //! sampling the picture, under everything GPUI then draws.
 //!
-//! The triangle runs in a device context state of its own
-//! (`SwapDeviceContextState`), so none of GPUI's bindings are touched.
+//! What the triangle binds is read first and bound again after it
+//! (`Bound`), since `SwapDeviceContextState` can leave our bindings in place
+//! while Discord captures or plays video on the same device.
 
 #[cfg(all(windows, x86_desktop))]
 pub use imp::{
@@ -113,12 +114,6 @@ mod imp {
    #[derive(Clone, Copy)]
    struct Guid(u32, u16, u16, [u8; 8]);
 
-   const IID_DEVICE: Guid = Guid(0xdb6f_6ddb, 0xac77, 0x4e88, [
-      0x82, 0x53, 0x81, 0x9d, 0xf9, 0xbb, 0xf1, 0x40,
-   ]);
-   const IID_DEVICE1: Guid = Guid(0xa04b_fb29, 0x08ef, 0x43d6, [
-      0xa4, 0x9c, 0xa9, 0xbd, 0xbd, 0xcb, 0xe6, 0x86,
-   ]);
    const IID_CONTEXT1: Guid = Guid(0xbb2c_6faa, 0xb5fb, 0x4082, [
       0x8e, 0x6b, 0x38, 0x8b, 0x8c, 0xfa, 0x90, 0xe1,
    ]);
@@ -149,8 +144,6 @@ mod imp {
    const CREATE_RASTERIZER_STATE: usize = 22;
    const CREATE_SAMPLER_STATE: usize = 23;
    const GET_FEATURE_LEVEL: usize = 37;
-   const GET_CREATION_FLAGS: usize = 38;
-   const CREATE_DEVICE_CONTEXT_STATE: usize = 47;
    // ID3D11DeviceContext, ID3D11DeviceContext1.
    const VS_SET_CONSTANT_BUFFERS: usize = 7;
    const PS_SET_SHADER_RESOURCES: usize = 8;
@@ -167,7 +160,20 @@ mod imp {
    const RS_SET_SCISSOR_RECTS: usize = 45;
    const UPDATE_SUBRESOURCE: usize = 48;
    const CLEAR_RENDER_TARGET_VIEW: usize = 50;
-   const SWAP_DEVICE_CONTEXT_STATE: usize = 131;
+   const IA_SET_INPUT_LAYOUT: usize = 17;
+   const VS_GET_CONSTANT_BUFFERS: usize = 72;
+   const PS_GET_SHADER_RESOURCES: usize = 73;
+   const PS_GET_SHADER: usize = 74;
+   const PS_GET_SAMPLERS: usize = 75;
+   const VS_GET_SHADER: usize = 76;
+   const PS_GET_CONSTANT_BUFFERS: usize = 77;
+   const IA_GET_INPUT_LAYOUT: usize = 78;
+   const IA_GET_PRIMITIVE_TOPOLOGY: usize = 83;
+   const OM_GET_RENDER_TARGETS: usize = 89;
+   const OM_GET_BLEND_STATE: usize = 91;
+   const RS_GET_STATE: usize = 94;
+   const RS_GET_VIEWPORTS: usize = 95;
+   const RS_GET_SCISSOR_RECTS: usize = 96;
    const CLEAR_VIEW: usize = 132;
    // ID3DBlob.
    const BLOB_POINTER: usize = 3;
@@ -319,6 +325,7 @@ float4 ps_main(Pixel pixel) : SV_Target {
    }
 
    #[repr(C)]
+   #[derive(Clone, Copy, Default)]
    struct Viewport {
       x:         f32,
       y:         f32,
@@ -1204,7 +1211,6 @@ float4 ps_main(Pixel pixel) : SV_Target {
    /// What painting needs on one device.
    struct Gpu {
       device:   Com,
-      state:    Com,
       vs:       Com,
       ps:       Com,
       sampler:  Com,
@@ -1325,24 +1331,6 @@ float4 ps_main(Pixel pixel) : SV_Target {
             if level < FEATURE_LEVEL_10_0 {
                return Err(format!("Discord's Direct3D device is feature level {level:#x}"));
             }
-            let flags = com!(d, GET_CREATION_FLAGS, () -> u32,) & CREATE_SINGLETHREADED;
-            let device1 = device
-               .query(&IID_DEVICE1)
-               .ok_or("Discord's Direct3D device has no Direct3D 11.1 interface")?;
-            let mut out = null_mut();
-            let hr = com!(
-               device1.get(),
-               CREATE_DEVICE_CONTEXT_STATE,
-               (u32, *const u32, u32, u32, *const Guid, *mut u32, *mut Ptr) -> i32,
-               flags,
-               &raw const level,
-               1,
-               SDK_VERSION,
-               std::ptr::from_ref::<Guid>(&IID_DEVICE),
-               null_mut(),
-               &raw mut out,
-            );
-            let state = created(hr, out, "context state")?;
             let mut out = null_mut();
             let hr = com!(
                d,
@@ -1386,7 +1374,6 @@ float4 ps_main(Pixel pixel) : SV_Target {
             let cbuffer = created(hr, out, "constant buffer")?;
             Ok(Self {
                device,
-               state,
                vs,
                ps,
                sampler,
@@ -1889,10 +1876,6 @@ float4 ps_main(Pixel pixel) : SV_Target {
          *gpu_slot = Some(Gpu::new(device)?);
       }
       let gpu = gpu_slot.as_mut().ok_or("no Direct3D resources")?;
-      let context1 = std::mem::ManuallyDrop::new(Com(context))
-         .query(&IID_CONTEXT1)
-         .ok_or("Discord's Direct3D context has no Direct3D 11.1 interface")?;
-      let c = context1.get();
       #[expect(clippy::cast_precision_loss, reason = "texture sides are at most 16384, exact in f32")]
       let (width, height) = (desc.width as f32, desc.height as f32);
       let full = Rect {
@@ -1901,7 +1884,7 @@ float4 ps_main(Pixel pixel) : SV_Target {
          right:  i32::try_from(desc.width).unwrap_or(i32::MAX),
          bottom: i32::try_from(desc.height).unwrap_or(i32::MAX),
       };
-      let quads = quads(c, gpu, shown, srgb, (width, height), full)?;
+      let quads = quads(context, gpu, shown, srgb, (width, height), full)?;
       let rects = if rects.is_empty() {
          std::slice::from_ref(&full)
       } else {
@@ -1915,7 +1898,7 @@ float4 ps_main(Pixel pixel) : SV_Target {
          min_depth: 0.0,
          max_depth: 1.0,
       };
-      draw(c, gpu, rtv.get(), &quads, &viewport, rects);
+      draw(context, gpu, rtv.get(), &quads, &viewport, rects);
       drop(gpu_slot);
       Ok(())
    }
@@ -1967,7 +1950,212 @@ float4 ps_main(Pixel pixel) : SV_Target {
       Ok(quads)
    }
 
-   /// Draws `quads` into `target` over `rects` with `gpu`'s own context state.
+   /// The most render targets a context draws into.
+   const MOST_TARGETS: usize = 8;
+   /// The most viewports, and scissor rectangles, it holds.
+   const MOST_AREAS: usize = 16;
+
+   /// The first `count` of `items` are bound.
+   struct Areas<T> {
+      items: [T; MOST_AREAS],
+      count: u32,
+   }
+
+   impl<T: Copy + Default> Areas<T> {
+      /// Room for a getter to fill, which reads `count` as how much.
+      fn room() -> Self {
+         Self {
+            items: [T::default(); MOST_AREAS],
+            count: 16,
+         }
+      }
+   }
+
+   /// What [`draw`] binds over, as GPUI had it. Each object is a reference of
+   /// its own, null where nothing was bound.
+   struct Bound {
+      targets:      [Option<Com>; MOST_TARGETS],
+      depth:        Option<Com>,
+      blend:        Option<Com>,
+      blend_factor: [f32; 4],
+      sample_mask:  u32,
+      raster:       Option<Com>,
+      viewports:    Areas<Viewport>,
+      scissors:     Areas<Rect>,
+      layout:       Option<Com>,
+      topology:     u32,
+      vs:           Option<Com>,
+      ps:           Option<Com>,
+      vs_constants: Option<Com>,
+      ps_constants: Option<Com>,
+      resource:     Option<Com>,
+      sampler:      Option<Com>,
+   }
+
+   fn bound(slot: Option<&Com>) -> Ptr {
+      slot.map_or(null_mut(), Com::get)
+   }
+
+   impl Bound {
+      /// # Safety
+      /// `c` is a live immediate context, on the thread drawing with it.
+      unsafe fn read(c: Ptr) -> Self {
+         // SAFETY: each getter fills in the one object or as many as it is told
+         // its array holds, AddRef-ing them, and the two area getters answer
+         // how many they filled in.
+         unsafe {
+            let one = |index: usize| {
+               let mut out = null_mut();
+               com!(c, index, (*mut Ptr), &raw mut out);
+               Com::new(out)
+            };
+            let first = |index: usize| {
+               let mut out = null_mut();
+               com!(c, index, (u32, u32, *mut Ptr), 0, 1, &raw mut out);
+               Com::new(out)
+            };
+            let shader = |index: usize| {
+               let mut out = null_mut();
+               com!(
+                  c,
+                  index,
+                  (*mut Ptr, *mut Ptr, *mut u32),
+                  &raw mut out,
+                  null_mut(),
+                  null_mut(),
+               );
+               Com::new(out)
+            };
+            let mut targets = [null_mut(); MOST_TARGETS];
+            let mut depth = null_mut();
+            com!(
+               c,
+               OM_GET_RENDER_TARGETS,
+               (u32, *mut Ptr, *mut Ptr),
+               8,
+               targets.as_mut_ptr(),
+               &raw mut depth,
+            );
+            let mut blend = null_mut();
+            let (mut blend_factor, mut sample_mask) = ([0.0f32; 4], 0u32);
+            com!(
+               c,
+               OM_GET_BLEND_STATE,
+               (*mut Ptr, *mut [f32; 4], *mut u32),
+               &raw mut blend,
+               &raw mut blend_factor,
+               &raw mut sample_mask,
+            );
+            let mut viewports = Areas::<Viewport>::room();
+            com!(
+               c,
+               RS_GET_VIEWPORTS,
+               (*mut u32, *mut Viewport),
+               &raw mut viewports.count,
+               viewports.items.as_mut_ptr(),
+            );
+            let mut scissors = Areas::<Rect>::room();
+            com!(
+               c,
+               RS_GET_SCISSOR_RECTS,
+               (*mut u32, *mut Rect),
+               &raw mut scissors.count,
+               scissors.items.as_mut_ptr(),
+            );
+            let mut topology = 0u32;
+            com!(c, IA_GET_PRIMITIVE_TOPOLOGY, (*mut u32), &raw mut topology);
+            Self {
+               targets: targets.map(Com::new),
+               depth: Com::new(depth),
+               blend: Com::new(blend),
+               blend_factor,
+               sample_mask,
+               raster: one(RS_GET_STATE),
+               viewports,
+               scissors,
+               layout: one(IA_GET_INPUT_LAYOUT),
+               topology,
+               vs: shader(VS_GET_SHADER),
+               ps: shader(PS_GET_SHADER),
+               vs_constants: first(VS_GET_CONSTANT_BUFFERS),
+               ps_constants: first(PS_GET_CONSTANT_BUFFERS),
+               resource: first(PS_GET_SHADER_RESOURCES),
+               sampler: first(PS_GET_SAMPLERS),
+            }
+         }
+      }
+
+      /// # Safety
+      /// As [`Self::read`], on the same context.
+      unsafe fn restore(&self, c: Ptr) {
+         let targets = self.targets.each_ref().map(|target| bound(target.as_ref()));
+         // SAFETY: the objects are alive through `self`, and every pointer
+         // passed lives for its call.
+         unsafe {
+            let first = |index: usize, object: &Option<Com>| {
+               let raw = bound(object.as_ref());
+               com!(c, index, (u32, u32, *const Ptr), 0, 1, &raw const raw);
+            };
+            com!(
+               c,
+               OM_SET_RENDER_TARGETS,
+               (u32, *const Ptr, Ptr),
+               8,
+               targets.as_ptr(),
+               bound(self.depth.as_ref()),
+            );
+            // After the targets: a texture still drawn into can't be read.
+            first(PS_SET_SHADER_RESOURCES, &self.resource);
+            com!(
+               c,
+               OM_SET_BLEND_STATE,
+               (Ptr, *const [f32; 4], u32),
+               bound(self.blend.as_ref()),
+               &raw const self.blend_factor,
+               self.sample_mask,
+            );
+            com!(c, RS_SET_STATE, (Ptr), bound(self.raster.as_ref()));
+            com!(
+               c,
+               RS_SET_VIEWPORTS,
+               (u32, *const Viewport),
+               self.viewports.count,
+               self.viewports.items.as_ptr(),
+            );
+            com!(
+               c,
+               RS_SET_SCISSOR_RECTS,
+               (u32, *const Rect),
+               self.scissors.count,
+               self.scissors.items.as_ptr(),
+            );
+            com!(c, IA_SET_INPUT_LAYOUT, (Ptr), bound(self.layout.as_ref()));
+            com!(c, IA_SET_PRIMITIVE_TOPOLOGY, (u32), self.topology);
+            com!(
+               c,
+               VS_SET_SHADER,
+               (Ptr, *const Ptr, u32),
+               bound(self.vs.as_ref()),
+               null(),
+               0,
+            );
+            com!(
+               c,
+               PS_SET_SHADER,
+               (Ptr, *const Ptr, u32),
+               bound(self.ps.as_ref()),
+               null(),
+               0,
+            );
+            first(VS_SET_CONSTANT_BUFFERS, &self.vs_constants);
+            first(PS_SET_CONSTANT_BUFFERS, &self.ps_constants);
+            first(PS_SET_SAMPLERS, &self.sampler);
+         }
+      }
+   }
+
+   /// Draws `quads` into `target` over `rects`, and leaves what was bound
+   /// bound.
    fn draw(
       c: Ptr,
       gpu: &mut Gpu,
@@ -1976,19 +2164,11 @@ float4 ps_main(Pixel pixel) : SV_Target {
       viewport: &Viewport,
       rects: &[Rect],
    ) {
-      let mut previous = null_mut();
-      // SAFETY: ID3D11DeviceContext(1) methods on the immediate context, on
-      // the thread drawing with it, in a context state of our own that is
-      // swapped back with GPUI's before returning. Every pointer passed
-      // lives for its call.
+      // SAFETY: ID3D11DeviceContext methods on the immediate context, on the
+      // thread drawing with it. Every pointer passed lives for its call.
       unsafe {
-         com!(
-            c,
-            SWAP_DEVICE_CONTEXT_STATE,
-            (Ptr, *mut Ptr),
-            gpu.state.get(),
-            &raw mut previous,
-         );
+         let before = Bound::read(c);
+         com!(c, IA_SET_INPUT_LAYOUT, (Ptr), null_mut());
          com!(c, OM_SET_RENDER_TARGETS, (u32, *const Ptr, Ptr), 1, &raw const target, null_mut());
          com!(c, RS_SET_VIEWPORTS, (u32, *const Viewport), 1, std::ptr::from_ref::<Viewport>(viewport));
          com!(c, RS_SET_STATE, (Ptr), gpu.raster.get());
@@ -2044,11 +2224,8 @@ float4 ps_main(Pixel pixel) : SV_Target {
                com!(c, DRAW, (u32, u32), 3, 0);
             }
          }
-         // Our state keeps no hold on Discord's window target.
-         com!(c, OM_SET_RENDER_TARGETS, (u32, *const Ptr, Ptr), 0, null(), null_mut());
-         com!(c, SWAP_DEVICE_CONTEXT_STATE, (Ptr, *mut Ptr), previous, null_mut());
+         before.restore(c);
       }
-      drop(Com::new(previous));
    }
 
    #[cfg(test)]
@@ -2380,6 +2557,36 @@ float4 ps_main(Pixel pixel) : SV_Target {
       }
 
       /// One test for everything touching the process-wide hooks and state.
+      /// Everything `of` holds, to compare.
+      fn summary(of: &Bound) -> String {
+         let objects = [
+            &of.depth,
+            &of.blend,
+            &of.raster,
+            &of.layout,
+            &of.vs,
+            &of.ps,
+            &of.vs_constants,
+            &of.ps_constants,
+            &of.resource,
+            &of.sampler,
+         ]
+         .map(|object| bound(object.as_ref()));
+         let targets = of.targets.each_ref().map(|target| bound(target.as_ref()));
+         let areas = of
+            .viewports
+            .items
+            .map(|area| [area.x, area.y, area.width, area.height]);
+         let cuts = of
+            .scissors
+            .items
+            .map(|cut| [cut.left, cut.top, cut.right, cut.bottom]);
+         format!(
+            "{objects:?} {targets:?} {} {:?} {} {areas:?} {} {cuts:?} {}",
+            of.topology, of.blend_factor, of.sample_mask, of.viewports.count, of.scissors.count
+         )
+      }
+
       #[test]
       fn hooked_clears_paint_the_picture() {
          install().expect("hooks");
@@ -2461,7 +2668,70 @@ float4 ps_main(Pixel pixel) : SV_Target {
                over,
             ]);
          TEST_DRAW.set(Some(4));
+         let context = target.context.get();
+         let (view, area, cut) = (
+            target.rtv.get(),
+            Viewport {
+               x:         1.0,
+               y:         2.0,
+               width:     3.0,
+               height:    4.0,
+               min_depth: 0.0,
+               max_depth: 1.0,
+            },
+            Rect {
+               left:   5,
+               top:    6,
+               right:  7,
+               bottom: 8,
+            },
+         );
+         // SAFETY: the test's own context, and pointers that live for each
+         // call.
+         let before = unsafe {
+            com!(
+               context,
+               OM_SET_RENDER_TARGETS,
+               (u32, *const Ptr, Ptr),
+               1,
+               &raw const view,
+               null_mut()
+            );
+            com!(
+               context,
+               RS_SET_VIEWPORTS,
+               (u32, *const Viewport),
+               1,
+               &raw const area
+            );
+            com!(
+               context,
+               RS_SET_SCISSOR_RECTS,
+               (u32, *const Rect),
+               1,
+               &raw const cut
+            );
+            com!(context, IA_SET_PRIMITIVE_TOPOLOGY, (u32), 1);
+            Bound::read(context)
+         };
          target.clear([0.0, 0.0, 0.0, 0.0]);
+         // Discord goes on drawing as it was.
+         // SAFETY: as above.
+         let after = unsafe { Bound::read(context) };
+         assert_eq!(summary(&after), summary(&before));
+         assert_eq!(after.scissors.count, 1);
+         assert_eq!(after.scissors.items[0].left, 5);
+         // SAFETY: as above.
+         unsafe {
+            com!(
+               context,
+               OM_SET_RENDER_TARGETS,
+               (u32, *const Ptr, Ptr),
+               0,
+               null(),
+               null_mut()
+            )
+         };
          let pixels = target.read();
          let under = pixels[0];
          assert!(
